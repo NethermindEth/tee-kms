@@ -1,0 +1,55 @@
+# Rust
+/target/
+**/*.rs.bk
+Cargo.lock
+
+# Nix
+result
+result-*
+
+# Build artifacts
+*.img
+*.iso
+vmlinux
+initrd.img
+*.qcow2
+
+# Development
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Logs
+*.log
+firecracker.log
+
+# Runtime
+/tmp/
+*.sock
+*.pid
+
+# Test artifacts
+coverage/
+flamegraph.svg
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Security - never commit these
+*.key
+*.pem
+*.p12
+secret-*
+private-*
+
+# TPM/TEE artifacts
+*.nvram
+pcr-*
+attestation-*
+
+# Temporary files
+*.tmp
+*.temp

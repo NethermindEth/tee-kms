@@ -1,0 +1,15 @@
+{
+  "quote": "base64_encoded_tdx_quote_here",
+  "report_data": "base64_encoded_report_data_here",
+  "runtime_data": {
+    "timestamp": "2024-01-01T00:00:00Z",
+    "nonce": "random_nonce_value"
+  },
+  "collateral": {
+    "pck_certificate_chain": "base64_encoded_pck_chain",
+    "root_ca_crl": "base64_encoded_root_crl",
+    "pck_crl": "base64_encoded_pck_crl",
+    "tcb_info": "base64_encoded_tcb_info",
+    "qe_identity": "base64_encoded_qe_identity"
+  }
+}
