@@ -1,0 +1,23 @@
+[project]
+name = "tee-kms"
+version = "0.1.0"
+description = "TEE Key Management System utilities and tests"
+dependencies = [
+    "aiohttp>=3.9.0",
+    "pytest>=7.0.0",
+    "pytest-asyncio>=0.21.0",
+    "click>=8.0.0",
+    "requests>=2.28.0",
+    "requests-unixsocket>=0.4.1",
+]
+
+[project.scripts]
+tee-kms = "tee_kms_cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["."]
+include = ["tee_kms_cli.py"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

@@ -69,10 +69,62 @@ nix-build nix/v0.1.0.nix -A guest-image --check
 - Minimum 16GB RAM for guest VMs
 - NVMe storage for encrypted key material
 
+## Development & Testing
+
+### Quick Start
+
+```bash
+# Install dependencies
+curl -LsSf https://astral.sh/uv/install.sh | sh
+uv run tee-kms install-firecracker
+
+# Launch test cluster
+uv run tee-kms launch-cluster
+
+# Run tests
+uv run tee-kms test
+```
+
+### Available Commands
+
+```bash
+# VM Management
+uv run tee-kms launch-vm node1      # Launch single VM
+uv run tee-kms launch-cluster       # Launch 5-node cluster
+uv run tee-kms list-vms            # List running VMs
+uv run tee-kms stop-vm node1       # Stop single VM
+uv run tee-kms stop-cluster        # Stop entire cluster
+
+# Testing
+uv run tee-kms test run            # Run all tests
+uv run tee-kms test run --suite basic      # Basic functionality
+uv run tee-kms test run --suite consensus  # Consensus tests
+uv run tee-kms test run --suite chaos      # Chaos engineering
+uv run tee-kms test run --suite performance # Performance tests
+uv run tee-kms test health         # Quick health check
+```
+
+### Built-in Help
+
+```bash
+uv run tee-kms --help             # Main help
+uv run tee-kms test --help        # Test commands help
+uv run tee-kms launch-vm --help   # Command-specific help
+```
+
+### Test Structure
+
+- `tests/test_basic.py` - Health checks, attestation, key derivation
+- `tests/test_consensus.py` - Distributed consensus verification
+- `tests/test_chaos.py` - Failure injection and recovery
+- `tests/test_performance.py` - Load and latency testing
+
 ## Current Implementation Status
 
 - [x] Repository structure and build system
 - [x] Minimal TDX guest kernel configuration
+- [x] Simplified testing framework with uv
+- [x] Firecracker VM management utilities
 - [ ] TDX attestation & RTMR implementation
 - [ ] Threshold cryptography and key management
 - [ ] BFT consensus protocol
