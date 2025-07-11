@@ -15,6 +15,7 @@ from typing import List, Dict, Optional
 
 import aiohttp
 import click
+import requests_unixsocket
 
 VM_DIR = Path.home() / ".tee-kms" / "vms"
 VM_DIR.mkdir(parents=True, exist_ok=True)
@@ -27,12 +28,11 @@ class FirecrackerClient:
 
     def __init__(self, socket_path: str = None):
         self.socket_path = socket_path
-        self.session = requests.Session()
-        self.session.mount("http+unix://", requests.adapters.HTTPAdapter())
+        self.session = requests_unixsocket.Session()
 
     def _make_request(self, socket_path: str, method: str, endpoint: str, data: Dict = None) -> Dict:
         """Make HTTP request to Firecracker API socket"""
-        url = f"http+unix://{socket_path.replace('/', '%2F')}{endpoint}"
+        url = f"http+unix://{socket_path}{endpoint}"
         try:
             response = self.session.request(method, url, json=data, timeout=5)
             response.raise_for_status()
@@ -55,11 +55,15 @@ class FirecrackerClient:
 
         for pattern in socket_patterns:
             for socket_path in glob.glob(os.path.expanduser(pattern)):
-                vm_id = Path(socket_path).stem.replace("firecracker-", "").replace(".socket", "")
-                if not vm_id:
-                    vm_id = (
-                        Path(socket_path).parent.name if "firecracker.socket" in socket_path else Path(socket_path).stem
-                    )
+                # Extract VM ID from socket path
+                if "firecracker.socket" in socket_path:
+                    # For paths like ~/.tee-kms/vms/node1/firecracker.socket
+                    vm_id = Path(socket_path).parent.name
+                else:
+                    # For paths like /tmp/firecracker-node1.socket
+                    vm_id = Path(socket_path).stem.replace("firecracker-", "").replace(".socket", "")
+                    if not vm_id:
+                        vm_id = Path(socket_path).stem
 
                 # Try to get VM info
                 config = self._make_request(socket_path, "GET", "/machine-config")
@@ -230,31 +234,122 @@ def install_firecracker():
 
 
 @main.command()
+def check_requirements():
+    """Check system requirements for running VMs"""
+    click.echo("Checking system requirements...")
+    
+    # Check Firecracker
+    if subprocess.run(["which", "firecracker"], capture_output=True).returncode == 0:
+        click.echo("✓ Firecracker installed")
+    else:
+        click.echo("✗ Firecracker not found. Run 'uv run tee-kms install-firecracker'")
+    
+    # Check KVM
+    kvm_device = Path("/dev/kvm")
+    if not kvm_device.exists():
+        click.echo("✗ /dev/kvm not found. KVM virtualization is not available.")
+        return
+    
+    try:
+        with open(kvm_device, 'r+b'):
+            pass
+        click.echo("✓ KVM accessible")
+    except PermissionError:
+        click.echo("✗ KVM permission denied. Add user to kvm group:")
+        click.echo("    sudo usermod -a -G kvm $USER")
+        click.echo("    newgrp kvm")
+    except Exception:
+        click.echo("✓ KVM device exists")
+    
+    # Check nix-build results
+    result_dir = Path(__file__).parent / "result"
+    kernel_path = result_dir / "vmlinux"
+    rootfs_path = result_dir / "rootfs.img"
+    
+    if kernel_path.exists():
+        click.echo("✓ Kernel image available")
+    else:
+        click.echo("✗ Kernel image not found. Run 'nix-build nix/v0.1.0-tdx.nix'")
+    
+    if rootfs_path.exists():
+        click.echo("✓ Root filesystem available")
+    else:
+        click.echo("✗ Root filesystem not found. Run 'nix-build nix/v0.1.0-tdx.nix'")
+    
+    click.echo("\nIf all requirements are met, you can run:")
+    click.echo("  uv run tee-kms launch-cluster")
+
+
+@main.command()
 @click.argument("vm_id")
 def launch_vm(vm_id):
     """Launch a single VM"""
     vm_path = VM_DIR / vm_id
     vm_path.mkdir(exist_ok=True)
 
+    # Check KVM permissions
+    kvm_device = Path("/dev/kvm")
+    if not kvm_device.exists():
+        click.echo("Error: /dev/kvm not found. KVM virtualization is not available.", err=True)
+        sys.exit(1)
+    
+    try:
+        # Test if we can access KVM
+        with open(kvm_device, 'r+b'):
+            pass
+    except PermissionError:
+        click.echo("Error: Permission denied accessing /dev/kvm.", err=True)
+        click.echo("Fix: Add your user to the kvm group:", err=True)
+        click.echo("  sudo usermod -a -G kvm $USER", err=True)
+        click.echo("  newgrp kvm  # or logout and login again", err=True)
+        sys.exit(1)
+    except Exception:
+        # Other errors are fine, we just need to check permissions
+        pass
+
+    # Use nix-build result paths
+    result_dir = Path(__file__).parent / "result"
+    kernel_path = result_dir / "vmlinux"
+    rootfs_source = result_dir / "rootfs.img"
+    
+    # Check if nix-build results exist
+    if not kernel_path.exists():
+        click.echo(f"Error: Kernel not found at {kernel_path}. Run 'nix-build nix/v0.1.0-tdx.nix' first.", err=True)
+        sys.exit(1)
+    if not rootfs_source.exists():
+        click.echo(f"Error: Rootfs not found at {rootfs_source}. Run 'nix-build nix/v0.1.0-tdx.nix' first.", err=True)
+        sys.exit(1)
+
+    # Copy rootfs to VM directory for writable access
+    rootfs_path = vm_path / "rootfs.img"
+    if not rootfs_path.exists():
+        import shutil
+        shutil.copy2(rootfs_source, rootfs_path)
+        rootfs_path.chmod(0o644)  # Make it writable
+
     config = {
         "boot-source": {
-            "kernel_image_path": "/boot/vmlinux-tdx",
+            "kernel_image_path": str(kernel_path),
             "boot_args": "console=ttyS0 reboot=k panic=1 pci=off",
         },
         "drives": [
             {
                 "drive_id": "rootfs",
-                "path_on_host": "/images/tee-kms-rootfs.ext4",
+                "path_on_host": str(rootfs_path),
                 "is_root_device": True,
                 "is_read_only": False,
             }
         ],
-        "machine-config": {"vcpu_count": 2, "mem_size_mib": 2048, "ht_enabled": False},
+        "machine-config": {"vcpu_count": 2, "mem_size_mib": 2048, "smt": False},
     }
 
     with open(vm_path / "config.json", "w") as f:
         json.dump(config, f, indent=2)
 
+    # Create log file with proper permissions
+    log_path = vm_path / "firecracker.log"
+    log_path.touch(exist_ok=True)
+    
     proc = subprocess.Popen(
         [
             "firecracker",
@@ -263,9 +358,11 @@ def launch_vm(vm_id):
             "--config-file",
             str(vm_path / "config.json"),
             "--log-path",
-            str(vm_path / "firecracker.log"),
+            str(log_path),
         ],
         cwd=vm_path,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
     )
 
     with open(vm_path / "firecracker.pid", "w") as f:
