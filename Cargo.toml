@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/attestation", "crates/verification"]
+members = ["crates/attestation", "crates/verification", "crates/attestation-service"]
 resolver = "2"
 
 [workspace.dependencies]
@@ -47,7 +47,6 @@ nursery = "warn"
 cargo = "warn"
 
 [profile.release]
-codegen-units = 1
 debug = false
 debug-assertions = false
 incremental = false
