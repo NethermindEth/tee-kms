@@ -49,7 +49,6 @@ private-*
 # TPM/TEE artifacts
 *.nvram
 pcr-*
-attestation-*
 
 # Temporary files
 *.tmp

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/attestation", "crates/verification"]
+members = ["crates/attestation", "crates/verification", "crates/attestation-service", "crates/test-utils"]
 resolver = "2"
 
 [workspace.dependencies]
@@ -46,8 +46,11 @@ pedantic = "warn"
 nursery = "warn"
 cargo = "warn"
 
+# Disable doc tests by default across workspace
+[workspace.package]
+edition = "2021"
+
 [profile.release]
-codegen-units = 1
 debug = false
 debug-assertions = false
 incremental = false

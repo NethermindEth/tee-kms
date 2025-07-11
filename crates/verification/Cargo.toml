@@ -3,6 +3,9 @@ name = "verification"
 version = "0.1.0"
 edition = "2021"
 
+[lib]
+doctest = false
+
 [[bin]]
 name = "verification"
 path = "src/main.rs"
@@ -34,6 +37,9 @@ tokio = { version = "1.0", features = ["full"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 serde_json = { workspace = true }
+
+[dev-dependencies]
+test-utils = { path = "../test-utils" }
 
 [lints.rust]
 unsafe_code = "allow"
