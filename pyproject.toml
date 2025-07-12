@@ -1,22 +1,25 @@
 [project]
-name = "tee-kms"
+name = "tee-guardian"
 version = "0.1.0"
 description = "TEE Key Management System utilities and tests"
+requires-python = ">=3.11"
 dependencies = [
-    "aiohttp>=3.9.0",
-    "pytest>=7.0.0",
-    "pytest-asyncio>=0.21.0",
-    "click>=8.0.0",
-    "requests>=2.28.0",
-    "requests-unixsocket>=0.4.1",
+  "aiohttp>=3.9.0",
+  "pytest>=7.0.0",
+  "pytest-asyncio>=0.21.0",
+  "click>=8.0.0",
+  "requests>=2.28.0",
+  "requests-unixsocket>=0.4.1",
+  "paramiko>=2.9.0",
+  "pyyaml>=6.0",
 ]
 
 [project.scripts]
-tee-kms = "tee_kms_cli:main"
+guardian = "guardian_cli.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["."]
-include = ["tee_kms_cli.py"]
+include = ["guardian_cli"]
 
 [build-system]
 requires = ["hatchling"]
