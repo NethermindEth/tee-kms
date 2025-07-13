@@ -1,6 +1,9 @@
 """Main CLI interface for Guardian"""
 
 import click
+import subprocess
+import tempfile
+import os
 from .setup import GuardianSetup
 from .config import GuardianConfig
 from .connection_manager import get_connection_manager
@@ -63,6 +66,95 @@ def vm():
     pass
 
 
+def sync_current_state():
+    """Send current git state to remote (including uncommitted changes)"""
+    config_manager = GuardianConfig()
+    if not config_manager.exists():
+        click.echo("❌ Not configured. Run 'guardian setup' first.")
+        return False
+
+    config = config_manager.get()
+    remote = config["remote"]
+    workspace = config["paths"]["workspace"]
+    conn_manager = get_connection_manager(config)
+
+    try:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            bundle_path = os.path.join(temp_dir, "current.bundle")
+
+            # Check if we're in a git repository
+            result = subprocess.run(["git", "rev-parse", "--git-dir"], capture_output=True, text=True)
+            if result.returncode != 0:
+                click.echo("❌ Not in a git repository")
+                return False
+
+            # Stage all changes temporarily to include uncommitted changes
+            subprocess.run(["git", "add", "."], check=True)
+
+            # Create bundle with current state (including staged changes)
+            result = subprocess.run(["git", "bundle", "create", bundle_path, "HEAD"], capture_output=True, text=True)
+
+            # Reset staging area to original state
+            subprocess.run(["git", "reset"], check=True)
+
+            if result.returncode != 0:
+                click.echo(f"❌ Failed to create git bundle: {result.stderr}")
+                return False
+
+            # Transfer bundle to remote
+            scp_cmd = [
+                "scp",
+                "-i",
+                remote["ssh_key"],
+                bundle_path,
+                f"{remote['username']}@{remote['host']}:/tmp/current.bundle",
+            ]
+
+            result = subprocess.run(scp_cmd, capture_output=True, text=True)
+            if result.returncode != 0:
+                click.echo(f"❌ Failed to transfer bundle: {result.stderr}")
+                return False
+
+            # Initialize workspace if it doesn't exist
+            init_cmd = f"""
+            if [ ! -d {workspace}/.git ]; then
+                mkdir -p {workspace}
+                cd {workspace}
+                git init
+                git config user.email "guardian@localhost"
+                git config user.name "Guardian CLI"
+            fi
+            """
+
+            stdout, stderr = conn_manager.execute_command(init_cmd)
+            if stderr and "already exists" not in stderr:
+                click.echo(f"❌ Failed to initialize workspace: {stderr}")
+                return False
+
+            # Extract bundle and update workspace
+            update_cmd = f"""
+            cd {workspace} &&
+            git bundle unbundle /tmp/current.bundle &&
+            git reset --hard FETCH_HEAD &&
+            rm /tmp/current.bundle
+            """
+
+            stdout, stderr = conn_manager.execute_command(update_cmd)
+            if stderr and "error" in stderr.lower():
+                click.echo(f"❌ Failed to update workspace: {stderr}")
+                return False
+
+            click.echo("✅ Code synced to remote")
+            return True
+
+    except subprocess.CalledProcessError as e:
+        click.echo(f"❌ Git operation failed: {e}")
+        return False
+    except Exception as e:
+        click.echo(f"❌ Sync failed: {e}")
+        return False
+
+
 @vm.command()
 @click.option("--vm-id", required=True)
 @click.option("--memory", default=512)
@@ -104,8 +196,8 @@ def stop(vm_id):
         click.echo(f"✅ VM {vm_id} stopped")
 
 
-@vm.command()
-def list():
+@vm.command(name="list")
+def list_vms():
     """List VMs"""
     config_manager = GuardianConfig()
     conn_manager = get_connection_manager(config_manager.get())
@@ -123,23 +215,45 @@ def test():
 
 
 @test.command()
-@click.option("--file", help="Test file to run")
-def run(file):
-    """Run tests"""
+def unit():
+    """Run Rust unit tests on TDX hardware"""
+    if not sync_current_state():
+        return
+
     config_manager = GuardianConfig()
     conn_manager = get_connection_manager(config_manager.get())
     workspace = config_manager.get_paths_config()["workspace"]
 
-    if file:
-        cmd = f"cd {workspace} && python3 -m pytest tests/{file}"
-    else:
-        cmd = f"cd {workspace} && python3 -m pytest tests/"
+    cmd = f"cd {workspace} && cargo test"
 
     try:
         for line in conn_manager.execute_command_streaming(cmd):
             click.echo(line)
     except Exception as e:
-        click.echo(f"❌ Tests failed: {e}")
+        click.echo(f"❌ Unit tests failed: {e}")
+
+
+@test.command()
+@click.option("--file", help="Specific test file to run")
+def integration(file):
+    """Run Python integration tests on TDX hardware"""
+    if not sync_current_state():
+        return
+
+    config_manager = GuardianConfig()
+    conn_manager = get_connection_manager(config_manager.get())
+    workspace = config_manager.get_paths_config()["workspace"]
+
+    if file:
+        cmd = f"cd {workspace} && python3 -m pytest tests/{file} -v"
+    else:
+        cmd = f"cd {workspace} && python3 -m pytest tests/ -v"
+
+    try:
+        for line in conn_manager.execute_command_streaming(cmd):
+            click.echo(line)
+    except Exception as e:
+        click.echo(f"❌ Integration tests failed: {e}")
 
 
 # Log Commands
@@ -172,67 +286,6 @@ def show(vm_id, follow):
     else:
         stdout, stderr = conn_manager.execute_command(f"tail -50 {log_path}")
         click.echo(stdout)
-
-
-# Sync Commands
-@cli.group()
-def sync():
-    """File sync"""
-    pass
-
-
-@sync.command()
-@click.option("--source", required=True)
-def push(source):
-    """Push files to remote"""
-    config_manager = GuardianConfig()
-    remote = config_manager.get_remote_config()
-    workspace = config_manager.get_paths_config()["workspace"]
-
-    import subprocess
-
-    cmd = [
-        "rsync",
-        "-avz",
-        "--delete",
-        f"{source}/",
-        f"{remote['username']}@{remote['host']}:{workspace}/",
-        "-e",
-        f"ssh -i {remote['ssh_key']}",
-    ]
-
-    result = subprocess.run(cmd)
-    if result.returncode == 0:
-        click.echo("✅ Sync complete")
-    else:
-        click.echo("❌ Sync failed")
-
-
-@sync.command()
-@click.option("--target", required=True)
-def pull(target):
-    """Pull files from remote"""
-    config_manager = GuardianConfig()
-    remote = config_manager.get_remote_config()
-    workspace = config_manager.get_paths_config()["workspace"]
-
-    import subprocess
-
-    cmd = [
-        "rsync",
-        "-avz",
-        "--delete",
-        f"{remote['username']}@{remote['host']}:{workspace}/",
-        f"{target}/",
-        "-e",
-        f"ssh -i {remote['ssh_key']}",
-    ]
-
-    result = subprocess.run(cmd)
-    if result.returncode == 0:
-        click.echo("✅ Sync complete")
-    else:
-        click.echo("❌ Sync failed")
 
 
 if __name__ == "__main__":

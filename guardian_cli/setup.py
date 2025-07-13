@@ -55,15 +55,16 @@ class GuardianSetup:
             mkdir -p {workspace}/{{tests,logs,vms,images,vm-configs}} &&
             python3 -m pip install --user pytest pytest-asyncio aiohttp requests
             """
-            
+
             click.echo("📦 Setting up workspace...")
             stdin, stdout, stderr = client.exec_command(setup_cmd)
             exit_status = stdout.channel.recv_exit_status()
-            
+
             if exit_status != 0:
                 raise Exception("Setup failed")
-            
-            click.echo("✅ Setup complete")            client.close()
+
+            click.echo("✅ Setup complete")
+            client.close()
 
             # Save config
             config = {

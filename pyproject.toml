@@ -15,7 +15,7 @@ dependencies = [
 ]
 
 [project.scripts]
-guardian = "guardian_cli.cli:main"
+guardian = "guardian_cli.cli:cli"
 
 [tool.hatch.build.targets.wheel]
 packages = ["."]
