@@ -59,8 +59,10 @@ def sync_and_ensure_test_vm():
     build_cmd = f"""
     cd {workspace} &&
     if [ ! -f test-vm/vmlinux ]; then
-        echo "🔨 Building test VM image..." &&
-        /nix/var/nix/profiles/default/bin/nix-build nix/test-vm.nix -o test-vm
+        echo "🔨 Building TDX test VM image..." &&
+        echo "🧹 Cleaning Nix cache to force rebuild..." &&
+        nix-collect-garbage &&
+        /nix/var/nix/profiles/default/bin/nix-build nix/test-vm.nix -o test-vm --option sandbox false --option build-use-sandbox false
     fi
     """
 
@@ -69,7 +71,7 @@ def sync_and_ensure_test_vm():
         click.echo(f"❌ Failed to build test VM: {stderr}")
         return False
 
-    # Set up and start test VM if not running
+    # Set up and start TDX test VM if not running
     setup_cmd = f"""
     mkdir -p {workspace}/test-vm-instance &&
     cd {workspace}/test-vm-instance &&
@@ -78,33 +80,27 @@ def sync_and_ensure_test_vm():
     if [ ! -f vmlinux ]; then
         cp {workspace}/test-vm/vmlinux . &&
         cp {workspace}/test-vm/initramfs.gz . &&
-        cp {workspace}/test-vm/rootfs.img . &&
-        cp {workspace}/test-vm/vm-config.json . &&
+        cp {workspace}/test-vm/launch-tdx-vm.sh . &&
+        
+        # Create rootfs image at runtime to avoid Nix sandbox issues
+        echo "🔨 Creating TDX rootfs image..." &&
+        truncate -s 4G rootfs.img &&
+        mkfs.ext4 -F rootfs.img &&
         
         # Generate SSH key for VM
         ssh-keygen -t rsa -b 2048 -f vm_key -N "" -C "test-vm"
-        
-        # Update VM config with actual paths
-        sed -i 's|"vmlinux"|"'$(pwd)'/vmlinux"|g' vm-config.json &&
-        sed -i 's|"initramfs.gz"|"'$(pwd)'/initramfs.gz"|g' vm-config.json &&
-        sed -i 's|"rootfs.img"|"'$(pwd)'/rootfs.img"|g' vm-config.json
     fi &&
     
-    # Set up TAP interface
-    sudo ip tuntap add tap0 mode tap 2>/dev/null || true &&
-    sudo ip addr add 192.168.100.1/24 dev tap0 2>/dev/null || true &&
-    sudo ip link set tap0 up 2>/dev/null || true &&
-    
-    # Start VM if not running
-    if [ ! -f firecracker.pid ] || ! kill -0 $(cat firecracker.pid) 2>/dev/null; then
-        echo "🚀 Starting test VM..." &&
-        firecracker --config-file vm-config.json > firecracker.log 2>&1 &
-        echo $! > firecracker.pid &&
+    # Start TDX VM if not running
+    if [ ! -f qemu.pid ] || ! kill -0 $(cat qemu.pid) 2>/dev/null; then
+        echo "🚀 Starting TDX test VM..." &&
+        ./launch-tdx-vm.sh > qemu.log 2>&1 &
+        echo $! > qemu.pid &&
         
-        # Wait for SSH to be ready
+        # Wait for SSH to be ready (QEMU forwards port 2222 to guest port 22)
         for i in {{1..30}}; do
-            if ssh -o ConnectTimeout=2 -o StrictHostKeyChecking=no -i vm_key guardian@{TEST_VM_IP} "echo 'VM Ready'" 2>/dev/null; then
-                echo "✅ Test VM ready"
+            if ssh -o ConnectTimeout=2 -o StrictHostKeyChecking=no -i vm_key -p 2222 guardian@localhost "echo 'TDX VM Ready'" 2>/dev/null; then
+                echo "✅ TDX test VM ready"
                 break
             fi
             sleep 2
@@ -119,7 +115,7 @@ def sync_and_ensure_test_vm():
         click.echo(f"❌ Failed to setup test VM: {e}")
         return False
 
-    # Sync workspace to test VM
+    # Sync workspace to TDX test VM
     sync_cmd = f"""
     cd {workspace}/test-vm-instance &&
     rsync -avz --delete \
@@ -127,8 +123,8 @@ def sync_and_ensure_test_vm():
         --exclude .git/ \
         --exclude test-vm/ \
         --exclude test-vm-instance/ \
-        -e "ssh -o StrictHostKeyChecking=no -i vm_key" \
-        {workspace}/ guardian@{TEST_VM_IP}:/workspace/
+        -e "ssh -o StrictHostKeyChecking=no -i vm_key -p 2222" \
+        {workspace}/ guardian@localhost:/workspace/
     """
 
     try:
@@ -165,7 +161,7 @@ def ssh(command):
         cmd_str = " ".join(command)
         ssh_cmd = f"""
         cd {workspace}/test-vm-instance &&
-        ssh -o ConnectTimeout=10 -o StrictHostKeyChecking=no -i vm_key guardian@{TEST_VM_IP} "{cmd_str}"
+        ssh -o ConnectTimeout=10 -o StrictHostKeyChecking=no -i vm_key -p 2222 guardian@localhost "{cmd_str}"
         """
 
         try:
@@ -175,7 +171,7 @@ def ssh(command):
             click.echo(f"❌ Command failed: {e}")
     else:
         # Interactive SSH session
-        ssh_cmd = f"ssh -o StrictHostKeyChecking=no -i {workspace}/test-vm-instance/vm_key guardian@{TEST_VM_IP}"
+        ssh_cmd = f"ssh -o StrictHostKeyChecking=no -i {workspace}/test-vm-instance/vm_key -p 2222 guardian@localhost"
 
         try:
             result = subprocess.run(
@@ -226,13 +222,14 @@ def sync_current_state():
             # Stage all changes temporarily to include uncommitted changes
             subprocess.run(["git", "add", "."], check=True)
 
-            # Create bundle with current state (including staged changes)
-            result = subprocess.run(
-                ["git", "bundle", "create", bundle_path, "HEAD", "master"], capture_output=True, text=True
-            )
+            # Create a temporary commit with staged changes
+            subprocess.run(["git", "commit", "-m", "temp commit for sync"], check=True)
 
-            # Reset staging area to original state
-            subprocess.run(["git", "reset"], check=True)
+            # Create bundle with current state (including uncommitted changes)
+            result = subprocess.run(["git", "bundle", "create", bundle_path, "HEAD"], capture_output=True, text=True)
+
+            # Reset to previous state (remove the temporary commit)
+            subprocess.run(["git", "reset", "HEAD~1"], check=True)
 
             if result.returncode != 0:
                 click.echo(f"❌ Failed to create git bundle: {result.stderr}")
@@ -307,10 +304,10 @@ def unit():
     conn_manager = get_connection_manager(config_manager.get())
     workspace = config_manager.get_paths_config()["workspace"]
 
-    # Run tests in test VM
+    # Run tests in TDX test VM
     test_cmd = f"""
     cd {workspace}/test-vm-instance &&
-    ssh -o StrictHostKeyChecking=no -i vm_key guardian@{TEST_VM_IP} "cd /workspace && cargo test --workspace"
+    ssh -o StrictHostKeyChecking=no -i vm_key -p 2222 guardian@localhost "cd /workspace && cargo test --workspace"
     """
 
     try:
