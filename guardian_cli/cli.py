@@ -61,8 +61,8 @@ def sync_and_ensure_test_vm():
     if [ ! -f test-vm/vmlinux ]; then
         echo "🔨 Building TDX test VM image..." &&
         echo "🧹 Cleaning Nix cache to force rebuild..." &&
-        nix-collect-garbage &&
-        /nix/var/nix/profiles/default/bin/nix-build nix/test-vm.nix -o test-vm --option sandbox false --option build-use-sandbox false
+        /nix/var/nix/profiles/default/bin/nix-collect-garbage &&
+        /nix/var/nix/profiles/default/bin/nix-build nix/test-vm.nix -o test-vm
     fi
     """
 
