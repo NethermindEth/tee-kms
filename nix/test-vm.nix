@@ -32,8 +32,7 @@ let
     exec chroot . /sbin/init
   '';
 
-  # Create test VM root filesystem with development tools (QEMU TDX approach)
-  testRootfs = pkgs.writeText "tdx-test-rootfs-placeholder" "# TDX rootfs placeholder - will be created at runtime";
+  # Note: rootfs.img will be created at runtime by guardian CLI
 
   # TDX-enabled kernel for test VM
   testKernel = pkgs.stdenv.mkDerivation rec {
@@ -150,7 +149,7 @@ in pkgs.stdenv.mkDerivation {
     mkdir -p $out
     cp ${testKernel}/vmlinux $out/vmlinux
     cp ${testInitramfs}/initrd $out/initramfs.gz
-    cp ${testRootfs} $out/rootfs.img
+    # rootfs.img will be created at runtime by guardian CLI
     
     # Create QEMU launch script for TDX (with fallback for non-TDX systems)
     cat > $out/launch-tdx-vm.sh << 'EOF'

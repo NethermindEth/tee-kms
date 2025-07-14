@@ -55,14 +55,13 @@ def sync_and_ensure_test_vm():
     if not sync_current_state():
         return False
 
-    # Build test VM if needed
+    # Check if VM files exist, if not we'll copy them from local
     build_cmd = f"""
     cd {workspace} &&
-    if [ ! -f test-vm/vmlinux ]; then
-        echo "🔨 Building TDX test VM image..." &&
-        echo "🧹 Cleaning Nix cache to force rebuild..." &&
-        /nix/var/nix/profiles/default/bin/nix-collect-garbage &&
-        /nix/var/nix/profiles/default/bin/nix-build nix/test-vm.nix -o test-vm
+    if [ ! -f test-vm-files/vmlinux ]; then
+        echo "📦 VM files not found on remote, will copy from local build"
+    else
+        echo "✅ VM files already exist on remote"
     fi
     """
 
@@ -78,14 +77,77 @@ def sync_and_ensure_test_vm():
     
     # Copy VM files if not present
     if [ ! -f vmlinux ]; then
-        cp {workspace}/test-vm/vmlinux . &&
-        cp {workspace}/test-vm/initramfs.gz . &&
-        cp {workspace}/test-vm/launch-tdx-vm.sh . &&
+        cp {workspace}/test-vm-files/vmlinux . &&
+        cp {workspace}/test-vm-files/initramfs.gz . &&
+        cp {workspace}/test-vm-files/launch-tdx-vm.sh . &&
         
-        # Create rootfs image at runtime to avoid Nix sandbox issues
+        # Download and setup minimal Alpine Linux rootfs
         echo "🔨 Creating TDX rootfs image..." &&
-        truncate -s 4G rootfs.img &&
+        if [ ! -f alpine-minirootfs.tar.gz ]; then
+            wget -O alpine-minirootfs.tar.gz https://dl-cdn.alpinelinux.org/alpine/v3.19/releases/x86_64/alpine-minirootfs-3.19.1-x86_64.tar.gz
+        fi &&
+        
+        # Create filesystem image
+        dd if=/dev/zero of=rootfs.img bs=1M count=2048 &&
         mkfs.ext4 -F rootfs.img &&
+        
+        # Mount and extract Alpine
+        mkdir -p rootfs_mount &&
+        sudo mount -o loop rootfs.img rootfs_mount &&
+        sudo tar -xzf alpine-minirootfs.tar.gz -C rootfs_mount &&
+        
+        # Setup Alpine for TDX testing
+        sudo chroot rootfs_mount /bin/sh -c "
+            # Setup package manager
+            echo 'http://dl-cdn.alpinelinux.org/alpine/v3.19/main' > /etc/apk/repositories &&
+            echo 'http://dl-cdn.alpinelinux.org/alpine/v3.19/community' >> /etc/apk/repositories &&
+            apk update &&
+            
+            # Install essential packages
+            apk add openssh-server rsync bash curl wget git build-base openrc &&
+            
+            # Setup SSH
+            ssh-keygen -A &&
+            mkdir -p /home/guardian/.ssh &&
+            adduser -D -s /bin/bash guardian &&
+            echo 'guardian:guardian' | chpasswd &&
+            
+            # Create workspace
+            mkdir -p /workspace &&
+            chown guardian:guardian /workspace &&
+            
+            # Setup SSH to start automatically
+            rc-update add sshd default &&
+            
+            # Create a simple init script that starts SSH
+            cat > /sbin/init << 'INIT_EOF'
+#!/bin/sh
+# Mount essential filesystems
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+
+# Start SSH daemon
+/usr/sbin/sshd -D
+INIT_EOF
+            chmod +x /sbin/init
+        " &&
+        
+        # Copy SSH key
+        sudo cp vm_key.pub rootfs_mount/home/guardian/.ssh/authorized_keys &&
+        sudo chown -R 1000:1000 rootfs_mount/home/guardian/.ssh &&
+        sudo chmod 600 rootfs_mount/home/guardian/.ssh/authorized_keys &&
+        
+        # Install Rust in the VM
+        sudo chroot rootfs_mount /bin/su - guardian -c "
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y &&
+            source ~/.cargo/env &&
+            rustup default stable
+        " &&
+        
+        # Unmount
+        sudo umount rootfs_mount &&
+        rmdir rootfs_mount &&
         
         # Generate SSH key for VM
         ssh-keygen -t rsa -b 2048 -f vm_key -N "" -C "test-vm"
@@ -292,6 +354,34 @@ def sync_current_state():
             if stderr and "error" in stderr.lower():
                 click.echo(f"❌ Failed to update workspace: {stderr}")
                 return False
+
+            # Copy VM files if they exist locally and don't exist on remote
+            if os.path.exists("test-vm"):
+                vm_files_cmd = f"""
+                cd {workspace} &&
+                if [ ! -f test-vm-files/vmlinux ]; then
+                    echo "📦 Copying VM files to remote..."
+                    mkdir -p test-vm-files &&
+                    chmod 755 test-vm-files
+                fi
+                """
+                conn_manager.execute_command(vm_files_cmd)
+
+                # Copy each VM file individually
+                vm_files = ["vmlinux", "initramfs.gz", "launch-tdx-vm.sh"]
+                for vm_file in vm_files:
+                    local_path = f"test-vm/{vm_file}"
+                    if os.path.exists(local_path):
+                        scp_vm_cmd = [
+                            "scp",
+                            "-i",
+                            remote["ssh_key"],
+                            local_path,
+                            f"{remote['username']}@{remote['host']}:{workspace}/test-vm-files/{vm_file}",
+                        ]
+                        result = subprocess.run(scp_vm_cmd, capture_output=True, text=True)
+                        if result.returncode != 0:
+                            click.echo(f"⚠️  Failed to copy {vm_file}: {result.stderr}")
 
             return True
 
