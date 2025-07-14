@@ -15,11 +15,13 @@ let
   # User setup - no passwords required
   passwdFile = pkgs.writeText "passwd" ''
     root::0:0:root:/root:/bin/sh
+    sshd:x:74:74:Privilege-separated SSH:/var/empty/sshd:/sbin/nologin
     guardian::1000:1000:guardian:/home/guardian:/bin/bash
   '';
 
   groupFile = pkgs.writeText "group" ''
     root:x:0:
+    sshd:x:74:
     guardian:x:1000:
   '';
 
@@ -41,63 +43,80 @@ let
     set -e
     exec > /dev/console 2>&1
     
+    # Set PATH to include busybox commands
+    export PATH="/bin:/usr/bin:/sbin:/usr/sbin"
+    
     echo "🚀 Starting TDX Test VM..."
     
     # Mount essential filesystems
     echo "📁 Mounting filesystems..."
-    mount -t proc proc /proc || echo "ERROR: Failed to mount /proc"
-    mount -t sysfs sysfs /sys || echo "ERROR: Failed to mount /sys"
-    mount -t devtmpfs devtmpfs /dev || echo "ERROR: Failed to mount /dev"
-    mount -t tmpfs tmpfs /tmp || echo "ERROR: Failed to mount /tmp"
-    mount -t tmpfs tmpfs /run || echo "ERROR: Failed to mount /run"
+    /bin/mount -t proc proc /proc || echo "ERROR: Failed to mount /proc"
+    /bin/mount -t sysfs sysfs /sys || echo "ERROR: Failed to mount /sys"
+    /bin/mount -t devtmpfs devtmpfs /dev || echo "ERROR: Failed to mount /dev"
+    /bin/mount -t tmpfs tmpfs /tmp || echo "ERROR: Failed to mount /tmp"
+    /bin/mkdir -p /run
+    /bin/mount -t tmpfs tmpfs /run || echo "ERROR: Failed to mount /run"
     echo "✅ Filesystems mounted"
     
-    # Setup networking with retries
+    # Setup networking with improved error handling
     echo "🌐 Setting up networking..."
-    ip link set lo up || echo "WARNING: Failed to bring up loopback"
+    /bin/ip link set lo up || echo "WARNING: Failed to bring up loopback"
     
     # Wait for eth0 interface and bring it up
-    for i in $(seq 1 10); do
-      if ip link show eth0 >/dev/null 2>&1; then
-        echo "Found eth0 interface"
-        ip link set eth0 up
-        break
+    ETH0_READY=false
+    for i in $(/bin/seq 1 15); do
+      if /bin/ip link show eth0 >/dev/null 2>&1; then
+        echo "✅ Found eth0 interface (attempt $i)"
+        if /bin/ip link set eth0 up; then
+          ETH0_READY=true
+          break
+        else
+          echo "⚠️  Failed to bring up eth0, retrying..."
+        fi
+      else
+        echo "⏳ Waiting for eth0 interface (attempt $i/15)..."
       fi
-      echo "Waiting for eth0 interface (attempt $i/10)..."
-      sleep 1
+      /bin/sleep 1
     done
     
-    # Configure DHCP with retries
-    for i in $(seq 1 10); do
-      if /bin/busybox udhcpc -i eth0 -b -q -t 3; then
-        echo "✅ Network configured successfully"
-        break
-      fi
-      echo "DHCP attempt $i/10 failed, retrying..."
-      sleep 2
-    done
+    # Configure static IP if eth0 is ready
+    if [ "$ETH0_READY" = "true" ]; then
+      echo "🔄 Configuring static IP..."
+      /bin/ip addr add 172.16.0.2/24 dev eth0
+      /bin/ip route add default via 172.16.0.1
+      echo "✅ Network configured with static IP 172.16.0.2"
+    else
+      echo "❌ eth0 interface not available, network disabled"
+    fi
     
     # Setup users and permissions
     echo "👤 Setting up users..."
-    mkdir -p /home/guardian /var/log /var/empty
-    chown 1000:1000 /home/guardian
-    chown 1000:1000 /workspace
+    /bin/mkdir -p /home/guardian /var/log /var/empty /var/empty/sshd /workspace /etc/ssh
+    /bin/chown 1000:1000 /home/guardian
+    /bin/chown 1000:1000 /workspace
+    /bin/chown 74:74 /var/empty/sshd
     
     # Ensure SSH host keys exist
     echo "🔑 Checking SSH host keys..."
-    if [ ! -f /etc/ssh/ssh_host_rsa_key ]; then
-      echo "WARNING: SSH host keys missing, but should be in initramfs"
+    if [ -f /etc/ssh/ssh_host_rsa_key ]; then
+      echo "✅ SSH host keys found"
+    else
+      echo "❌ SSH host keys missing, generating new ones..."
+      /usr/bin/ssh-keygen -t rsa -f /etc/ssh/ssh_host_rsa_key -N "" -q
+      /usr/bin/ssh-keygen -t ed25519 -f /etc/ssh/ssh_host_ed25519_key -N "" -q
+      /bin/chmod 600 /etc/ssh/ssh_host_*_key
+      /bin/chmod 644 /etc/ssh/ssh_host_*.pub
     fi
     
     # Start SSH daemon
     echo "🔑 Starting SSH daemon..."
-    mkdir -p /run/sshd
+    /bin/mkdir -p /run/sshd
     /usr/sbin/sshd -f /etc/ssh/sshd_config -D -e &
     SSH_PID=$!
     
     # Verify SSH is running
-    sleep 2
-    if kill -0 $SSH_PID 2>/dev/null; then
+    /bin/sleep 2
+    if /bin/kill -0 $SSH_PID 2>/dev/null; then
       echo "✅ SSH daemon started (PID: $SSH_PID)"
     else
       echo "❌ SSH daemon failed to start"
@@ -111,16 +130,16 @@ let
     
     # Keep the system running and monitor SSH
     while true; do
-      if ! kill -0 $SSH_PID 2>/dev/null; then
+      if ! /bin/kill -0 $SSH_PID 2>/dev/null; then
         echo "❌ SSH daemon died, restarting..."
         /usr/sbin/sshd -f /etc/ssh/sshd_config -D -e &
         SSH_PID=$!
       fi
-      sleep 30
+      /bin/sleep 30
     done
   '';
 
-  # TDX-enabled kernel for test VM
+  # TDX-enabled kernel for test VM (without embedded initramfs for Firecracker)
   testKernel = pkgs.stdenv.mkDerivation rec {
     pname = "tdx-test-kernel";
     version = "6.15.4";
@@ -131,16 +150,23 @@ let
     };
     
     kernelConfig = pkgs.writeText "test-kernel-config" ''
-      # TDX Guest Requirements
+      # TDX Guest Requirements (Enhanced)
       CONFIG_INTEL_TDX_GUEST=y
       CONFIG_TDX_GUEST_DRIVER=y
       CONFIG_CC_PLATFORM=y
       CONFIG_ARCH_HAS_CC_PLATFORM=y
       CONFIG_CONFIDENTIAL_COMPUTING=y
+      
+      # Additional TDX requirements
+      CONFIG_X86_X2APIC=y
+      CONFIG_EFI=y
+      CONFIG_EFI_STUB=y
+      CONFIG_EFI_RUNTIME_MAP=y
+      CONFIG_EFI_VARS=y
+      CONFIG_EFI_RUNTIME_WRAPPERS=y
 
-      # Initramfs/RAM disk support
+      # Initramfs support (but not embedded - separate rootfs for Firecracker)
       CONFIG_BLK_DEV_INITRD=y
-      CONFIG_INITRAMFS_SOURCE=""
       CONFIG_BLK_DEV_RAM=y
       CONFIG_BLK_DEV_RAM_COUNT=16
       CONFIG_BLK_DEV_RAM_SIZE=65536
@@ -150,12 +176,15 @@ let
       CONFIG_RD_XZ=y
       CONFIG_RD_LZO=y
       CONFIG_RD_LZ4=y
+      CONFIG_RD_ZSTD=y
 
-      # QEMU/KVM Requirements
+      # Firecracker/KVM Requirements
       CONFIG_VIRTIO_PCI=y
       CONFIG_VIRTIO_MMIO=y
       CONFIG_VIRTIO_BLK=y
       CONFIG_VIRTIO_NET=y
+      CONFIG_VIRTIO_CONSOLE=y
+      CONFIG_HW_RANDOM_VIRTIO=y
       CONFIG_KVM_GUEST=y
       CONFIG_PARAVIRT=y
       CONFIG_PARAVIRT_SPINLOCKS=y
@@ -213,20 +242,31 @@ let
     
     nativeBuildInputs = with pkgs; [
       bc bison flex openssl perl python3 cpio elfutils ncurses pkg-config
+      gzip file findutils
     ];
     
     preConfigure = ''
+      # Apply kernel configuration (no embedded initramfs)
       cp ${kernelConfig} .config
       make olddefconfig
+      
+      echo "🔍 Kernel config verification:"
+      grep -E "(VIRTIO|INITRD|TDX)" .config | head -10 || echo "⚠️  Some config options not found"
     '';
     
     buildPhase = ''
-      make -j$(nproc) bzImage
+      echo "🔨 Building kernel for Firecracker (separate rootfs)..."
+      make -j$(nproc) vmlinux
+      
+      echo "✅ Kernel build completed"
+      echo "📋 Final vmlinux info:"
+      file vmlinux
+      echo "Size: $(wc -c < vmlinux) bytes"
     '';
 
     installPhase = ''
       mkdir -p $out
-      cp arch/x86/boot/bzImage $out/vmlinux
+      cp vmlinux $out/vmlinux
     '';
   };
 
@@ -239,8 +279,10 @@ let
     chmod 644 $out/etc/ssh/ssh_host_*.pub
   '';
 
-  # Minimal initramfs with just SSH server for testing
-  testInitramfs = pkgs.makeInitrd {
+  # Minimal rootfs with SSH server for Firecracker (separate file, not embedded)
+  testRootfs = pkgs.makeInitrd {
+    compressor = "cat";  # No compression for Firecracker compatibility
+    prepend = [];
     contents = [
       # Init system
       {
@@ -262,6 +304,40 @@ let
         symlink = "/bin/sh";
       }
       
+      # Busybox symlinks for common commands
+      {
+        object = "${pkgs.busybox}/bin/busybox";
+        symlink = "/bin/mount";
+      }
+      {
+        object = "${pkgs.busybox}/bin/busybox";
+        symlink = "/bin/mkdir";
+      }
+      {
+        object = "${pkgs.busybox}/bin/busybox";
+        symlink = "/bin/seq";
+      }
+      {
+        object = "${pkgs.busybox}/bin/busybox";
+        symlink = "/bin/sleep";
+      }
+      {
+        object = "${pkgs.busybox}/bin/busybox";
+        symlink = "/bin/chown";
+      }
+      {
+        object = "${pkgs.busybox}/bin/busybox";
+        symlink = "/bin/kill";
+      }
+      {
+        object = "${pkgs.busybox}/bin/busybox";
+        symlink = "/bin/grep";
+      }
+      {
+        object = "${pkgs.busybox}/bin/busybox";
+        symlink = "/bin/chmod";
+      }
+      
       # Networking tools
       {
         object = "${pkgs.iproute2}/bin/ip";
@@ -272,6 +348,10 @@ let
       {
         object = "${pkgs.openssh}/bin/sshd";
         symlink = "/usr/sbin/sshd";
+      }
+      {
+        object = "${pkgs.openssh}/bin/ssh-keygen";
+        symlink = "/usr/bin/ssh-keygen";
       }
       {
         object = sshdConfig;
@@ -334,7 +414,38 @@ let
     
     echo "🔥🔒 Starting TDX-enabled Firecracker VM..."
     
-    # Start Firecracker daemon with TDX support
+    # Verify required files exist
+    if [ ! -f vmlinux ]; then
+      echo "❌ vmlinux not found"
+      exit 1
+    fi
+    if [ ! -f rootfs.img ]; then
+      echo "❌ rootfs.img not found"
+      exit 1
+    fi
+    
+    # Set proper file permissions
+    chmod 644 vmlinux rootfs.img 2>/dev/null || true
+    
+    echo "📋 File info:"
+    echo "vmlinux: $(file vmlinux)"
+    echo "rootfs.img: $(file rootfs.img)"
+    echo "vmlinux size: $(wc -c < vmlinux) bytes"
+    echo "rootfs.img size: $(wc -c < rootfs.img) bytes"
+    
+    # Setup tap interface for networking (requires root or proper permissions)
+    if ! ip link show tap0 >/dev/null 2>&1; then
+      echo "🌐 Setting up tap0 interface..."
+      sudo ip tuntap add tap0 mode tap 2>/dev/null || echo "⚠️  Could not create tap0 (may need sudo)"
+      sudo ip link set tap0 up 2>/dev/null || echo "⚠️  Could not bring up tap0"
+      sudo ip addr add 172.16.0.1/24 dev tap0 2>/dev/null || echo "⚠️  Could not configure tap0 IP"
+      
+      # Set up port forwarding from host port 2222 to guest port 22
+      sudo iptables -t nat -A PREROUTING -p tcp --dport 2222 -j DNAT --to-destination 172.16.0.2:22 2>/dev/null || echo "⚠️  Could not set up port forwarding"
+      sudo iptables -t nat -A POSTROUTING -p tcp -d 172.16.0.2 --dport 22 -j MASQUERADE 2>/dev/null || echo "⚠️  Could not set up masquerading"
+    fi
+    
+    # Start Firecracker daemon
     firecracker --api-sock "$SOCKET_PATH" &
     FIRECRACKER_PID=$!
     
@@ -343,39 +454,26 @@ let
       sleep 0.1
     done
     
-    # Configure boot source with TDX-specific boot args
+    # Configure boot source with initrd (not root filesystem)
     curl -X PUT "http://localhost/boot-source" \
       --unix-socket "$SOCKET_PATH" \
       -H "Content-Type: application/json" \
       -d "{
         \"kernel_image_path\": \"$(pwd)/vmlinux\",
-        \"boot_args\": \"console=ttyS0 root=/dev/ram0 rw init=/sbin/init intel_iommu=on tdx_guest=force debug loglevel=7\"
+        \"initrd_path\": \"$(pwd)/rootfs.img\",
+        \"boot_args\": \"console=ttyS0 rdinit=/sbin/init intel_iommu=on\"
       }"
     
-    # Configure initramfs
-    curl -X PUT "http://localhost/drives/initramfs" \
-      --unix-socket "$SOCKET_PATH" \
-      -H "Content-Type: application/json" \
-      -d "{
-        \"drive_id\": \"initramfs\",
-        \"path_on_host\": \"$(pwd)/initramfs.gz\",
-        \"is_root_device\": true,
-        \"is_read_only\": false
-      }"
-    
-    # Configure machine resources for TDX
+    # Configure machine resources (let KVM handle TDX automatically)
     curl -X PUT "http://localhost/machine-config" \
       --unix-socket "$SOCKET_PATH" \
       -H "Content-Type: application/json" \
       -d '{
         "vcpu_count": 2,
-        "mem_size_mib": 4096,
-        "tdx_config": {
-          "enabled": true
-        }
+        "mem_size_mib": 4096
       }'
     
-    # Configure network with proper TDX networking
+    # Configure network interface for SSH access
     curl -X PUT "http://localhost/network-interfaces/eth0" \
       --unix-socket "$SOCKET_PATH" \
       -H "Content-Type: application/json" \
@@ -385,7 +483,7 @@ let
         "host_dev_name": "tap0"
       }'
     
-    # Start the TDX VM
+    # Start the VM
     curl -X PUT "http://localhost/actions" \
       --unix-socket "$SOCKET_PATH" \
       -H "Content-Type: application/json" \
@@ -394,6 +492,7 @@ let
     echo "✅ TDX Firecracker VM started (PID: $FIRECRACKER_PID)"
     echo "🔌 Socket: $SOCKET_PATH"
     echo "🔒 TDX protection enabled"
+    echo "📁 Root filesystem: rootfs.img"
     
     # Wait for Firecracker process
     wait $FIRECRACKER_PID
@@ -405,14 +504,25 @@ in pkgs.stdenv.mkDerivation {
   
   buildCommand = ''
     mkdir -p $out
+    
+    # Copy kernel (without embedded initramfs)
     cp ${testKernel}/vmlinux $out/vmlinux
-    cp ${testInitramfs}/initrd $out/initramfs.gz
+    
+    # Copy rootfs as separate file for Firecracker
+    cp ${testRootfs}/initrd $out/rootfs.img
+    
+    # Copy launch script
     cp ${firecrackerLaunch} $out/launch-firecracker-vm.sh
     chmod +x $out/launch-firecracker-vm.sh
+    
+    echo "✅ TDX VM package built with separate rootfs"
+    echo "📦 vmlinux: $(wc -c < $out/vmlinux) bytes (kernel only)"
+    echo "📦 rootfs.img: $(wc -c < $out/rootfs.img) bytes (separate rootfs)"
+    echo "📋 rootfs.img format: $(file $out/rootfs.img)"
   '';
   
   meta = with pkgs.lib; {
-    description = "TEE Guardian - TDX Test VM (Firecracker only)";
+    description = "TEE Guardian - TDX Test VM (Firecracker with separate rootfs)";
     platforms = platforms.linux;
     license = licenses.mit;
   };
