@@ -152,27 +152,46 @@ in pkgs.stdenv.mkDerivation {
     cp ${testInitramfs}/initrd $out/initramfs.gz
     cp ${testRootfs} $out/rootfs.img
     
-    # Create QEMU launch script for TDX
+    # Create QEMU launch script for TDX (with fallback for non-TDX systems)
     cat > $out/launch-tdx-vm.sh << 'EOF'
 #!/bin/bash
 set -e
 
 # TDX VM launch script using QEMU with TDX support
-exec qemu-system-x86_64 \
-  -machine q35,kernel_irqchip=split \
-  -cpu host \
-  -smp 2 \
-  -m 2048 \
-  -object tdx-guest,id=tdx \
-  -machine confidential-guest-support=tdx \
-  -kernel vmlinux \
-  -initrd initramfs.gz \
-  -drive file=rootfs.img,if=virtio,format=raw \
-  -netdev user,id=net0,hostfwd=tcp::2222-:22 \
-  -device virtio-net-pci,netdev=net0 \
-  -append "console=ttyS0 root=/dev/vda rw init=/sbin/init" \
-  -nographic \
-  -enable-kvm
+# Falls back to regular KVM if TDX is not available
+if qemu-system-x86_64 -machine help | grep -q "confidential-guest-support"; then
+  echo "🔒 Starting with TDX support..."
+  exec qemu-system-x86_64 \
+    -machine q35,kernel_irqchip=split \
+    -cpu host \
+    -smp 2 \
+    -m 2048 \
+    -object tdx-guest,id=tdx \
+    -machine confidential-guest-support=tdx \
+    -kernel vmlinux \
+    -initrd initramfs.gz \
+    -drive file=rootfs.img,if=virtio,format=raw \
+    -netdev user,id=net0,hostfwd=tcp::2222-:22 \
+    -device virtio-net-pci,netdev=net0 \
+    -append "console=ttyS0 root=/dev/vda rw init=/sbin/init" \
+    -nographic \
+    -enable-kvm
+else
+  echo "⚠️  TDX not available, falling back to regular KVM..."
+  exec qemu-system-x86_64 \
+    -machine q35 \
+    -cpu host \
+    -smp 2 \
+    -m 2048 \
+    -kernel vmlinux \
+    -initrd initramfs.gz \
+    -drive file=rootfs.img,if=virtio,format=raw \
+    -netdev user,id=net0,hostfwd=tcp::2222-:22 \
+    -device virtio-net-pci,netdev=net0 \
+    -append "console=ttyS0 root=/dev/vda rw init=/sbin/init" \
+    -nographic \
+    -enable-kvm
+fi
 EOF
     chmod +x $out/launch-tdx-vm.sh
   '';

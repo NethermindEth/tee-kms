@@ -219,17 +219,29 @@ def sync_current_state():
                 click.echo("❌ Not in a git repository")
                 return False
 
-            # Stage all changes temporarily to include uncommitted changes
-            subprocess.run(["git", "add", "."], check=True)
+            # Check if there are any changes to stage
+            status_result = subprocess.run(["git", "status", "--porcelain"], capture_output=True, text=True)
+            has_changes = bool(status_result.stdout.strip())
 
-            # Create a temporary commit with staged changes
-            subprocess.run(["git", "commit", "-m", "temp commit for sync"], check=True)
+            if has_changes:
+                # Stage all changes temporarily to include uncommitted changes
+                subprocess.run(["git", "add", "."], check=True)
 
-            # Create bundle with current state (including uncommitted changes)
-            result = subprocess.run(["git", "bundle", "create", bundle_path, "HEAD"], capture_output=True, text=True)
+                # Create a temporary commit with staged changes
+                subprocess.run(["git", "commit", "-m", "temp commit for sync"], check=True)
 
-            # Reset to previous state (remove the temporary commit)
-            subprocess.run(["git", "reset", "HEAD~1"], check=True)
+                # Create bundle with current state (including uncommitted changes)
+                result = subprocess.run(
+                    ["git", "bundle", "create", bundle_path, "HEAD"], capture_output=True, text=True
+                )
+
+                # Reset to previous state (remove the temporary commit)
+                subprocess.run(["git", "reset", "HEAD~1"], check=True)
+            else:
+                # No uncommitted changes, just create bundle from HEAD
+                result = subprocess.run(
+                    ["git", "bundle", "create", bundle_path, "HEAD"], capture_output=True, text=True
+                )
 
             if result.returncode != 0:
                 click.echo(f"❌ Failed to create git bundle: {result.stderr}")
