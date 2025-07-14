@@ -2,45 +2,41 @@
 
 ## Build/Test Commands
 
-- `cargo build` - Build all workspace crates
-- `cargo test` - Run Rust unit tests
-- `guardian test unit --vm <vm-name>` - Run Rust tests in persistent TDX VM
-- `guardian test integration --vm <vm-name>` - Run Python E2E tests via SSH to TDX hardware
+- `cargo build` - Build all workspace crates (run on remote host)
+- `guardian test unit` - Run Rust unit tests in TDX test VM (auto-sync, auto-launch)
+- `guardian test integration` - Run Python integration tests against production cluster
+- `guardian test chaos` - Run chaos tests against production cluster
 - Do not run cargo fmt commands (handled by pre-commit hooks)
 
-## Persistent VM Commands
+## Development Commands
 
-- `guardian vm start --vm-id <name>` - Start persistent TDX VM with SSH access
-- `guardian vm stop --vm-id <name>` - Stop persistent VM
-- `guardian vm list` - List all VMs and their status
-- `guardian vm status --vm-id <name>` - Check detailed VM status
-- `guardian ssh <vm-name>` - Open interactive SSH session to VM
-- `guardian ssh <vm-name> "command"` - Execute single command in VM
-- `guardian sync --vm <vm-name>` - Sync code to VM
-- `./scripts/setup-test-cluster.sh` - Start 5-node test cluster
-- `./scripts/stop-test-cluster.sh` - Stop test cluster
+- `guardian setup` - Interactive setup wizard (one-time configuration)
+- `guardian ssh` - SSH into test VM for debugging (auto-launch if needed)
+- `guardian ssh "command"` - Execute single command in test VM
+- `guardian config` - Show current configuration
 
 ## Testing Strategy
 
-### Rust Tests (Any Hardware)
+### Rust Unit Tests (TDX Hardware)
 
 - **Location**: `crates/*/src/` (inline with source code)
-- **Purpose**: Unit tests for pure logic, algorithms, data validation
+- **Purpose**: Unit tests for algorithms, data validation, TDX functionality
+- **Execution**: Always run in TDX test VM via `guardian test unit`
 - **Principles**:
-  - No real TEE required
-  - Use mock data for TDX quotes/certificates
-  - Test algorithm correctness and serialization
-  - Hardware-aware tests expect failure gracefully
+  - Test real TDX hardware capabilities
+  - Validate TDX quotes/certificates with actual hardware
+  - Test algorithm correctness in TDX environment
 
-### Python Tests (TDX Hardware Required)
+### Python Integration/Chaos Tests (Production Cluster)
 
 - **Location**: `tests/` (root level)
-- **Purpose**: E2E workflows, multi-node scenarios, real TDX hardware
+- **Purpose**: E2E workflows, multi-node scenarios, chaos engineering
+- **Execution**: Run against production cluster via `guardian test integration/chaos`
 - **Principles**:
   - One test = one scenario
   - Direct HTTP calls, minimal abstractions
-  - Use persistent VMs for faster test cycles
-  - Tests detect VM mode via `GUARDIAN_TEST_VM` environment variable
+  - Automatic cluster setup/teardown
+  - Tests use `GUARDIAN_TEST_VM` environment variable
 
 ## Guardian CLI Requirements
 

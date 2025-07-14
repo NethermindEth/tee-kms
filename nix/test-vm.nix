@@ -1,12 +1,12 @@
 { pkgs ? import <nixpkgs> { } }:
 
 let
-  # SSH key for VM access
-  sshKey = pkgs.writeText "guardian-vm-key.pub" ''
-    ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQC7... guardian-vm@localhost
+  # SSH key for test VM access
+  sshKey = pkgs.writeText "test-vm-key.pub" ''
+    ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQC7... test-vm@localhost
   '';
 
-  # VM init script with SSH and development environment
+  # Simple init script for persistent test VM
   vmInit = pkgs.writeScript "vm-init" ''
     #!/bin/sh
     set -e
@@ -32,17 +32,17 @@ let
     exec chroot . /sbin/init
   '';
 
-  # Create persistent root filesystem
-  persistentRootfs = pkgs.vmTools.runInLinuxVM (
-    pkgs.runCommand "persistent-rootfs" {
+  # Create test VM root filesystem with development tools
+  testRootfs = pkgs.vmTools.runInLinuxVM (
+    pkgs.runCommand "test-rootfs" {
       memSize = 2048;
       preVM = ''
         mkdir -p $TMPDIR/xchg
         cd $TMPDIR/xchg
-        ${pkgs.e2fsprogs}/bin/truncate -s 4G rootfs.img
+        ${pkgs.coreutils}/bin/truncate -s 4G rootfs.img
         ${pkgs.e2fsprogs}/bin/mkfs.ext4 -F rootfs.img
       '';
-      buildInputs = [ pkgs.e2fsprogs pkgs.util-linux ];
+      buildInputs = [ pkgs.e2fsprogs pkgs.util-linux pkgs.coreutils ];
     } ''
       # Mount the filesystem
       mkdir -p /mnt/rootfs
@@ -62,16 +62,19 @@ let
       cp -r ${pkgs.systemd}/bin/systemd* /mnt/rootfs/bin/
       cp -r ${pkgs.systemd}/lib/systemd /mnt/rootfs/lib/
       
-      # Copy Rust toolchain
+      # Copy Rust development toolchain
       mkdir -p /mnt/rootfs/usr/local
       cp -r ${pkgs.rustc} /mnt/rootfs/usr/local/rustc
       cp -r ${pkgs.cargo} /mnt/rootfs/usr/local/cargo
+      cp -r ${pkgs.gcc} /mnt/rootfs/usr/local/gcc
+      cp -r ${pkgs.pkg-config} /mnt/rootfs/usr/local/pkg-config
       
       # Copy essential libraries
       cp -r ${pkgs.glibc}/lib/* /mnt/rootfs/lib/
       cp -r ${pkgs.openssl.out}/lib/* /mnt/rootfs/lib/
+      cp -r ${pkgs.glibc.dev}/include /mnt/rootfs/usr/
       
-      # Create symlinks for compatibility
+      # Create symlinks for development tools
       ln -sf /bin/busybox /mnt/rootfs/bin/sh
       ln -sf /bin/busybox /mnt/rootfs/bin/ls
       ln -sf /bin/busybox /mnt/rootfs/bin/cat
@@ -79,6 +82,8 @@ let
       ln -sf /bin/busybox /mnt/rootfs/bin/mount
       ln -sf /usr/local/rustc/bin/rustc /mnt/rootfs/bin/rustc
       ln -sf /usr/local/cargo/bin/cargo /mnt/rootfs/bin/cargo
+      ln -sf /usr/local/gcc/bin/gcc /mnt/rootfs/bin/gcc
+      ln -sf /usr/local/pkg-config/bin/pkg-config /mnt/rootfs/bin/pkg-config
       
       # Configure SSH
       cat > /mnt/rootfs/etc/ssh/sshd_config << 'EOF'
@@ -122,6 +127,11 @@ EOF
 #!/bin/sh
 set -e
 
+# Set up environment for development
+export PATH="/bin:/sbin:/usr/local/rustc/bin:/usr/local/cargo/bin:/usr/local/gcc/bin:/usr/local/pkg-config/bin:$PATH"
+export CARGO_HOME=/home/guardian/.cargo
+export RUSTUP_HOME=/home/guardian/.rustup
+
 # Start systemd
 exec /lib/systemd/systemd
 EOF
@@ -137,9 +147,9 @@ EOF
     ''
   );
 
-  # TDX-enabled kernel for persistent VM
-  persistentKernel = pkgs.stdenv.mkDerivation rec {
-    pname = "tdx-persistent-kernel";
+  # TDX-enabled kernel for test VM
+  testKernel = pkgs.stdenv.mkDerivation rec {
+    pname = "tdx-test-kernel";
     version = "6.15.4";
     
     src = pkgs.fetchurl {
@@ -147,7 +157,7 @@ EOF
       sha256 = "sha256-Dq/WJ7YC9Y1zkX0A5PwxlroYy6Z99plaQqp0dE2O+hY=";
     };
     
-    kernelConfig = pkgs.writeText "persistent-kernel-config" ''
+    kernelConfig = pkgs.writeText "test-kernel-config" ''
       # TDX Requirements
       CONFIG_INTEL_TDX_GUEST=y
       CONFIG_TDX_GUEST_DRIVER=y
@@ -223,8 +233,8 @@ EOF
     '';
   };
 
-  # Minimal initramfs for persistent VM boot
-  persistentInitramfs = pkgs.makeInitrd {
+  # Minimal initramfs for test VM boot
+  testInitramfs = pkgs.makeInitrd {
     contents = [
       {
         object = vmInit;
@@ -242,16 +252,16 @@ EOF
   };
 
 in pkgs.stdenv.mkDerivation {
-  pname = "tee-guardian-persistent-vm";
+  pname = "tee-guardian-test-vm";
   version = "1.0.0";
   
   buildCommand = ''
     mkdir -p $out
-    cp ${persistentKernel}/vmlinux $out/vmlinux
-    cp ${persistentInitramfs}/initrd $out/initramfs.gz
-    cp ${persistentRootfs} $out/rootfs.img
+    cp ${testKernel}/vmlinux $out/vmlinux
+    cp ${testInitramfs}/initrd $out/initramfs.gz
+    cp ${testRootfs} $out/rootfs.img
     
-    # Create VM configuration template
+    # Create VM configuration
     cat > $out/vm-config.json << 'EOF'
 {
   "boot-source": {
@@ -283,7 +293,7 @@ EOF
   '';
   
   meta = with pkgs.lib; {
-    description = "TEE Guardian - Persistent TDX VM with SSH";
+    description = "TEE Guardian - TDX Test VM";
     platforms = platforms.linux;
     license = licenses.mit;
   };
