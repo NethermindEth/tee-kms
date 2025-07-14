@@ -40,8 +40,8 @@ def config():
     click.echo(f"Workspace: {config['paths']['workspace']}")
 
 
-def sync_and_ensure_test_vm():
-    """Sync code and ensure test VM is running"""
+def sync_and_ensure_test_vm(vm_engine="qemu"):
+    """Sync code and ensure test VM is running with simplified Nix-only approach"""
     config_manager = GuardianConfig()
     if not config_manager.exists():
         click.echo("❌ Not configured. Run 'guardian setup' first.")
@@ -55,121 +55,86 @@ def sync_and_ensure_test_vm():
     if not sync_current_state():
         return False
 
-    # Check if VM files exist, if not we'll copy them from local
+    # Let nix handle rebuilds (nix caching makes this fast)
     build_cmd = f"""
     cd {workspace} &&
-    if [ ! -f test-vm-files/vmlinux ]; then
-        echo "📦 VM files not found on remote, will copy from local build"
-    else
-        echo "✅ VM files already exist on remote"
-    fi
+    
+    echo "🔨 Building TDX test VM..."
+    /nix/var/nix/profiles/default/bin/nix-build nix/test-vm.nix -o test-vm &&
+    echo "✅ VM built: $(readlink test-vm)"
     """
 
+    click.echo("🔄 Checking VM build status on remote...")
     stdout, stderr = conn_manager.execute_command(build_cmd)
+    click.echo(f"📤 Build stdout: {stdout}")
     if stderr and "error" in stderr.lower():
         click.echo(f"❌ Failed to build test VM: {stderr}")
         return False
 
-    # Set up and start TDX test VM if not running
+    # Set up and start simplified TDX test VM
     setup_cmd = f"""
-    mkdir -p {workspace}/test-vm-instance &&
-    cd {workspace}/test-vm-instance &&
+    cd {workspace} &&
+    echo "📁 Using VM files from: $(readlink test-vm)"
+    mkdir -p test-vm-instance &&
+    cd test-vm-instance &&
     
-    # Copy VM files if not present
-    if [ ! -f vmlinux ]; then
-        cp {workspace}/test-vm-files/vmlinux . &&
-        cp {workspace}/test-vm-files/initramfs.gz . &&
-        cp {workspace}/test-vm-files/launch-tdx-vm.sh . &&
-        
-        # Download and setup minimal Alpine Linux rootfs
-        echo "🔨 Creating TDX rootfs image..." &&
-        if [ ! -f alpine-minirootfs.tar.gz ]; then
-            wget -O alpine-minirootfs.tar.gz https://dl-cdn.alpinelinux.org/alpine/v3.19/releases/x86_64/alpine-minirootfs-3.19.1-x86_64.tar.gz
-        fi &&
-        
-        # Create filesystem image
-        dd if=/dev/zero of=rootfs.img bs=1M count=2048 &&
-        mkfs.ext4 -F rootfs.img &&
-        
-        # Mount and extract Alpine
-        mkdir -p rootfs_mount &&
-        sudo mount -o loop rootfs.img rootfs_mount &&
-        sudo tar -xzf alpine-minirootfs.tar.gz -C rootfs_mount &&
-        
-        # Setup Alpine for TDX testing
-        sudo chroot rootfs_mount /bin/sh -c "
-            # Setup package manager
-            echo 'http://dl-cdn.alpinelinux.org/alpine/v3.19/main' > /etc/apk/repositories &&
-            echo 'http://dl-cdn.alpinelinux.org/alpine/v3.19/community' >> /etc/apk/repositories &&
-            apk update &&
-            
-            # Install essential packages
-            apk add openssh-server rsync bash curl wget git build-base openrc &&
-            
-            # Setup SSH
-            ssh-keygen -A &&
-            mkdir -p /home/guardian/.ssh &&
-            adduser -D -s /bin/bash guardian &&
-            echo 'guardian:guardian' | chpasswd &&
-            
-            # Create workspace
-            mkdir -p /workspace &&
-            chown guardian:guardian /workspace &&
-            
-            # Setup SSH to start automatically
-            rc-update add sshd default &&
-            
-            # Create a simple init script that starts SSH
-            cat > /sbin/init << 'INIT_EOF'
-#!/bin/sh
-# Mount essential filesystems
-mount -t proc proc /proc
-mount -t sysfs sysfs /sys
-mount -t devtmpfs devtmpfs /dev
-
-# Start SSH daemon
-/usr/sbin/sshd -D
-INIT_EOF
-            chmod +x /sbin/init
-        " &&
-        
-        # Copy SSH key
-        sudo cp vm_key.pub rootfs_mount/home/guardian/.ssh/authorized_keys &&
-        sudo chown -R 1000:1000 rootfs_mount/home/guardian/.ssh &&
-        sudo chmod 600 rootfs_mount/home/guardian/.ssh/authorized_keys &&
-        
-        # Install Rust in the VM
-        sudo chroot rootfs_mount /bin/su - guardian -c "
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y &&
-            source ~/.cargo/env &&
-            rustup default stable
-        " &&
-        
-        # Unmount
-        sudo umount rootfs_mount &&
-        rmdir rootfs_mount &&
-        
-        # Generate SSH key for VM
-        ssh-keygen -t rsa -b 2048 -f vm_key -N "" -C "test-vm"
+    # Use nix result directly
+    echo "📁 Setting up VM files..."
+    ln -sf ../test-vm/* . 2>/dev/null || cp ../test-vm/* . &&
+    
+    # Kill existing VM if running (force restart for updates)
+    if [ -f vm.pid ] && kill -0 $(cat vm.pid) 2>/dev/null; then
+        echo "🔄 Stopping existing VM for restart..."
+        kill $(cat vm.pid) || true
+        sleep 2
+        kill -9 $(cat vm.pid) 2>/dev/null || true
+        rm -f vm.pid
     fi &&
     
-    # Start TDX VM if not running
-    if [ ! -f qemu.pid ] || ! kill -0 $(cat qemu.pid) 2>/dev/null; then
-        echo "🚀 Starting TDX test VM..." &&
-        ./launch-tdx-vm.sh > qemu.log 2>&1 &
-        echo $! > qemu.pid &&
-        
-        # Wait for SSH to be ready (QEMU forwards port 2222 to guest port 22)
-        for i in {{1..30}}; do
-            if ssh -o ConnectTimeout=2 -o StrictHostKeyChecking=no -i vm_key -p 2222 guardian@localhost "echo 'TDX VM Ready'" 2>/dev/null; then
-                echo "✅ TDX test VM ready"
-                break
-            fi
-            sleep 2
-        done
+    # Start TDX VM with selected engine
+    if [ "{vm_engine}" = "firecracker" ] && command -v firecracker >/dev/null 2>&1; then
+        echo "🔥 Starting TDX test VM with Firecracker..."
+        ./launch-firecracker-vm.sh > vm.log 2>&1 &
+        VM_PID=$!
+        echo $VM_PID > vm.pid
+        echo "Firecracker VM started with PID $VM_PID"
+    else
+        echo "🖥️  Starting TDX test VM with QEMU..."
+        ./launch-qemu-vm.sh > vm.log 2>&1 &
+        VM_PID=$!
+        echo $VM_PID > vm.pid
+        echo "QEMU VM started with PID $VM_PID"
     fi
+    
+    # Wait for SSH to be ready
+    echo "⏳ Waiting for VM to boot and SSH to be ready..."
+    for i in {{1..30}}; do
+        if ssh -o ConnectTimeout=3 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p 2222 guardian@localhost "echo 'TDX VM Ready'" 2>/dev/null; then
+            echo "✅ TDX test VM ready (attempt $i)"
+            break
+        fi
+        if [ $i -eq 30 ]; then
+            echo "❌ VM failed to start or SSH not accessible after 2.5 minutes"
+            echo "🔍 Checking VM process..."
+            if [ -f vm.pid ] && kill -0 $(cat vm.pid) 2>/dev/null; then
+                echo "VM process is running (PID: $(cat vm.pid)), but SSH not responding"
+                echo "Last 20 lines of VM log:"
+                tail -20 vm.log
+            else
+                echo "VM process not running"
+                echo "Full VM log:"
+                cat vm.log
+            fi
+            exit 1
+        fi
+        if [ $((i % 5)) -eq 0 ]; then
+            echo "Attempt $i/30: Still waiting for SSH..."
+        fi
+        sleep 5
+    done
     """
 
+    click.echo("🔄 Setting up and starting TDX test VM...")
     try:
         for line in conn_manager.execute_command_streaming(setup_cmd):
             click.echo(line)
@@ -185,7 +150,7 @@ INIT_EOF
         --exclude .git/ \
         --exclude test-vm/ \
         --exclude test-vm-instance/ \
-        -e "ssh -o StrictHostKeyChecking=no -i vm_key -p 2222" \
+        -e "ssh -o StrictHostKeyChecking=no -p 2222" \
         {workspace}/ guardian@localhost:/workspace/
     """
 
@@ -223,7 +188,7 @@ def ssh(command):
         cmd_str = " ".join(command)
         ssh_cmd = f"""
         cd {workspace}/test-vm-instance &&
-        ssh -o ConnectTimeout=10 -o StrictHostKeyChecking=no -i vm_key -p 2222 guardian@localhost "{cmd_str}"
+        ssh -o ConnectTimeout=10 -o StrictHostKeyChecking=no -p 2222 guardian@localhost "{cmd_str}"
         """
 
         try:
@@ -233,7 +198,7 @@ def ssh(command):
             click.echo(f"❌ Command failed: {e}")
     else:
         # Interactive SSH session
-        ssh_cmd = f"ssh -o StrictHostKeyChecking=no -i {workspace}/test-vm-instance/vm_key -p 2222 guardian@localhost"
+        ssh_cmd = f"ssh -o StrictHostKeyChecking=no -p 2222 guardian@localhost"
 
         try:
             result = subprocess.run(
@@ -355,34 +320,7 @@ def sync_current_state():
                 click.echo(f"❌ Failed to update workspace: {stderr}")
                 return False
 
-            # Copy VM files if they exist locally and don't exist on remote
-            if os.path.exists("test-vm"):
-                vm_files_cmd = f"""
-                cd {workspace} &&
-                if [ ! -f test-vm-files/vmlinux ]; then
-                    echo "📦 Copying VM files to remote..."
-                    mkdir -p test-vm-files &&
-                    chmod 755 test-vm-files
-                fi
-                """
-                conn_manager.execute_command(vm_files_cmd)
-
-                # Copy each VM file individually
-                vm_files = ["vmlinux", "initramfs.gz", "launch-tdx-vm.sh"]
-                for vm_file in vm_files:
-                    local_path = f"test-vm/{vm_file}"
-                    if os.path.exists(local_path):
-                        scp_vm_cmd = [
-                            "scp",
-                            "-i",
-                            remote["ssh_key"],
-                            local_path,
-                            f"{remote['username']}@{remote['host']}:{workspace}/test-vm-files/{vm_file}",
-                        ]
-                        result = subprocess.run(scp_vm_cmd, capture_output=True, text=True)
-                        if result.returncode != 0:
-                            click.echo(f"⚠️  Failed to copy {vm_file}: {result.stderr}")
-
+            # VM files will be built on remote, no need to copy
             return True
 
     except subprocess.CalledProcessError as e:
@@ -394,12 +332,13 @@ def sync_current_state():
 
 
 @test.command()
-def unit():
+@click.option("--vm-engine", type=click.Choice(["qemu", "firecracker"]), default="qemu", help="VM engine to use")
+def unit(vm_engine):
     """Run Rust unit tests in TDX test VM"""
-    click.echo("🧪 Running unit tests in TDX test VM...")
+    click.echo(f"🧪 Running unit tests in TDX test VM ({vm_engine})...")
 
     # Ensure test VM is running and synced
-    if not sync_and_ensure_test_vm():
+    if not sync_and_ensure_test_vm(vm_engine):
         return
 
     config_manager = GuardianConfig()
@@ -409,7 +348,7 @@ def unit():
     # Run tests in TDX test VM
     test_cmd = f"""
     cd {workspace}/test-vm-instance &&
-    ssh -o StrictHostKeyChecking=no -i vm_key -p 2222 guardian@localhost "cd /workspace && cargo test --workspace"
+    ssh -o StrictHostKeyChecking=no -p 2222 guardian@localhost "cd /workspace && cargo test --workspace"
     """
 
     try:
