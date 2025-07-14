@@ -215,7 +215,8 @@ def test():
 
 
 @test.command()
-def unit():
+@click.option("--tdx", is_flag=True, help="Run tests inside TDX VM with hardware access")
+def unit(tdx):
     """Run Rust unit tests on TDX hardware"""
     if not sync_current_state():
         return
@@ -224,7 +225,51 @@ def unit():
     conn_manager = get_connection_manager(config_manager.get())
     workspace = config_manager.get_paths_config()["workspace"]
 
-    cmd = f"cd {workspace} && cargo test"
+    if tdx:
+        # Run tests in TDX VM using test image with overlay filesystem
+        cmd = f"""
+        cd {workspace} &&
+        echo "Building TDX test image..." &&
+        nix-build nix/test-image.nix -o test-image &&
+        echo "Starting TDX VM for unit tests..." &&
+        # Create temporary directory for VM
+        VM_DIR=/tmp/tdx-test-$$ &&
+        mkdir -p $VM_DIR &&
+        cd $VM_DIR &&
+        # Copy workspace to VM directory for overlay mounting
+        cp -r {workspace}/* . &&
+        # Start Firecracker VM with test image
+        firecracker --api-sock ./fc.sock --config-file <(cat <<EOF
+{{
+  "boot-source": {{
+    "kernel_image_path": "{workspace}/test-image/test-kernel",
+    "initrd_path": "{workspace}/test-image/test-initramfs.gz",
+    "boot_args": "console=ttyS0 init=/init"
+  }},
+  "drives": [{{
+    "drive_id": "workspace",
+    "path_on_host": "$PWD",
+    "is_root_device": false,
+    "is_read_only": false
+  }}],
+  "machine-config": {{
+    "vcpu_count": 2,
+    "mem_size_mib": 1024
+  }},
+  "logger": {{
+    "log_path": "./firecracker.log",
+    "level": "Info"
+  }}
+}}
+EOF
+) &&
+        echo "TDX VM test completed" &&
+        # Cleanup
+        rm -rf $VM_DIR
+        """
+    else:
+        # Run tests normally on remote host
+        cmd = f"cd {workspace} && cargo test"
 
     try:
         for line in conn_manager.execute_command_streaming(cmd):
