@@ -239,7 +239,7 @@ let
     chmod 644 $out/etc/ssh/ssh_host_*.pub
   '';
 
-  # Complete initramfs with SSH server, Rust toolchain, and test environment
+  # Minimal initramfs with just SSH server for testing
   testInitramfs = pkgs.makeInitrd {
     contents = [
       # Init system
@@ -274,10 +274,6 @@ let
         symlink = "/usr/sbin/sshd";
       }
       {
-        object = "${pkgs.openssh}/bin/ssh-keygen";
-        symlink = "/usr/bin/ssh-keygen";
-      }
-      {
         object = sshdConfig;
         symlink = "/etc/ssh/sshd_config";
       }
@@ -304,34 +300,6 @@ let
         symlink = "/";
       }
       
-      # Rust toolchain
-      {
-        object = "${pkgs.rustc}/bin/rustc";
-        symlink = "/usr/bin/rustc";
-      }
-      {
-        object = "${pkgs.cargo}/bin/cargo";
-        symlink = "/usr/bin/cargo";
-      }
-      {
-        object = "${pkgs.rustc}/lib";
-        symlink = "/usr/lib/rust";
-      }
-      
-      # Build tools
-      {
-        object = "${pkgs.gcc}/bin/gcc";
-        symlink = "/usr/bin/gcc";
-      }
-      {
-        object = "${pkgs.gnumake}/bin/make";
-        symlink = "/usr/bin/make";
-      }
-      {
-        object = "${pkgs.pkg-config}/bin/pkg-config";
-        symlink = "/usr/bin/pkg-config";
-      }
-      
       # Essential libraries
       {
         object = "${pkgs.glibc}/lib";
@@ -340,10 +308,6 @@ let
       {
         object = "${pkgs.glibc}/lib64";
         symlink = "/lib64";
-      }
-      {
-        object = "${pkgs.glibc}/lib/ld-linux-x86-64.so.2";
-        symlink = "/lib64/ld-linux-x86-64.so.2";
       }
     ];
   };
@@ -445,32 +409,10 @@ in pkgs.stdenv.mkDerivation {
     cp ${testInitramfs}/initrd $out/initramfs.gz
     cp ${firecrackerLaunch} $out/launch-firecracker-vm.sh
     chmod +x $out/launch-firecracker-vm.sh
-    
-    # Create TDX QEMU fallback script
-    cat > $out/launch-qemu-vm.sh << 'EOF'
-#!/bin/bash
-set -e
-
-echo "🔒🖥️  Starting TDX VM with QEMU (Firecracker fallback)..."
-exec qemu-system-x86_64 \
-  -machine q35,kernel_irqchip=split,confidential-guest-support=tdx \
-  -object tdx-guest,id=tdx \
-  -cpu host \
-  -smp 2 \
-  -m 4096 \
-  -kernel vmlinux \
-  -initrd initramfs.gz \
-  -netdev user,id=net0,hostfwd=tcp::2222-:22 \
-  -device virtio-net-pci,netdev=net0 \
-  -append "console=ttyS0 root=/dev/ram0 rw init=/sbin/init intel_iommu=on tdx_guest=force debug loglevel=7" \
-  -nographic \
-  -enable-kvm
-EOF
-    chmod +x $out/launch-qemu-vm.sh
   '';
   
   meta = with pkgs.lib; {
-    description = "TEE Guardian - Simplified TDX Test VM";
+    description = "TEE Guardian - TDX Test VM (Firecracker only)";
     platforms = platforms.linux;
     license = licenses.mit;
   };

@@ -40,7 +40,7 @@ def config():
     click.echo(f"Workspace: {config['paths']['workspace']}")
 
 
-def sync_and_ensure_test_vm(vm_engine="qemu"):
+def sync_and_ensure_test_vm():
     """Sync code and ensure test VM is running with simplified Nix-only approach"""
     config_manager = GuardianConfig()
     if not config_manager.exists():
@@ -91,20 +91,12 @@ def sync_and_ensure_test_vm(vm_engine="qemu"):
         rm -f vm.pid
     fi &&
     
-    # Start TDX VM with selected engine
-    if [ "{vm_engine}" = "firecracker" ] && command -v firecracker >/dev/null 2>&1; then
-        echo "🔥 Starting TDX test VM with Firecracker..."
-        ./launch-firecracker-vm.sh > vm.log 2>&1 &
-        VM_PID=$!
-        echo $VM_PID > vm.pid
-        echo "Firecracker VM started with PID $VM_PID"
-    else
-        echo "🖥️  Starting TDX test VM with QEMU..."
-        ./launch-qemu-vm.sh > vm.log 2>&1 &
-        VM_PID=$!
-        echo $VM_PID > vm.pid
-        echo "QEMU VM started with PID $VM_PID"
-    fi
+    # Start TDX VM with Firecracker
+    echo "🔥 Starting TDX test VM with Firecracker..."
+    ./launch-firecracker-vm.sh > vm.log 2>&1 &
+    VM_PID=$!
+    echo $VM_PID > vm.pid
+    echo "Firecracker VM started with PID $VM_PID"
     
     # Wait for SSH to be ready
     echo "⏳ Waiting for VM to boot and SSH to be ready..."
@@ -307,7 +299,7 @@ def sync_current_state():
             # Extract bundle and update workspace
             update_cmd = f"""
             cd {workspace} &&
-            git fetch /tmp/current.bundle master:temp-master &&
+            git fetch /tmp/current.bundle HEAD:temp-master &&
             git checkout temp-master &&
             git branch -D master 2>/dev/null || true &&
             git checkout -b master &&
@@ -332,13 +324,12 @@ def sync_current_state():
 
 
 @test.command()
-@click.option("--vm-engine", type=click.Choice(["qemu", "firecracker"]), default="qemu", help="VM engine to use")
-def unit(vm_engine):
+def unit():
     """Run Rust unit tests in TDX test VM"""
-    click.echo(f"🧪 Running unit tests in TDX test VM ({vm_engine})...")
+    click.echo("🧪 Running unit tests in TDX test VM (firecracker)...")
 
     # Ensure test VM is running and synced
-    if not sync_and_ensure_test_vm(vm_engine):
+    if not sync_and_ensure_test_vm():
         return
 
     config_manager = GuardianConfig()
