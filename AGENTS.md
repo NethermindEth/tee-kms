@@ -4,8 +4,21 @@
 
 - `cargo build` - Build all workspace crates
 - `cargo test` - Run Rust unit tests
-- `guardian test run` - Run Python E2E tests via SSH to TDX hardware
+- `guardian test unit --vm <vm-name>` - Run Rust tests in persistent TDX VM
+- `guardian test integration --vm <vm-name>` - Run Python E2E tests via SSH to TDX hardware
 - Do not run cargo fmt commands (handled by pre-commit hooks)
+
+## Persistent VM Commands
+
+- `guardian vm start --vm-id <name>` - Start persistent TDX VM with SSH access
+- `guardian vm stop --vm-id <name>` - Stop persistent VM
+- `guardian vm list` - List all VMs and their status
+- `guardian vm status --vm-id <name>` - Check detailed VM status
+- `guardian ssh <vm-name>` - Open interactive SSH session to VM
+- `guardian ssh <vm-name> "command"` - Execute single command in VM
+- `guardian sync --vm <vm-name>` - Sync code to VM
+- `./scripts/setup-test-cluster.sh` - Start 5-node test cluster
+- `./scripts/stop-test-cluster.sh` - Stop test cluster
 
 ## Testing Strategy
 
@@ -26,7 +39,8 @@
 - **Principles**:
   - One test = one scenario
   - Direct HTTP calls, minimal abstractions
-  - Clear setup/teardown with `guardian vm` commands
+  - Use persistent VMs for faster test cycles
+  - Tests detect VM mode via `GUARDIAN_TEST_VM` environment variable
 
 ## Guardian CLI Requirements
 

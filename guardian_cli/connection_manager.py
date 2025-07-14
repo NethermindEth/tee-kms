@@ -34,7 +34,10 @@ class ConnectionManager:
                 line = stdout.readline()
                 if not line:
                     break
-                yield line.decode().rstrip()
+                if isinstance(line, bytes):
+                    yield line.decode().rstrip()
+                else:
+                    yield line.rstrip()
         finally:
             client.close()
 

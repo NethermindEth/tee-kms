@@ -1,4 +1,4 @@
-{ pkgs ? import <nixpkgs> { } }:
+{ pkgs ? import <nixpkgs> { }, workspacePath ? null }:
 
 let
   # Rust toolchain for testing
@@ -52,12 +52,20 @@ let
     halt -f
   '';
 
-  # Base workspace with Cargo.toml and basic structure
-  workspaceBase = pkgs.runCommand "workspace-base" {} ''
-    mkdir -p $out
-    # This will be overlaid with actual synced code
-    echo "# Placeholder workspace" > $out/README.md
-  '';
+  # Base workspace with actual project code or placeholder
+  workspaceBase = if workspacePath != null then
+    pkgs.runCommand "workspace-base" {} ''
+      mkdir -p $out
+      cp -r ${workspacePath}/* $out/
+      # Ensure we have a clean build environment
+      rm -rf $out/target $out/.git 2>/dev/null || true
+    ''
+  else
+    pkgs.runCommand "workspace-base" {} ''
+      mkdir -p $out
+      # This will be overlaid with actual synced code
+      echo "# Placeholder workspace" > $out/README.md
+    '';
 
   # Test initramfs with overlay support
   testInitramfs = pkgs.makeInitrd {
@@ -169,7 +177,10 @@ in pkgs.stdenv.mkDerivation rec {
 
   installPhase = ''
     mkdir -p $out
-    cp arch/x86/boot/bzImage $out/test-kernel
+    # Copy uncompressed kernel for Firecracker
+    cp vmlinux $out/test-kernel
+    # Also copy compressed kernel for QEMU
+    cp arch/x86/boot/bzImage $out/test-kernel-compressed
     cp ${testInitramfs}/initrd $out/test-initramfs.gz
   '';
   
