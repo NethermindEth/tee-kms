@@ -12,6 +12,7 @@ dependencies = [
   "requests-unixsocket>=0.4.1",
   "paramiko>=2.9.0",
   "pyyaml>=6.0",
+  "rich>=13.0.0",
 ]
 
 [project.scripts]

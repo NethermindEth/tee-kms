@@ -82,7 +82,7 @@ class PooledSSHConnection:
                 self.connect()
 
             try:
-                stdin, stdout, stderr = self.client.exec_command(command, timeout=30)
+                stdin, stdout, stderr = self.client.exec_command(command, timeout=600)
                 self.last_used = time.time()
 
                 while True:
@@ -93,11 +93,17 @@ class PooledSSHConnection:
                         yield line.decode().rstrip()
                     else:
                         yield line.rstrip()
+
+                exit_code = stdout.channel.recv_exit_status()
+                if exit_code != 0:
+                    error_output = stderr.read().decode()
+                    raise Exception(f"Command failed with exit code {exit_code}: {error_output}")
+
             except Exception as e:
                 # Connection might be stale, try once more
                 self.is_connected = False
                 self.connect()
-                stdin, stdout, stderr = self.client.exec_command(command, timeout=30)
+                stdin, stdout, stderr = self.client.exec_command(command, timeout=600)
                 self.last_used = time.time()
 
                 while True:
@@ -108,6 +114,11 @@ class PooledSSHConnection:
                         yield line.decode().rstrip()
                     else:
                         yield line.rstrip()
+
+                exit_code = stdout.channel.recv_exit_status()
+                if exit_code != 0:
+                    error_output = stderr.read().decode()
+                    raise Exception(f"Command failed with exit code {exit_code}: {error_output}")
 
     def close(self):
         """Close connection"""

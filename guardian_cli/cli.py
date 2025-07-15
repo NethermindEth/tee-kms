@@ -8,6 +8,7 @@ import time
 from .setup import GuardianSetup
 from .config import GuardianConfig, get_config
 from .connection_manager import get_connection_manager
+from .rich_display import create_rich_display
 
 # Test VM constants
 TEST_VM_NAME = "test-vm"
@@ -360,7 +361,7 @@ def verify_network_ready():
     return True
 
 
-def sync_and_ensure_test_vm():
+def sync_and_ensure_test_vm(use_rich_display=False):
     """Sync code and ensure test VM is running with simplified Nix-only approach"""
     config_manager = get_config()
     if not config_manager.exists():
@@ -371,149 +372,308 @@ def sync_and_ensure_test_vm():
     conn_manager = get_connection_manager(config)
     workspace = config["paths"]["workspace"]
 
-    # Sync current state to remote
-    if not sync_current_state():
-        return False
+    if use_rich_display:
+        display = create_rich_display()
 
-    # Let nix handle rebuilds (nix caching makes this fast)
-    build_cmd = f"""
-    cd {workspace} &&
-    
-    echo "🔨 Building TDX test VM..."
-    /nix/var/nix/profiles/default/bin/nix-build nix/test-vm.nix -o test-vm &&
-    echo "✅ VM built: $(readlink test-vm)"
-    """
+        with display.live_display() as update:
+            # Sync current state to remote
+            display.start_step("Syncing code to remote host")
+            if not sync_current_state():
+                display.complete_step(success=False)
+                return False
+            display.complete_step(success=True)
 
-    click.echo("🔄 Checking VM build status on remote...")
-    stdout, stderr = conn_manager.execute_command(build_cmd)
-    click.echo(f"📤 Build stdout: {stdout}")
-    if stderr and "error" in stderr.lower():
-        click.echo(f"❌ Failed to build test VM: {stderr}")
-        return False
+            # Let nix handle rebuilds (nix caching makes this fast)
+            build_cmd = f"""
+            cd {workspace} &&
+            
+            echo "🔨 Building TDX test VM..."
+            /nix/var/nix/profiles/default/bin/nix-build nix/test-vm.nix -o test-vm &&
+            echo "✅ VM built: $(readlink test-vm)"
+            """
 
-    # Verify network is ready after VM is built
-    click.echo("🌐 Verifying network configuration...")
-    if not verify_network_ready():
-        click.echo("❌ Network not ready. Setting up networking...")
-        if not setup_host_networking():
-            click.echo("❌ Failed to setup networking. Please run 'guardian network setup' manually.")
+            display.start_step("Building TDX test VM")
+            try:
+                display.run_command_streaming(conn_manager.execute_command_streaming(build_cmd), update)
+                display.complete_step(success=True)
+            except Exception as e:
+                display.add_output(f"❌ Failed to build test VM: {e}", important=True)
+                display.complete_step(success=False)
+                return False
+
+            # Verify network is ready after VM is built
+            display.start_step("Verifying network configuration")
+            if not verify_network_ready():
+                display.add_output("❌ Network not ready. Setting up networking...", important=True)
+                if not setup_host_networking():
+                    display.add_output(
+                        "❌ Failed to setup networking. Please run 'guardian network setup' manually.", important=True
+                    )
+                    display.complete_step(success=False)
+                    return False
+            display.complete_step(success=True)
+
+            # Set up and start TDX test VM
+            setup_cmd = f"""
+            cd {workspace} &&
+            echo "📁 Using VM files from: $(readlink test-vm)"
+            mkdir -p test-vm-instance &&
+            cd test-vm-instance &&
+            
+            # Copy files from nix result
+            echo "📁 Setting up VM files..."
+            rm -f vmlinux rootfs.img launch-firecracker-vm.sh 2>/dev/null || true &&
+            
+            if [ -f ../test-vm/vmlinux ]; then
+                cp -L ../test-vm/vmlinux . && echo "✅ Copied vmlinux"
+            else
+                echo "❌ vmlinux not found in ../test-vm/"
+                exit 1
+            fi &&
+            
+            if [ -f ../test-vm/rootfs.img ]; then
+                cp -L ../test-vm/rootfs.img . && echo "✅ Copied rootfs.img"
+            else
+                echo "❌ rootfs.img not found in ../test-vm/"
+                exit 1
+            fi &&
+            
+            if [ -f ../test-vm/launch-firecracker-vm.sh ]; then
+                cp -L ../test-vm/launch-firecracker-vm.sh . && echo "✅ Copied launch script"
+            else
+                echo "❌ launch-firecracker-vm.sh not found in ../test-vm/"
+                exit 1
+            fi &&
+            
+            # Set permissions
+            chmod 644 vmlinux rootfs.img &&
+            chmod +x launch-firecracker-vm.sh &&
+            
+            # Kill existing VM if running
+            if [ -f vm.pid ] && kill -0 $(cat vm.pid) 2>/dev/null; then
+                echo "🔄 Stopping existing VM..."
+                kill $(cat vm.pid) || true
+                sleep 2
+                rm -f vm.pid
+            fi &&
+            
+            # Start Firecracker VM
+            echo "🔥 Starting Firecracker VM..."
+            ./launch-firecracker-vm.sh > vm.log 2>&1 &
+            SHELL_PID=$!
+            
+            # Wait for actual Firecracker process to start
+            sleep 2
+            FIRECRACKER_PID=$(pgrep -f "firecracker.*api-sock" | head -1)
+            if [ -n "$FIRECRACKER_PID" ]; then
+                echo $FIRECRACKER_PID > vm.pid
+                echo "✅ Firecracker started (PID: $FIRECRACKER_PID)"
+            else
+                echo "❌ Firecracker process not found"
+                exit 1
+            fi &&
+            
+            # Wait for SSH to be ready (direct connection to guest IP)
+            echo "⏳ Waiting for VM to boot and SSH to be ready..."
+            for i in {{1..30}}; do
+                if ssh -o ConnectTimeout=3 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null guardian@172.16.0.2 "echo 'ready'" 2>/dev/null; then
+                    echo "✅ VM ready (attempt $i)"
+                    break
+                fi
+                if [ $i -eq 30 ]; then
+                    echo "❌ VM failed to start after 2.5 minutes"
+                    echo "VM log:"
+                    tail -20 vm.log
+                    exit 1
+                fi
+                if [ $((i % 5)) -eq 0 ]; then
+                    echo "Attempt $i/30: Still waiting..."
+                fi
+                sleep 5
+            done
+            """
+
+            display.start_step("Setting up and starting TDX test VM")
+            try:
+                display.run_command_streaming(conn_manager.execute_command_streaming(setup_cmd), update)
+                display.complete_step(success=True)
+            except Exception as e:
+                display.add_output(f"❌ Failed to setup test VM: {e}", important=True)
+                display.complete_step(success=False)
+                return False
+
+            # Sync workspace to TDX test VM
+            sync_cmd = f"""
+            cd {workspace}/test-vm-instance &&
+            rsync -avz --delete \
+                --exclude target/ \
+                --exclude .git/ \
+                --exclude test-vm/ \
+                --exclude test-vm-instance/ \
+                -e "ssh -o StrictHostKeyChecking=no" \
+                {workspace}/ guardian@172.16.0.2:/workspace/
+            """
+
+            display.start_step("Syncing code to test VM")
+            try:
+                stdout, stderr = conn_manager.execute_command(sync_cmd)
+                if stderr and "error" in stderr.lower():
+                    display.add_output(f"❌ Failed to sync to test VM: {stderr}", important=True)
+                    display.complete_step(success=False)
+                    return False
+                display.add_output("✅ Code synced to test VM", important=True)
+                display.complete_step(success=True)
+                return True
+            except Exception as e:
+                display.add_output(f"❌ Test VM sync failed: {e}", important=True)
+                display.complete_step(success=False)
+                return False
+    else:
+        # Original implementation for backward compatibility
+        # Sync current state to remote
+        if not sync_current_state():
             return False
 
-    # Set up and start TDX test VM
-    setup_cmd = f"""
-    cd {workspace} &&
-    echo "📁 Using VM files from: $(readlink test-vm)"
-    mkdir -p test-vm-instance &&
-    cd test-vm-instance &&
-    
-    # Copy files from nix result
-    echo "📁 Setting up VM files..."
-    rm -f vmlinux rootfs.img launch-firecracker-vm.sh 2>/dev/null || true &&
-    
-    if [ -f ../test-vm/vmlinux ]; then
-        cp -L ../test-vm/vmlinux . && echo "✅ Copied vmlinux"
-    else
-        echo "❌ vmlinux not found in ../test-vm/"
-        exit 1
-    fi &&
-    
-    if [ -f ../test-vm/rootfs.img ]; then
-        cp -L ../test-vm/rootfs.img . && echo "✅ Copied rootfs.img"
-    else
-        echo "❌ rootfs.img not found in ../test-vm/"
-        exit 1
-    fi &&
-    
-    if [ -f ../test-vm/launch-firecracker-vm.sh ]; then
-        cp -L ../test-vm/launch-firecracker-vm.sh . && echo "✅ Copied launch script"
-    else
-        echo "❌ launch-firecracker-vm.sh not found in ../test-vm/"
-        exit 1
-    fi &&
-    
-    # Set permissions
-    chmod 644 vmlinux rootfs.img &&
-    chmod +x launch-firecracker-vm.sh &&
-    
-    # Kill existing VM if running
-    if [ -f vm.pid ] && kill -0 $(cat vm.pid) 2>/dev/null; then
-        echo "🔄 Stopping existing VM..."
-        kill $(cat vm.pid) || true
-        sleep 2
-        rm -f vm.pid
-    fi &&
-    
-    # Start Firecracker VM
-    echo "🔥 Starting Firecracker VM..."
-    ./launch-firecracker-vm.sh > vm.log 2>&1 &
-    SHELL_PID=$!
-    
-    # Wait for actual Firecracker process to start
-    sleep 2
-    FIRECRACKER_PID=$(pgrep -f "firecracker.*api-sock" | head -1)
-    if [ -n "$FIRECRACKER_PID" ]; then
-        echo $FIRECRACKER_PID > vm.pid
-        echo "✅ Firecracker started (PID: $FIRECRACKER_PID)"
-    else
-        echo "❌ Firecracker process not found"
-        exit 1
-    fi &&
-    
-    # Wait for SSH to be ready (direct connection to guest IP)
-    echo "⏳ Waiting for VM to boot and SSH to be ready..."
-    for i in {{1..30}}; do
-        if ssh -o ConnectTimeout=3 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null guardian@172.16.0.2 "echo 'ready'" 2>/dev/null; then
-            echo "✅ VM ready (attempt $i)"
-            break
-        fi
-        if [ $i -eq 30 ]; then
-            echo "❌ VM failed to start after 2.5 minutes"
-            echo "VM log:"
-            tail -20 vm.log
-            exit 1
-        fi
-        if [ $((i % 5)) -eq 0 ]; then
-            echo "Attempt $i/30: Still waiting..."
-        fi
-        sleep 5
-    done
-    """
+        # Let nix handle rebuilds (nix caching makes this fast)
+        build_cmd = f"""
+        cd {workspace} &&
+        
+        echo "🔨 Building TDX test VM..."
+        /nix/var/nix/profiles/default/bin/nix-build nix/test-vm.nix -o test-vm &&
+        echo "✅ VM built: $(readlink test-vm)"
+        """
 
-    click.echo("🔄 Setting up and starting TDX test VM...")
-    try:
-        for line in conn_manager.execute_command_streaming(setup_cmd):
-            click.echo(line)
-    except Exception as e:
-        click.echo(f"❌ Failed to setup test VM: {e}")
-        return False
-
-    # Sync workspace to TDX test VM
-    sync_cmd = f"""
-    cd {workspace}/test-vm-instance &&
-    rsync -avz --delete \
-        --exclude target/ \
-        --exclude .git/ \
-        --exclude test-vm/ \
-        --exclude test-vm-instance/ \
-        -e "ssh -o StrictHostKeyChecking=no" \
-        {workspace}/ guardian@172.16.0.2:/workspace/
-    """
-
-    try:
-        stdout, stderr = conn_manager.execute_command(sync_cmd)
+        click.echo("🔄 Checking VM build status on remote...")
+        stdout, stderr = conn_manager.execute_command(build_cmd)
+        click.echo(f"📤 Build stdout: {stdout}")
         if stderr and "error" in stderr.lower():
-            click.echo(f"❌ Failed to sync to test VM: {stderr}")
+            click.echo(f"❌ Failed to build test VM: {stderr}")
             return False
-        click.echo("✅ Code synced to test VM")
-        return True
-    except Exception as e:
-        click.echo(f"❌ Test VM sync failed: {e}")
-        return False
+
+        # Verify network is ready after VM is built
+        click.echo("🌐 Verifying network configuration...")
+        if not verify_network_ready():
+            click.echo("❌ Network not ready. Setting up networking...")
+            if not setup_host_networking():
+                click.echo("❌ Failed to setup networking. Please run 'guardian network setup' manually.")
+                return False
+
+        # Set up and start TDX test VM
+        setup_cmd = f"""
+        cd {workspace} &&
+        echo "📁 Using VM files from: $(readlink test-vm)"
+        mkdir -p test-vm-instance &&
+        cd test-vm-instance &&
+        
+        # Copy files from nix result
+        echo "📁 Setting up VM files..."
+        rm -f vmlinux rootfs.img launch-firecracker-vm.sh 2>/dev/null || true &&
+        
+        if [ -f ../test-vm/vmlinux ]; then
+            cp -L ../test-vm/vmlinux . && echo "✅ Copied vmlinux"
+        else
+            echo "❌ vmlinux not found in ../test-vm/"
+            exit 1
+        fi &&
+        
+        if [ -f ../test-vm/rootfs.img ]; then
+            cp -L ../test-vm/rootfs.img . && echo "✅ Copied rootfs.img"
+        else
+            echo "❌ rootfs.img not found in ../test-vm/"
+            exit 1
+        fi &&
+        
+        if [ -f ../test-vm/launch-firecracker-vm.sh ]; then
+            cp -L ../test-vm/launch-firecracker-vm.sh . && echo "✅ Copied launch script"
+        else
+            echo "❌ launch-firecracker-vm.sh not found in ../test-vm/"
+            exit 1
+        fi &&
+        
+        # Set permissions
+        chmod 644 vmlinux rootfs.img &&
+        chmod +x launch-firecracker-vm.sh &&
+        
+        # Kill existing VM if running
+        if [ -f vm.pid ] && kill -0 $(cat vm.pid) 2>/dev/null; then
+            echo "🔄 Stopping existing VM..."
+            kill $(cat vm.pid) || true
+            sleep 2
+            rm -f vm.pid
+        fi &&
+        
+        # Start Firecracker VM
+        echo "🔥 Starting Firecracker VM..."
+        ./launch-firecracker-vm.sh > vm.log 2>&1 &
+        SHELL_PID=$!
+        
+        # Wait for actual Firecracker process to start
+        sleep 2
+        FIRECRACKER_PID=$(pgrep -f "firecracker.*api-sock" | head -1)
+        if [ -n "$FIRECRACKER_PID" ]; then
+            echo $FIRECRACKER_PID > vm.pid
+            echo "✅ Firecracker started (PID: $FIRECRACKER_PID)"
+        else
+            echo "❌ Firecracker process not found"
+            exit 1
+        fi &&
+        
+        # Wait for SSH to be ready (direct connection to guest IP)
+        echo "⏳ Waiting for VM to boot and SSH to be ready..."
+        for i in {{1..30}}; do
+            if ssh -o ConnectTimeout=3 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null guardian@172.16.0.2 "echo 'ready'" 2>/dev/null; then
+                echo "✅ VM ready (attempt $i)"
+                break
+            fi
+            if [ $i -eq 30 ]; then
+                echo "❌ VM failed to start after 2.5 minutes"
+                echo "VM log:"
+                tail -20 vm.log
+                exit 1
+            fi
+            if [ $((i % 5)) -eq 0 ]; then
+                echo "Attempt $i/30: Still waiting..."
+            fi
+            sleep 5
+        done
+        """
+
+        click.echo("🔄 Setting up and starting TDX test VM...")
+        try:
+            for line in conn_manager.execute_command_streaming(setup_cmd):
+                click.echo(line)
+        except Exception as e:
+            click.echo(f"❌ Failed to setup test VM: {e}")
+            return False
+
+        # Sync workspace to TDX test VM
+        sync_cmd = f"""
+        cd {workspace}/test-vm-instance &&
+        rsync -avz --delete \
+            --exclude target/ \
+            --exclude .git/ \
+            --exclude test-vm/ \
+            --exclude test-vm-instance/ \
+            -e "ssh -o StrictHostKeyChecking=no" \
+            {workspace}/ guardian@172.16.0.2:/workspace/
+        """
+
+        try:
+            stdout, stderr = conn_manager.execute_command(sync_cmd)
+            if stderr and "error" in stderr.lower():
+                click.echo(f"❌ Failed to sync to test VM: {stderr}")
+                return False
+            click.echo("✅ Code synced to test VM")
+            return True
+        except Exception as e:
+            click.echo(f"❌ Test VM sync failed: {e}")
+            return False
 
 
 @cli.command()
 @click.argument("command", nargs=-1)
-def ssh(command):
+@click.option("--rich", is_flag=True, help="Use rich display interface")
+def ssh(command, rich):
     """SSH into test VM for debugging"""
     config_manager = get_config()
     if not config_manager.exists():
@@ -524,12 +684,33 @@ def ssh(command):
     conn_manager = get_connection_manager(config)
     workspace = config["paths"]["workspace"]
 
-    # Ensure test VM is running and synced
-    if not sync_and_ensure_test_vm():
-        return
+    if command and rich:
+        # Execute single command with rich display
+        cmd_str = " ".join(command)
+        ssh_cmd = f"""
+        cd {workspace}/test-vm-instance &&
+        ssh -o ConnectTimeout=10 -o StrictHostKeyChecking=no guardian@172.16.0.2 "{cmd_str}"
+        """
 
-    if command:
-        # Execute single command
+        # Ensure test VM is running and synced
+        if not sync_and_ensure_test_vm(use_rich_display=True):
+            return
+
+        display = create_rich_display()
+        with display.live_display() as update:
+            display.start_step(f"Executing command: {cmd_str}")
+            try:
+                display.run_command_streaming(conn_manager.execute_command_streaming(ssh_cmd), update)
+                display.complete_step(success=True)
+            except Exception as e:
+                display.add_output(f"❌ Command failed: {e}", important=True)
+                display.complete_step(success=False)
+    elif command:
+        # Execute single command without rich display
+        # Ensure test VM is running and synced
+        if not sync_and_ensure_test_vm():
+            return
+
         cmd_str = " ".join(command)
         ssh_cmd = f"""
         cd {workspace}/test-vm-instance &&
@@ -542,7 +723,11 @@ def ssh(command):
         except Exception as e:
             click.echo(f"❌ Command failed: {e}")
     else:
-        # Interactive SSH session
+        # Interactive SSH session (rich display not applicable)
+        # Ensure test VM is running and synced
+        if not sync_and_ensure_test_vm():
+            return
+
         ssh_cmd = f"ssh -o StrictHostKeyChecking=no guardian@172.16.0.2"
 
         try:
@@ -656,115 +841,241 @@ def sync_current_state():
 
 
 @test.command()
-def unit():
+@click.option("--rich", is_flag=True, help="Use rich display interface")
+def unit(rich):
     """Run Rust unit tests in TDX test VM"""
-    click.echo("🧪 Running unit tests in TDX test VM (firecracker)...")
+    if rich:
+        click.echo("🧪 Running unit tests in TDX test VM (firecracker) with rich display...")
 
-    # Ensure test VM is running and synced
-    if not sync_and_ensure_test_vm():
-        return
+        # Ensure test VM is running and synced
+        if not sync_and_ensure_test_vm(use_rich_display=True):
+            return
 
-    config_manager = get_config()
-    conn_manager = get_connection_manager(config_manager.get())
-    workspace = config_manager.get_paths_config()["workspace"]
+        config_manager = get_config()
+        conn_manager = get_connection_manager(config_manager.get())
+        workspace = config_manager.get_paths_config()["workspace"]
 
-    # Run tests in TDX test VM
-    test_cmd = f"""
-    cd {workspace}/test-vm-instance &&
-    ssh -o StrictHostKeyChecking=no guardian@172.16.0.2 "cd /workspace && cargo test --workspace"
-    """
+        # Run tests in TDX test VM with rich display
+        test_cmd = f"""
+        cd {workspace}/test-vm-instance &&
+        ssh -o StrictHostKeyChecking=no guardian@172.16.0.2 "cd /workspace && cargo test --workspace"
+        """
 
-    try:
-        for line in conn_manager.execute_command_streaming(test_cmd):
-            click.echo(line)
-    except Exception as e:
-        click.echo(f"❌ Unit tests failed: {e}")
+        display = create_rich_display()
+        with display.live_display() as update:
+            display.start_step("Running Rust unit tests in TDX test VM")
+            try:
+                display.run_command_streaming(conn_manager.execute_command_streaming(test_cmd), update)
+                display.complete_step(success=True)
+            except Exception as e:
+                display.add_output(f"❌ Unit tests failed: {e}", important=True)
+                display.complete_step(success=False)
+    else:
+        click.echo("🧪 Running unit tests in TDX test VM (firecracker)...")
+
+        # Ensure test VM is running and synced
+        if not sync_and_ensure_test_vm():
+            return
+
+        config_manager = get_config()
+        conn_manager = get_connection_manager(config_manager.get())
+        workspace = config_manager.get_paths_config()["workspace"]
+
+        # Run tests in TDX test VM
+        test_cmd = f"""
+        cd {workspace}/test-vm-instance &&
+        ssh -o StrictHostKeyChecking=no guardian@172.16.0.2 "cd /workspace && cargo test --workspace"
+        """
+
+        try:
+            for line in conn_manager.execute_command_streaming(test_cmd):
+                click.echo(line)
+        except Exception as e:
+            click.echo(f"❌ Unit tests failed: {e}")
 
 
 @test.command()
 @click.option("--file", help="Specific test file to run")
-def integration(file):
+@click.option("--rich", is_flag=True, help="Use rich display interface")
+def integration(file, rich):
     """Run Python integration tests against production cluster"""
-    click.echo("🧪 Running integration tests against production cluster...")
+    if rich:
+        click.echo("🧪 Running integration tests against production cluster with rich display...")
 
-    config_manager = get_config()
-    conn_manager = get_connection_manager(config_manager.get())
-    workspace = config_manager.get_paths_config()["workspace"]
+        config_manager = get_config()
+        conn_manager = get_connection_manager(config_manager.get())
+        workspace = config_manager.get_paths_config()["workspace"]
 
-    # Sync code to remote
-    if not sync_current_state():
-        return
+        display = create_rich_display()
+        with display.live_display() as update:
+            # Sync code to remote
+            display.start_step("Syncing code to remote host")
+            if not sync_current_state():
+                display.complete_step(success=False)
+                return
+            display.complete_step(success=True)
 
-    # Start production cluster and run tests
-    if file:
-        cmd = f"""
-        cd {workspace} &&
-        echo "🚀 Starting production cluster..." &&
-        ./scripts/setup-test-cluster.sh &&
-        echo "🧪 Running integration tests..." &&
-        GUARDIAN_TEST_VM=node1 python3 -m pytest tests/{file} -v &&
-        echo "🛑 Stopping production cluster..." &&
-        ./scripts/stop-test-cluster.sh
-        """
+            # Start production cluster and run tests
+            if file:
+                cmd = f"""
+                cd {workspace} &&
+                echo "🚀 Starting production cluster..." &&
+                ./scripts/setup-test-cluster.sh &&
+                echo "🧪 Running integration tests..." &&
+                GUARDIAN_TEST_VM=node1 python3 -m pytest tests/{file} -v &&
+                echo "🛑 Stopping production cluster..." &&
+                ./scripts/stop-test-cluster.sh
+                """
+                step_desc = f"Running integration tests for {file}"
+            else:
+                cmd = f"""
+                cd {workspace} &&
+                echo "🚀 Starting production cluster..." &&
+                ./scripts/setup-test-cluster.sh &&
+                echo "🧪 Running integration tests..." &&
+                GUARDIAN_TEST_VM=node1 python3 -m pytest tests/ -v &&
+                echo "🛑 Stopping production cluster..." &&
+                ./scripts/stop-test-cluster.sh
+                """
+                step_desc = "Running all integration tests"
+
+            display.start_step(step_desc)
+            try:
+                display.run_command_streaming(conn_manager.execute_command_streaming(cmd), update)
+                display.complete_step(success=True)
+            except Exception as e:
+                display.add_output(f"❌ Integration tests failed: {e}", important=True)
+                display.complete_step(success=False)
     else:
-        cmd = f"""
-        cd {workspace} &&
-        echo "🚀 Starting production cluster..." &&
-        ./scripts/setup-test-cluster.sh &&
-        echo "🧪 Running integration tests..." &&
-        GUARDIAN_TEST_VM=node1 python3 -m pytest tests/ -v &&
-        echo "🛑 Stopping production cluster..." &&
-        ./scripts/stop-test-cluster.sh
-        """
+        click.echo("🧪 Running integration tests against production cluster...")
 
-    try:
-        for line in conn_manager.execute_command_streaming(cmd):
-            click.echo(line)
-    except Exception as e:
-        click.echo(f"❌ Integration tests failed: {e}")
+        config_manager = get_config()
+        conn_manager = get_connection_manager(config_manager.get())
+        workspace = config_manager.get_paths_config()["workspace"]
+
+        # Sync code to remote
+        if not sync_current_state():
+            return
+
+        # Start production cluster and run tests
+        if file:
+            cmd = f"""
+            cd {workspace} &&
+            echo "🚀 Starting production cluster..." &&
+            ./scripts/setup-test-cluster.sh &&
+            echo "🧪 Running integration tests..." &&
+            GUARDIAN_TEST_VM=node1 python3 -m pytest tests/{file} -v &&
+            echo "🛑 Stopping production cluster..." &&
+            ./scripts/stop-test-cluster.sh
+            """
+        else:
+            cmd = f"""
+            cd {workspace} &&
+            echo "🚀 Starting production cluster..." &&
+            ./scripts/setup-test-cluster.sh &&
+            echo "🧪 Running integration tests..." &&
+            GUARDIAN_TEST_VM=node1 python3 -m pytest tests/ -v &&
+            echo "🛑 Stopping production cluster..." &&
+            ./scripts/stop-test-cluster.sh
+            """
+
+        try:
+            for line in conn_manager.execute_command_streaming(cmd):
+                click.echo(line)
+        except Exception as e:
+            click.echo(f"❌ Integration tests failed: {e}")
 
 
 @test.command()
 @click.option("--file", help="Specific chaos test file to run")
-def chaos(file):
+@click.option("--rich", is_flag=True, help="Use rich display interface")
+def chaos(file, rich):
     """Run chaos tests against production cluster"""
-    click.echo("🧪 Running chaos tests against production cluster...")
+    if rich:
+        click.echo("🧪 Running chaos tests against production cluster with rich display...")
 
-    config_manager = get_config()
-    conn_manager = get_connection_manager(config_manager.get())
-    workspace = config_manager.get_paths_config()["workspace"]
+        config_manager = get_config()
+        conn_manager = get_connection_manager(config_manager.get())
+        workspace = config_manager.get_paths_config()["workspace"]
 
-    # Sync code to remote
-    if not sync_current_state():
-        return
+        display = create_rich_display()
+        with display.live_display() as update:
+            # Sync code to remote
+            display.start_step("Syncing code to remote host")
+            if not sync_current_state():
+                display.complete_step(success=False)
+                return
+            display.complete_step(success=True)
 
-    # Start production cluster and run chaos tests
-    if file:
-        cmd = f"""
-        cd {workspace} &&
-        echo "🚀 Starting production cluster..." &&
-        ./scripts/setup-test-cluster.sh &&
-        echo "🧪 Running chaos tests..." &&
-        GUARDIAN_TEST_VM=node1 python3 -m pytest tests/{file} -v &&
-        echo "🛑 Stopping production cluster..." &&
-        ./scripts/stop-test-cluster.sh
-        """
+            # Start production cluster and run chaos tests
+            if file:
+                cmd = f"""
+                cd {workspace} &&
+                echo "🚀 Starting production cluster..." &&
+                ./scripts/setup-test-cluster.sh &&
+                echo "🧪 Running chaos tests..." &&
+                GUARDIAN_TEST_VM=node1 python3 -m pytest tests/{file} -v &&
+                echo "🛑 Stopping production cluster..." &&
+                ./scripts/stop-test-cluster.sh
+                """
+                step_desc = f"Running chaos tests for {file}"
+            else:
+                cmd = f"""
+                cd {workspace} &&
+                echo "🚀 Starting production cluster..." &&
+                ./scripts/setup-test-cluster.sh &&
+                echo "🧪 Running chaos tests..." &&
+                GUARDIAN_TEST_VM=node1 python3 -m pytest tests/test_chaos.py -v &&
+                echo "🛑 Stopping production cluster..." &&
+                ./scripts/stop-test-cluster.sh
+                """
+                step_desc = "Running chaos tests"
+
+            display.start_step(step_desc)
+            try:
+                display.run_command_streaming(conn_manager.execute_command_streaming(cmd), update)
+                display.complete_step(success=True)
+            except Exception as e:
+                display.add_output(f"❌ Chaos tests failed: {e}", important=True)
+                display.complete_step(success=False)
     else:
-        cmd = f"""
-        cd {workspace} &&
-        echo "🚀 Starting production cluster..." &&
-        ./scripts/setup-test-cluster.sh &&
-        echo "🧪 Running chaos tests..." &&
-        GUARDIAN_TEST_VM=node1 python3 -m pytest tests/test_chaos.py -v &&
-        echo "🛑 Stopping production cluster..." &&
-        ./scripts/stop-test-cluster.sh
-        """
+        click.echo("🧪 Running chaos tests against production cluster...")
 
-    try:
-        for line in conn_manager.execute_command_streaming(cmd):
-            click.echo(line)
-    except Exception as e:
-        click.echo(f"❌ Chaos tests failed: {e}")
+        config_manager = get_config()
+        conn_manager = get_connection_manager(config_manager.get())
+        workspace = config_manager.get_paths_config()["workspace"]
+
+        # Sync code to remote
+        if not sync_current_state():
+            return
+
+        # Start production cluster and run chaos tests
+        if file:
+            cmd = f"""
+            cd {workspace} &&
+            echo "🚀 Starting production cluster..." &&
+            ./scripts/setup-test-cluster.sh &&
+            echo "🧪 Running chaos tests..." &&
+            GUARDIAN_TEST_VM=node1 python3 -m pytest tests/{file} -v &&
+            echo "🛑 Stopping production cluster..." &&
+            ./scripts/stop-test-cluster.sh
+            """
+        else:
+            cmd = f"""
+            cd {workspace} &&
+            echo "🚀 Starting production cluster..." &&
+            ./scripts/setup-test-cluster.sh &&
+            echo "🧪 Running chaos tests..." &&
+            GUARDIAN_TEST_VM=node1 python3 -m pytest tests/test_chaos.py -v &&
+            echo "🛑 Stopping production cluster..." &&
+            ./scripts/stop-test-cluster.sh
+            """
+
+        try:
+            for line in conn_manager.execute_command_streaming(cmd):
+                click.echo(line)
+        except Exception as e:
+            click.echo(f"❌ Chaos tests failed: {e}")
 
 
 # VM Management Commands
