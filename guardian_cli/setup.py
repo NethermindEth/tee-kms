@@ -4,12 +4,12 @@ import click
 import paramiko
 from pathlib import Path
 import subprocess
-from .config import GuardianConfig
+from .config import GuardianConfig, get_config
 
 
 class GuardianSetup:
     def __init__(self):
-        self.config_manager = GuardianConfig()
+        self.config_manager = get_config()
 
     def run_setup(self):
         """Interactive setup wizard"""

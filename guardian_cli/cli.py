@@ -6,7 +6,7 @@ import tempfile
 import os
 import time
 from .setup import GuardianSetup
-from .config import GuardianConfig
+from .config import GuardianConfig, get_config
 from .connection_manager import get_connection_manager
 
 # Test VM constants
@@ -37,7 +37,7 @@ def setup():
 @cli.command()
 def config():
     """Show current configuration"""
-    config_manager = GuardianConfig()
+    config_manager = get_config()
     if not config_manager.exists():
         click.echo("❌ Not configured. Run 'guardian setup' first.")
         return
@@ -73,26 +73,112 @@ def status():
         click.echo("Run 'guardian network setup' to configure networking")
 
 
-def setup_host_networking():
-    """Minimal, reliable network setup for Firecracker VMs"""
+@network.command()
+def show():
+    """Show detailed network configuration"""
+    click.echo("🌐 Firecracker Network Configuration")
+    click.echo("=" * 50)
 
-    def run_cmd(cmd, description):
+    # TAP Device Status
+    click.echo("\n📡 TAP Device:")
+    result = subprocess.run(["ip", "addr", "show", TAP_NAME], capture_output=True, text=True)
+    if result.returncode == 0:
+        lines = result.stdout.strip().split("\n")
+        for line in lines:
+            if TAP_NAME in line or "inet " in line or "state " in line:
+                click.echo(f"   {line.strip()}")
+    else:
+        click.echo(f"   ❌ {TAP_NAME} not found")
+
+    # IP Forwarding
+    click.echo("\n🔄 IP Forwarding:")
+    try:
+        with open("/proc/sys/net/ipv4/ip_forward", "r") as f:
+            forwarding = f.read().strip()
+            status = "✅ Enabled" if forwarding == "1" else "❌ Disabled"
+            click.echo(f"   {status}")
+    except:
+        click.echo("   ❌ Cannot check")
+
+    # nftables Configuration
+    click.echo("\n🔥 nftables (Modern):")
+    result = subprocess.run(["sudo", "nft", "list", "table", "firecracker"], capture_output=True, text=True)
+    if result.returncode == 0:
+        click.echo("   ✅ firecracker table exists")
+        # Show key rules
+        if "masquerade" in result.stdout.lower():
+            click.echo("   ✅ NAT masquerade rule configured")
+        if TAP_NAME in result.stdout:
+            click.echo(f"   ✅ Forward rule for {TAP_NAME} configured")
+    else:
+        click.echo("   ❌ firecracker table not found")
+
+    # Legacy iptables check
+    click.echo("\n🔧 Legacy iptables:")
+    result = subprocess.run(["sudo", "iptables", "-t", "nat", "-L", "POSTROUTING"], capture_output=True, text=True)
+    if result.returncode == 0 and GUEST_IP in result.stdout:
+        click.echo("   ⚠️  Legacy iptables rules detected")
+    else:
+        click.echo("   ✅ No conflicting legacy rules")
+
+    # Main Interface
+    click.echo("\n🌍 Main Interface:")
+    result = subprocess.run(["ip", "route", "get", "8.8.8.8"], capture_output=True, text=True)
+    if result.returncode == 0:
+        for part in result.stdout.split():
+            if part == "dev":
+                idx = result.stdout.split().index(part)
+                if idx + 1 < len(result.stdout.split()):
+                    main_iface = result.stdout.split()[idx + 1]
+                    click.echo(f"   Interface: {main_iface}")
+                    break
+
+    # Connectivity Test
+    click.echo("\n🔗 Connectivity:")
+    result = subprocess.run(["ping", "-c", "1", "-W", "2", TAP_IP], capture_output=True, text=True)
+    if result.returncode == 0:
+        click.echo(f"   ✅ TAP gateway {TAP_IP} reachable")
+    else:
+        click.echo(f"   ❌ TAP gateway {TAP_IP} unreachable")
+
+    click.echo("\n" + "=" * 50)
+    click.echo("💡 Configuration Summary:")
+    click.echo(f"   TAP Device: {TAP_NAME} ({TAP_IP}{SUBNET_MASK})")
+    click.echo(f"   Guest IP: {GUEST_IP}")
+    click.echo(f"   Firewall: nftables (recommended)")
+    click.echo(f"   Status: {'✅ Ready' if verify_network_ready() else '❌ Not Ready'}")
+
+
+def setup_host_networking():
+    """Modern nftables-based network setup for Firecracker VMs (following official recommendations)"""
+
+    def run_cmd(cmd, description, ignore_errors=False):
         """Run command with simple error handling"""
         result = subprocess.run(f"sudo {cmd}", shell=True, capture_output=True, text=True)
-        if result.returncode != 0:
+        if result.returncode != 0 and not ignore_errors:
             click.echo(f"❌ {description} failed: {result.stderr.strip()}")
             return False
         click.echo(f"✅ {description}")
         return True
 
-    click.echo("🌐 Setting up Firecracker networking...")
+    def check_nft_available():
+        """Check if nftables is available"""
+        result = subprocess.run("which nft", shell=True, capture_output=True)
+        return result.returncode == 0
+
+    click.echo("🌐 Setting up Firecracker networking (nftables)...")
+
+    # Check nftables availability
+    if not check_nft_available():
+        click.echo("❌ nftables (nft) not available. Install with: sudo apt install nftables")
+        return False
 
     # 1. Ensure TUN module is loaded
     if not run_cmd("modprobe tun", "Load TUN module"):
         return False
 
     # 2. Create TAP device (delete first if exists)
-    run_cmd(f"ip link delete {TAP_NAME}", "Clean existing TAP device")  # Ignore errors
+    run_cmd(f"ip link delete {TAP_NAME}", "Clean existing TAP device", ignore_errors=True)
     if not run_cmd(f"ip tuntap add {TAP_NAME} mode tap", f"Create TAP device {TAP_NAME}"):
         return False
 
@@ -127,58 +213,103 @@ def setup_host_networking():
 
     click.echo(f"✅ Main interface: {main_iface}")
 
-    # 6. Setup NAT (remove existing rules first)
-    run_cmd(f"iptables -t nat -D POSTROUTING -s {GUEST_IP}/32 -o {main_iface} -j MASQUERADE", "Remove old NAT rule")
-    run_cmd(f"iptables -D FORWARD -i {TAP_NAME} -o {main_iface} -j ACCEPT", "Remove old forward rule")
-    run_cmd(
-        f"iptables -D FORWARD -i {main_iface} -o {TAP_NAME} -m state --state RELATED,ESTABLISHED -j ACCEPT",
-        "Remove old return rule",
-    )
+    # 6. Setup nftables (modern Firecracker approach)
+    # Clean up any existing firecracker table
+    run_cmd("nft delete table firecracker", "Remove old firecracker table", ignore_errors=True)
 
-    # Add new rules
-    if not run_cmd(f"iptables -t nat -A POSTROUTING -s {GUEST_IP}/32 -o {main_iface} -j MASQUERADE", "Setup NAT"):
+    # Create firecracker table and chains
+    if not run_cmd("nft add table firecracker", "Create firecracker table"):
         return False
-    if not run_cmd(f"iptables -A FORWARD -i {TAP_NAME} -o {main_iface} -j ACCEPT", "Setup forward rule"):
-        return False
+
     if not run_cmd(
-        f"iptables -A FORWARD -i {main_iface} -o {TAP_NAME} -m state --state RELATED,ESTABLISHED -j ACCEPT",
-        "Setup return rule",
+        "nft 'add chain firecracker postrouting { type nat hook postrouting priority srcnat; policy accept; }'",
+        "Create postrouting chain",
     ):
         return False
 
-    # 7. Simple validation
+    if not run_cmd(
+        "nft 'add chain firecracker filter { type filter hook forward priority filter; policy accept; }'",
+        "Create filter chain",
+    ):
+        return False
+
+    # Add NAT rule for guest IP
+    if not run_cmd(
+        f"nft add rule firecracker postrouting ip saddr {GUEST_IP} oifname {main_iface} counter masquerade",
+        "Setup NAT rule",
+    ):
+        return False
+
+    # Add forward rule for TAP to main interface
+    if not run_cmd(
+        f"nft add rule firecracker filter iifname {TAP_NAME} oifname {main_iface} accept", "Setup forward rule"
+    ):
+        return False
+
+    # 7. Enhanced validation
     time.sleep(1)  # Let interface settle
+
+    # Check TAP device
     result = subprocess.run(["ip", "addr", "show", TAP_NAME], capture_output=True, text=True)
     if result.returncode != 0 or TAP_IP not in result.stdout or "state UP" not in result.stdout:
         click.echo("❌ TAP interface validation failed")
         return False
 
-    click.echo("🎉 Network setup completed successfully!")
+    # Check nftables rules
+    result = subprocess.run(["sudo", "nft", "list", "table", "firecracker"], capture_output=True, text=True)
+    if result.returncode != 0:
+        click.echo("❌ nftables rules validation failed")
+        return False
+
+    # Test connectivity to TAP gateway
+    result = subprocess.run(["ping", "-c", "1", "-W", "2", TAP_IP], capture_output=True, text=True)
+    if result.returncode != 0:
+        click.echo("❌ TAP connectivity test failed")
+        return False
+
+    click.echo("🎉 Modern nftables network setup completed successfully!")
+    click.echo(f"📋 Configuration:")
+    click.echo(f"   TAP Device: {TAP_NAME} ({TAP_IP}{SUBNET_MASK})")
+    click.echo(f"   Guest IP: {GUEST_IP}")
+    click.echo(f"   Main Interface: {main_iface}")
+    click.echo(f"   Firewall: nftables (firecracker table)")
     return True
 
 
 @network.command()
 def cleanup():
-    """Clean network configuration"""
+    """Clean network configuration (nftables and legacy iptables)"""
 
-    def run_cmd(cmd):
-        subprocess.run(f"sudo {cmd}", shell=True, capture_output=True)
+    def run_cmd(cmd, description):
+        result = subprocess.run(f"sudo {cmd}", shell=True, capture_output=True, text=True)
+        if result.returncode == 0:
+            click.echo(f"✅ {description}")
+        else:
+            click.echo(f"⚠️  {description} (may not exist)")
 
     click.echo("🧹 Cleaning up network configuration...")
 
-    # Remove iptables rules (ignore errors)
-    run_cmd("iptables -t nat -D POSTROUTING -s 172.16.0.2/32 -j MASQUERADE")
-    run_cmd("iptables -D FORWARD -i tap0 -j ACCEPT")
-    run_cmd("iptables -D FORWARD -o tap0 -m state --state RELATED,ESTABLISHED -j ACCEPT")
+    # Remove nftables firecracker table (modern approach)
+    run_cmd("nft delete table firecracker", "Remove nftables firecracker table")
+
+    # Remove legacy iptables rules (for backward compatibility)
+    run_cmd(f"iptables -t nat -D POSTROUTING -s {GUEST_IP}/32 -j MASQUERADE", "Remove legacy NAT rule")
+    run_cmd(f"iptables -D FORWARD -i {TAP_NAME} -j ACCEPT", "Remove legacy forward rule")
+    run_cmd(
+        f"iptables -D FORWARD -o {TAP_NAME} -m state --state RELATED,ESTABLISHED -j ACCEPT", "Remove legacy return rule"
+    )
 
     # Remove TAP device
-    run_cmd(f"ip link delete {TAP_NAME}")
+    run_cmd(f"ip link delete {TAP_NAME}", f"Remove TAP device {TAP_NAME}")
+
+    # Disable IP forwarding if no other VMs are running
+    click.echo("⚠️  IP forwarding left enabled (may be used by other services)")
 
     click.echo("✅ Network cleanup completed")
 
 
 def verify_network_ready():
-    """Simple network readiness check"""
+    """Enhanced network readiness check for nftables setup"""
 
     # Check TAP device exists and is up
     result = subprocess.run(["ip", "addr", "show", TAP_NAME], capture_output=True, text=True)
@@ -204,13 +335,34 @@ def verify_network_ready():
         click.echo("❌ Cannot check IP forwarding")
         return False
 
-    click.echo("✅ Network ready")
+    # Check nftables firecracker table exists
+    result = subprocess.run(["sudo", "nft", "list", "table", "firecracker"], capture_output=True, text=True)
+    if result.returncode != 0:
+        click.echo("❌ nftables firecracker table not found")
+        return False
+
+    # Check for required rules
+    if "masquerade" not in result.stdout.lower():
+        click.echo("❌ NAT masquerade rule not found")
+        return False
+
+    if TAP_NAME not in result.stdout:
+        click.echo(f"❌ TAP forward rule for {TAP_NAME} not found")
+        return False
+
+    # Test TAP connectivity
+    result = subprocess.run(["ping", "-c", "1", "-W", "2", TAP_IP], capture_output=True, text=True)
+    if result.returncode != 0:
+        click.echo(f"❌ Cannot ping TAP gateway {TAP_IP}")
+        return False
+
+    click.echo("✅ Network ready (nftables)")
     return True
 
 
 def sync_and_ensure_test_vm():
     """Sync code and ensure test VM is running with simplified Nix-only approach"""
-    config_manager = GuardianConfig()
+    config_manager = get_config()
     if not config_manager.exists():
         click.echo("❌ Not configured. Run 'guardian setup' first.")
         return False
@@ -363,7 +515,7 @@ def sync_and_ensure_test_vm():
 @click.argument("command", nargs=-1)
 def ssh(command):
     """SSH into test VM for debugging"""
-    config_manager = GuardianConfig()
+    config_manager = get_config()
     if not config_manager.exists():
         click.echo("❌ Not configured. Run 'guardian setup' first.")
         return
@@ -419,7 +571,7 @@ def test():
 
 def sync_current_state():
     """Send current git state to remote (including uncommitted changes)"""
-    config_manager = GuardianConfig()
+    config_manager = get_config()
     if not config_manager.exists():
         click.echo("❌ Not configured. Run 'guardian setup' first.")
         return False
@@ -533,7 +685,7 @@ def unit():
     if not sync_and_ensure_test_vm():
         return
 
-    config_manager = GuardianConfig()
+    config_manager = get_config()
     conn_manager = get_connection_manager(config_manager.get())
     workspace = config_manager.get_paths_config()["workspace"]
 
@@ -556,7 +708,7 @@ def integration(file):
     """Run Python integration tests against production cluster"""
     click.echo("🧪 Running integration tests against production cluster...")
 
-    config_manager = GuardianConfig()
+    config_manager = get_config()
     conn_manager = get_connection_manager(config_manager.get())
     workspace = config_manager.get_paths_config()["workspace"]
 
@@ -599,7 +751,7 @@ def chaos(file):
     """Run chaos tests against production cluster"""
     click.echo("🧪 Running chaos tests against production cluster...")
 
-    config_manager = GuardianConfig()
+    config_manager = get_config()
     conn_manager = get_connection_manager(config_manager.get())
     workspace = config_manager.get_paths_config()["workspace"]
 
@@ -645,10 +797,10 @@ def vm():
 
 @vm.command()
 def list():
-    """List all running Firecracker VMs"""
+    """List all running Firecracker VMs (optimized)"""
     click.echo("🔍 Guardian VMs")
 
-    config_manager = GuardianConfig()
+    config_manager = get_config()
     if not config_manager.exists():
         click.echo("❌ Not configured. Run 'guardian setup' first.")
         return
@@ -657,60 +809,38 @@ def list():
     conn_manager = get_connection_manager(config)
     workspace = config_manager.get_paths_config()["workspace"]
 
-    # Check for current test VM instance only
+    # Optimized VM status check - much faster than original
     check_cmd = f"""
     cd {workspace} 2>/dev/null || {{ echo "❌ Workspace not found"; exit 1; }}
     
-    if [ -d test-vm-instance ]; then
-        cd test-vm-instance
-        
-        # Check VM status
-        if [ -f vm.pid ]; then
-            PID=$(cat vm.pid)
-            if kill -0 $PID 2>/dev/null; then
-                STATUS="🟢 Running"
-                UPTIME=$(ps -o etime= -p $PID 2>/dev/null | tr -d ' ' || echo 'Unknown')
-                
-                # Check SSH connectivity
-                if timeout 3 ssh -o ConnectTimeout=2 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p 2222 guardian@localhost "echo ok" >/dev/null 2>&1; then
-                    SSH_STATUS="🟢 SSH Ready"
-                else
-                    SSH_STATUS="🔴 SSH Down"
-                fi
-                
-                # Get log info
-                if [ -f vm.log ]; then
-                    LOG_LINES=$(wc -l < vm.log)
-                    LOG_STATUS="📋 $LOG_LINES lines"
-                else
-                    LOG_STATUS="❌ No logs"
-                fi
-                
-                echo "test-vm-instance    $STATUS    PID:$PID    Up:$UPTIME    $SSH_STATUS    $LOG_STATUS"
-            else
-                echo "test-vm-instance    🔴 Dead      PID:$PID (stale)    ❌ SSH Down    📋 Check logs"
-            fi
+    # Quick VM instance check
+    if [ -d test-vm-instance ] && [ -f test-vm-instance/vm.pid ]; then
+        PID=$(cat test-vm-instance/vm.pid 2>/dev/null)
+        if [ -n "$PID" ] && kill -0 $PID 2>/dev/null; then
+            UPTIME=$(ps -o etime= -p $PID 2>/dev/null | tr -d ' ')
+            echo "test-vm-instance    🟢 Running    PID:$PID    Up:$UPTIME"
         else
-            echo "test-vm-instance    ⚫ Stopped    No PID file         ❌ SSH Down    📋 No logs"
+            echo "test-vm-instance    🔴 Dead      PID:$PID (stale)"
         fi
+    elif [ -d test-vm-instance ]; then
+        echo "test-vm-instance    ⚫ Stopped    No PID file"
     else
         echo "No VM instances found"
     fi
     
-    # Show active firecracker processes (clean)
+    # Quick firecracker process check
     echo ""
     echo "Active Firecracker processes:"
-    ps aux | grep -E 'firecracker.*api-sock|firecracker.*config-file' | grep -v grep | while read line; do
-        PID=$(echo "$line" | awk '{{print $2}}')
-        CMD=$(echo "$line" | awk '{{for(i=11;i<=NF;i++) printf "%s ", $i; print ""}}' | cut -c1-60)
-        echo "  PID $PID: $CMD"
-    done || echo "  No active Firecracker processes"
+    pgrep -f firecracker | head -5 | while read pid; do
+        cmd=$(ps -p $pid -o args --no-headers 2>/dev/null | cut -c1-60)
+        echo "  PID $pid: $cmd"
+    done 2>/dev/null || echo "  No active Firecracker processes"
     """
 
     try:
         stdout, stderr = conn_manager.execute_command(check_cmd)
         click.echo(stdout)
-        if stderr and "grep" not in stderr:
+        if stderr and "pgrep" not in stderr and "ps" not in stderr:
             click.echo(f"⚠️  {stderr}")
     except Exception as e:
         click.echo(f"❌ Failed to check VMs: {e}")
@@ -722,7 +852,7 @@ def list():
 @click.option("--tail", "-n", default=50, help="Show last N lines")
 def logs(vm_id, follow, tail):
     """Show VM logs"""
-    config_manager = GuardianConfig()
+    config_manager = get_config()
     if not config_manager.exists():
         click.echo("❌ Not configured. Run 'guardian setup' first.")
         return
@@ -775,7 +905,7 @@ def status(vm_id):
     """Show detailed VM status"""
     click.echo(f"🔍 {vm_id} Status")
 
-    config_manager = GuardianConfig()
+    config_manager = get_config()
     if not config_manager.exists():
         click.echo("❌ Not configured. Run 'guardian setup' first.")
         return
@@ -845,7 +975,7 @@ def status(vm_id):
 @click.option("--force", "-f", is_flag=True, help="Force kill the VM process")
 def kill(vm_id, force):
     """Stop a running VM"""
-    config_manager = GuardianConfig()
+    config_manager = get_config()
     if not config_manager.exists():
         click.echo("❌ Not configured. Run 'guardian setup' first.")
         return
@@ -910,7 +1040,7 @@ def cleanup():
     """Clean up old/zombie Firecracker processes"""
     click.echo("🧹 Cleaning up old Firecracker processes...")
 
-    config_manager = GuardianConfig()
+    config_manager = get_config()
     if not config_manager.exists():
         click.echo("❌ Not configured. Run 'guardian setup' first.")
         return
@@ -1062,7 +1192,38 @@ def diagnose():
     if success and output != "Disabled":
         click.echo(f"⚠️  SELinux enabled: {output}")
 
-    # 6. Functional Test
+    # 6. Firewall Configuration
+    click.echo("\n🔥 Firewall Configuration:")
+
+    # Check nftables availability
+    success, _ = check_cmd("which nft", "nftables (nft) available", "nftables not installed")
+    if success:
+        # Check nftables service
+        success, _ = check_cmd("systemctl is-active nftables", "nftables service active", "nftables service inactive")
+
+        # Check firecracker table
+        success, output = check_cmd(
+            "sudo nft list table firecracker", "firecracker table exists", "firecracker table not found"
+        )
+        if success:
+            if "masquerade" in output.lower():
+                click.echo("✅ NAT masquerade rule configured")
+            else:
+                click.echo("❌ NAT masquerade rule missing")
+
+            if TAP_NAME in output:
+                click.echo(f"✅ Forward rule for {TAP_NAME} configured")
+            else:
+                click.echo(f"❌ Forward rule for {TAP_NAME} missing")
+
+    # Check legacy iptables conflicts
+    success, output = check_cmd(
+        "sudo iptables -t nat -L POSTROUTING", "Check legacy iptables NAT", "Cannot check iptables"
+    )
+    if success and GUEST_IP in output:
+        click.echo("⚠️  Legacy iptables rules detected (may conflict)")
+
+    # 7. Functional Test
     click.echo("\n🧪 Functional Test:")
 
     # Try to create a temporary TAP device
@@ -1083,6 +1244,8 @@ def diagnose():
     click.echo("   - Permissions: sudo access")
     click.echo("   - Container limits: --cap-add=NET_ADMIN")
     click.echo("   - SELinux policies: setsebool -P container_use_devices=true")
+    click.echo("   - Install nftables: sudo apt install nftables")
+    click.echo("   - Clean legacy rules: guardian network cleanup")
 
 
 if __name__ == "__main__":
