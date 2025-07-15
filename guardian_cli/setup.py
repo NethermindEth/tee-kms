@@ -79,7 +79,31 @@ class GuardianSetup:
             }
 
             self.config_manager.save(config)
-            click.echo("✅ Guardian setup completed!")
+
+            click.echo("✅ Guardian setup complete!")
+            click.echo(f"🔗 Remote host: {config['remote']['host']}")
+            click.echo(f"👤 Username: {config['remote']['username']}")
+            click.echo(f"📁 Workspace: {config['paths']['workspace']}")
+
+            # Setup host networking
+            click.echo("\n🌐 Setting up host networking for TDX VMs...")
+            click.echo("This requires sudo access for network configuration.")
+
+            if click.confirm("Setup host networking now?", default=True):
+                from .cli import setup_host_networking
+
+                if setup_host_networking():
+                    click.echo("✅ Host networking configured successfully!")
+                else:
+                    click.echo("⚠️  Host networking setup failed. You can run it later with 'guardian network setup'")
+            else:
+                click.echo("⚠️  Skipping network setup. Run 'guardian network setup' later.")
+
+            click.echo("")
+            click.echo("Next steps:")
+            click.echo("  guardian test unit    # Run Rust tests in TDX VM")
+            click.echo("  guardian ssh          # SSH into test VM")
+            click.echo("  guardian config       # Show current config")
 
         except Exception as e:
             click.echo(f"❌ Setup failed: {e}")

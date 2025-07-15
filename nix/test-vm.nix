@@ -58,20 +58,23 @@ let
     /bin/mount -t tmpfs tmpfs /run || echo "ERROR: Failed to mount /run"
     echo "✅ Filesystems mounted"
     
-    # Setup networking with improved error handling
+    # Setup networking with kernel auto-configuration
     echo "🌐 Setting up networking..."
     /bin/ip link set lo up || echo "WARNING: Failed to bring up loopback"
     
-    # Wait for eth0 interface and bring it up
+    # Wait for eth0 interface (kernel should auto-configure it via ip= boot arg)
     ETH0_READY=false
     for i in $(/bin/seq 1 15); do
       if /bin/ip link show eth0 >/dev/null 2>&1; then
         echo "✅ Found eth0 interface (attempt $i)"
-        if /bin/ip link set eth0 up; then
+        
+        # Check if kernel already configured the interface
+        if /bin/ip addr show eth0 | /bin/grep -q "172.16.0.2"; then
+          echo "✅ Network auto-configured by kernel (IP: 172.16.0.2)"
           ETH0_READY=true
           break
         else
-          echo "⚠️  Failed to bring up eth0, retrying..."
+          echo "🔄 Kernel auto-config not ready, waiting..."
         fi
       else
         echo "⏳ Waiting for eth0 interface (attempt $i/15)..."
@@ -79,14 +82,10 @@ let
       /bin/sleep 1
     done
     
-    # Configure static IP if eth0 is ready
     if [ "$ETH0_READY" = "true" ]; then
-      echo "🔄 Configuring static IP..."
-      /bin/ip addr add 172.16.0.2/24 dev eth0
-      /bin/ip route add default via 172.16.0.1
-      echo "✅ Network configured with static IP 172.16.0.2"
+      echo "✅ Network ready"
     else
-      echo "❌ eth0 interface not available, network disabled"
+      echo "❌ eth0 interface not available or not configured, network disabled"
     fi
     
     # Setup users and permissions
@@ -200,6 +199,9 @@ let
       CONFIG_NET_VENDOR_INTEL=y
       CONFIG_E1000=y
       CONFIG_E1000E=y
+      
+      # TUN/TAP support for Firecracker networking
+      CONFIG_TUN=y
 
       # Filesystem support
       CONFIG_PROC_FS=y
@@ -238,6 +240,16 @@ let
       CONFIG_DEBUG_KERNEL=y
       CONFIG_DEBUG_INFO=y
       CONFIG_FRAME_POINTER=y
+      
+      # Firecracker requires uncompressed kernel - disable all compression
+      # CONFIG_KERNEL_GZIP is not set
+      # CONFIG_KERNEL_BZIP2 is not set
+      # CONFIG_KERNEL_LZMA is not set
+      # CONFIG_KERNEL_XZ is not set
+      # CONFIG_KERNEL_LZO is not set
+      # CONFIG_KERNEL_LZ4 is not set
+      # CONFIG_KERNEL_ZSTD is not set
+      CONFIG_KERNEL_UNCOMPRESSED=y
     '';
     
     nativeBuildInputs = with pkgs; [
@@ -433,16 +445,72 @@ let
     echo "vmlinux size: $(wc -c < vmlinux) bytes"
     echo "rootfs.img size: $(wc -c < rootfs.img) bytes"
     
-    # Setup tap interface for networking (requires root or proper permissions)
-    if ! ip link show tap0 >/dev/null 2>&1; then
-      echo "🌐 Setting up tap0 interface..."
-      sudo ip tuntap add tap0 mode tap 2>/dev/null || echo "⚠️  Could not create tap0 (may need sudo)"
-      sudo ip link set tap0 up 2>/dev/null || echo "⚠️  Could not bring up tap0"
-      sudo ip addr add 172.16.0.1/24 dev tap0 2>/dev/null || echo "⚠️  Could not configure tap0 IP"
+    # Setup tap interface for networking (following Firecracker docs)
+    TAP_NAME="tap0"
+    TAP_IP="172.16.0.1"
+    GUEST_IP="172.16.0.2"
+    SUBNET_MASK="/30"
+    
+    if ! ip link show $TAP_NAME >/dev/null 2>&1; then
+      echo "🌐 Setting up $TAP_NAME interface..."
       
-      # Set up port forwarding from host port 2222 to guest port 22
-      sudo iptables -t nat -A PREROUTING -p tcp --dport 2222 -j DNAT --to-destination 172.16.0.2:22 2>/dev/null || echo "⚠️  Could not set up port forwarding"
-      sudo iptables -t nat -A POSTROUTING -p tcp -d 172.16.0.2 --dport 22 -j MASQUERADE 2>/dev/null || echo "⚠️  Could not set up masquerading"
+      # Create tap device with proper permissions
+      sudo ip tuntap add $TAP_NAME mode tap user $(whoami) || {
+        echo "❌ Failed to create $TAP_NAME - check sudo permissions"
+        exit 1
+      }
+      
+      # Configure tap with /30 subnet (only 2 usable IPs as per Firecracker docs)
+      sudo ip addr add $TAP_IP$SUBNET_MASK dev $TAP_NAME || {
+        echo "❌ Failed to configure $TAP_NAME IP"
+        exit 1
+      }
+      
+      sudo ip link set $TAP_NAME up || {
+        echo "❌ Failed to bring up $TAP_NAME"
+        exit 1
+      }
+      
+      # Enable IP forwarding for network connectivity
+      echo 1 | sudo tee /proc/sys/net/ipv4/ip_forward > /dev/null || {
+        echo "❌ Failed to enable IP forwarding"
+        exit 1
+      }
+      
+      # Get main network interface (usually eth0 or similar)
+      MAIN_IFACE=$(ip route | grep default | awk '{print $5}' | head -1)
+      if [ -z "$MAIN_IFACE" ]; then
+        echo "⚠️  Could not detect main network interface, using eth0"
+        MAIN_IFACE="eth0"
+      fi
+      echo "📡 Using main interface: $MAIN_IFACE"
+      
+      # NAT rules for outbound connectivity (following Firecracker docs)
+      sudo iptables -t nat -A POSTROUTING -o $MAIN_IFACE -s $GUEST_IP -j MASQUERADE || {
+        echo "❌ Failed to set up masquerading"
+        exit 1
+      }
+      
+      sudo iptables -A FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT || {
+        echo "❌ Failed to set up connection tracking"
+        exit 1
+      }
+      
+      sudo iptables -A FORWARD -i $TAP_NAME -o $MAIN_IFACE -j ACCEPT || {
+        echo "❌ Failed to set up forwarding"
+        exit 1
+      }
+      
+      # Add SSH port forwarding from host port 2222 to guest port 22
+      sudo iptables -t nat -A PREROUTING -p tcp --dport 2222 -j DNAT --to-destination $GUEST_IP:22 || {
+        echo "❌ Failed to set up SSH port forwarding"
+        exit 1
+      }
+      
+      echo "✅ Network setup complete: $TAP_IP -> $GUEST_IP via $MAIN_IFACE"
+      echo "🔑 SSH available on localhost:2222 -> $GUEST_IP:22"
+    else
+      echo "✅ $TAP_NAME already exists"
     fi
     
     # Start Firecracker daemon
@@ -454,14 +522,14 @@ let
       sleep 0.1
     done
     
-    # Configure boot source with initrd (not root filesystem)
+    # Configure boot source with initrd and network configuration
     curl -X PUT "http://localhost/boot-source" \
       --unix-socket "$SOCKET_PATH" \
       -H "Content-Type: application/json" \
       -d "{
         \"kernel_image_path\": \"$(pwd)/vmlinux\",
         \"initrd_path\": \"$(pwd)/rootfs.img\",
-        \"boot_args\": \"console=ttyS0 rdinit=/sbin/init intel_iommu=on\"
+        \"boot_args\": \"console=ttyS0 rdinit=/sbin/init intel_iommu=on ip=172.16.0.2::172.16.0.1:255.255.255.252::eth0:off\"
       }"
     
     # Configure machine resources (let KVM handle TDX automatically)
@@ -477,11 +545,11 @@ let
     curl -X PUT "http://localhost/network-interfaces/eth0" \
       --unix-socket "$SOCKET_PATH" \
       -H "Content-Type: application/json" \
-      -d '{
-        "iface_id": "eth0",
-        "guest_mac": "AA:FC:00:00:00:01",
-        "host_dev_name": "tap0"
-      }'
+      -d "{
+        \"iface_id\": \"eth0\",
+        \"guest_mac\": \"06:00:AC:10:00:02\",
+        \"host_dev_name\": \"$TAP_NAME\"
+      }"
     
     # Start the VM
     curl -X PUT "http://localhost/actions" \
@@ -493,6 +561,9 @@ let
     echo "🔌 Socket: $SOCKET_PATH"
     echo "🔒 TDX protection enabled"
     echo "📁 Root filesystem: rootfs.img"
+    echo "🌐 Guest IP: $GUEST_IP"
+    echo "🔑 SSH: ssh -p 2222 guardian@localhost"
+    echo "📡 Direct access: ssh guardian@$GUEST_IP"
     
     # Wait for Firecracker process
     wait $FIRECRACKER_PID

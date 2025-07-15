@@ -4,6 +4,7 @@ import click
 import subprocess
 import tempfile
 import os
+import time
 from .setup import GuardianSetup
 from .config import GuardianConfig
 from .connection_manager import get_connection_manager
@@ -11,6 +12,13 @@ from .connection_manager import get_connection_manager
 # Test VM constants
 TEST_VM_NAME = "test-vm"
 TEST_VM_IP = "192.168.100.50"
+
+# Network constants (following Firecracker docs)
+TAP_NAME = "tap0"
+TAP_IP = "172.16.0.1"
+GUEST_IP = "172.16.0.2"
+SUBNET_MASK = "/30"
+SSH_PORT = "2222"
 
 
 @click.group()
@@ -38,6 +46,351 @@ def config():
     click.echo(f"Host: {config['remote']['host']}")
     click.echo(f"User: {config['remote']['username']}")
     click.echo(f"Workspace: {config['paths']['workspace']}")
+
+
+@cli.group()
+def network():
+    """Network management commands"""
+    pass
+
+
+@network.command()
+def setup():
+    """Setup host networking for TDX VMs"""
+    if setup_host_networking():
+        click.echo("🎉 Network setup completed successfully!")
+    else:
+        click.echo("❌ Network setup failed")
+
+
+@network.command()
+def status():
+    """Check network status"""
+    if verify_network_ready():
+        click.echo("🎉 Network is ready for VM launch")
+    else:
+        click.echo("❌ Network is not ready")
+        click.echo("Run 'guardian network setup' to configure networking")
+
+
+def setup_host_networking():
+    """Setup host networking for TDX VMs - robust implementation based on setup-network.sh"""
+    click.echo("🌐 Setting up host networking for TDX VMs...")
+
+    def run_with_sudo(cmd):
+        """Run command with sudo, handling both list and string formats"""
+        if isinstance(cmd, str):
+            return subprocess.run(f"sudo {cmd}", shell=True, capture_output=True, text=True)
+        else:
+            return subprocess.run(["sudo"] + cmd, capture_output=True, text=True)
+
+    def check_success(description, result):
+        """Check if command succeeded and print appropriate message"""
+        if result.returncode == 0:
+            click.echo(f"✅ {description}")
+            return True
+        else:
+            click.echo(f"❌ {description} failed: {result.stderr.strip()}")
+            return False
+
+    try:
+        # 1. Load TUN module if not loaded
+        click.echo("\n🔧 Loading TUN module...")
+        result = subprocess.run(["lsmod"], capture_output=True, text=True)
+        if "tun" not in result.stdout:
+            result = run_with_sudo("modprobe tun")
+            if not check_success("TUN module loaded", result):
+                return False
+        else:
+            click.echo("✅ TUN module already loaded")
+
+        # 2. Create /dev/net/tun if missing
+        click.echo("\n🔧 Checking TUN device node...")
+        if not os.path.exists("/dev/net/tun"):
+            result = run_with_sudo("mkdir -p /dev/net")
+            if result.returncode == 0:
+                result = run_with_sudo("mknod /dev/net/tun c 10 200")
+                if result.returncode == 0:
+                    result = run_with_sudo("chmod 666 /dev/net/tun")
+                    if not check_success("TUN device node created", result):
+                        return False
+                else:
+                    click.echo(f"❌ Failed to create TUN device node: {result.stderr.strip()}")
+                    return False
+            else:
+                click.echo(f"❌ Failed to create /dev/net directory: {result.stderr.strip()}")
+                return False
+        else:
+            click.echo("✅ TUN device node exists")
+
+        # 3. Create TAP device if it doesn't exist
+        click.echo("\n🔧 Setting up TAP device...")
+        result = subprocess.run(["ip", "link", "show", TAP_NAME], capture_output=True, text=True)
+        if result.returncode != 0:
+            result = run_with_sudo(f"ip tuntap add {TAP_NAME} mode tap")
+            if not check_success(f"TAP device {TAP_NAME} created", result):
+                return False
+        else:
+            click.echo(f"✅ TAP device {TAP_NAME} already exists")
+
+        # 4. Configure TAP device IP
+        click.echo("\n🔧 Configuring TAP device IP...")
+        result = subprocess.run(["ip", "addr", "show", TAP_NAME], capture_output=True, text=True)
+        if TAP_IP not in result.stdout:
+            result = run_with_sudo(f"ip addr add {TAP_IP}{SUBNET_MASK} dev {TAP_NAME}")
+            if not check_success("TAP device IP configured", result):
+                return False
+        else:
+            click.echo("✅ TAP device IP already configured")
+
+        # 5. Bring up TAP device with robust retry logic
+        click.echo("\n🔧 Bringing up TAP device...")
+        result = subprocess.run(["ip", "link", "show", TAP_NAME], capture_output=True, text=True)
+        if "state UP" not in result.stdout:
+            # Try to bring up the device with multiple attempts
+            max_attempts = 5
+            for attempt in range(1, max_attempts + 1):
+                result = run_with_sudo(f"ip link set {TAP_NAME} up")
+                if result.returncode == 0:
+                    # Wait for device state to settle
+                    time.sleep(1.0)
+
+                    # Verify device is actually UP
+                    result = subprocess.run(["ip", "link", "show", TAP_NAME], capture_output=True, text=True)
+                    if "state UP" in result.stdout:
+                        click.echo(f"✅ TAP device brought up (attempt {attempt})")
+                        break
+                    elif attempt < max_attempts:
+                        click.echo(f"⚠️  TAP device not UP after attempt {attempt}, retrying...")
+                        time.sleep(2.0)  # Longer delay between attempts
+                    else:
+                        click.echo("❌ TAP device failed to come up after all attempts")
+                        click.echo(f"   Last status: {result.stdout.strip()}")
+                        return False
+                else:
+                    click.echo(f"❌ Failed to bring up TAP device (attempt {attempt}): {result.stderr.strip()}")
+                    if attempt == max_attempts:
+                        return False
+                    time.sleep(2.0)
+        else:
+            click.echo("✅ TAP device already up")
+
+        # 6. Enable IP forwarding
+        click.echo("\n🔧 Enabling IP forwarding...")
+        try:
+            with open("/proc/sys/net/ipv4/ip_forward", "r") as f:
+                if f.read().strip() != "1":
+                    result = run_with_sudo("sh -c 'echo 1 > /proc/sys/net/ipv4/ip_forward'")
+                    if not check_success("IP forwarding enabled", result):
+                        return False
+                else:
+                    click.echo("✅ IP forwarding already enabled")
+        except Exception as e:
+            click.echo(f"❌ Could not check/set IP forwarding: {e}")
+            return False
+
+        # 7. Detect main network interface with better logic
+        click.echo("\n🔧 Detecting main network interface...")
+        result = subprocess.run(["ip", "route"], capture_output=True, text=True)
+        main_iface = None
+
+        # Parse default route more carefully
+        for line in result.stdout.split("\n"):
+            if "default" in line:
+                parts = line.split()
+                for i, part in enumerate(parts):
+                    if part == "dev" and i + 1 < len(parts):
+                        main_iface = parts[i + 1]
+                        break
+                if main_iface:
+                    break
+
+        # Fallback to common interface names
+        if not main_iface:
+            click.echo("⚠️  Could not detect main interface from routing table, trying common names...")
+            for iface in ["eth0", "ens3", "enp0s3", "wlan0", "wlp0s20f3"]:
+                result = subprocess.run(["ip", "link", "show", iface], capture_output=True, text=True)
+                if result.returncode == 0 and "state UP" in result.stdout:
+                    main_iface = iface
+                    break
+
+        if not main_iface:
+            click.echo("❌ Could not detect main network interface")
+            click.echo("   Please check your network configuration")
+            return False
+
+        click.echo(f"✅ Main interface detected: {main_iface}")
+
+        # 8. Set up NAT rules with better error handling
+        click.echo("\n🔧 Setting up NAT rules...")
+
+        # Masquerade rule
+        result = run_with_sudo(f"iptables -t nat -C POSTROUTING -o {main_iface} -s {GUEST_IP} -j MASQUERADE")
+        if result.returncode != 0:
+            result = run_with_sudo(f"iptables -t nat -A POSTROUTING -o {main_iface} -s {GUEST_IP} -j MASQUERADE")
+            if not check_success("Masquerade rule added", result):
+                return False
+        else:
+            click.echo("✅ Masquerade rule already exists")
+
+        # Connection tracking rule
+        result = run_with_sudo("iptables -C FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT")
+        if result.returncode != 0:
+            result = run_with_sudo("iptables -A FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT")
+            if not check_success("Connection tracking rule added", result):
+                return False
+        else:
+            click.echo("✅ Connection tracking rule already exists")
+
+        # Forward rule
+        result = run_with_sudo(f"iptables -C FORWARD -i {TAP_NAME} -o {main_iface} -j ACCEPT")
+        if result.returncode != 0:
+            result = run_with_sudo(f"iptables -A FORWARD -i {TAP_NAME} -o {main_iface} -j ACCEPT")
+            if not check_success("Forward rule added", result):
+                return False
+        else:
+            click.echo("✅ Forward rule already exists")
+
+        # 9. Set up SSH port forwarding
+        click.echo("\n🔧 Setting up SSH port forwarding...")
+        result = run_with_sudo(
+            f"iptables -t nat -C PREROUTING -p tcp --dport {SSH_PORT} -j DNAT --to-destination {GUEST_IP}:22"
+        )
+        if result.returncode != 0:
+            result = run_with_sudo(
+                f"iptables -t nat -A PREROUTING -p tcp --dport {SSH_PORT} -j DNAT --to-destination {GUEST_IP}:22"
+            )
+            if not check_success("SSH port forwarding rule added", result):
+                return False
+        else:
+            click.echo("✅ SSH port forwarding rule already exists")
+
+        # 10. Verify network setup
+        click.echo("\n🔍 Verifying network setup...")
+
+        # Verify TAP device status
+        result = subprocess.run(["ip", "addr", "show", TAP_NAME], capture_output=True, text=True)
+        if result.returncode == 0 and "state UP" in result.stdout and TAP_IP in result.stdout:
+            click.echo(f"✅ TAP device {TAP_NAME} is UP with correct IP")
+        else:
+            click.echo(f"❌ TAP device verification failed")
+            return False
+
+        # Verify iptables rules
+        result = run_with_sudo("iptables -t nat -L POSTROUTING -n")
+        if result.returncode == 0 and GUEST_IP in result.stdout:
+            click.echo("✅ NAT rules verified")
+        else:
+            click.echo("❌ NAT rules verification failed")
+
+        result = run_with_sudo("iptables -L FORWARD -n")
+        if result.returncode == 0 and TAP_NAME in result.stdout:
+            click.echo("✅ Forward rules verified")
+        else:
+            click.echo("❌ Forward rules verification failed")
+
+        click.echo("\n🎉 Host networking setup complete!")
+        click.echo("=" * 50)
+        click.echo(f"🌐 TAP device: {TAP_NAME} ({TAP_IP}{SUBNET_MASK})")
+        click.echo(f"🌐 Guest IP: {GUEST_IP}")
+        click.echo(f"🌐 Main interface: {main_iface}")
+        click.echo(f"🔑 SSH port: {SSH_PORT}")
+
+        return True
+
+    except subprocess.CalledProcessError as e:
+        click.echo(f"❌ Network setup failed: {e}")
+        return False
+    except Exception as e:
+        click.echo(f"❌ Unexpected error during network setup: {e}")
+        return False
+
+
+@network.command()
+def cleanup():
+    """Clean up network configuration"""
+    click.echo("🧹 Cleaning up network configuration...")
+
+    try:
+        # Remove iptables rules
+        subprocess.run(
+            ["sudo", "iptables", "-t", "nat", "-D", "POSTROUTING", "-s", GUEST_IP, "-j", "MASQUERADE"],
+            capture_output=True,
+        )
+        subprocess.run(
+            [
+                "sudo",
+                "iptables",
+                "-t",
+                "nat",
+                "-D",
+                "PREROUTING",
+                "-p",
+                "tcp",
+                "--dport",
+                SSH_PORT,
+                "-j",
+                "DNAT",
+                "--to-destination",
+                f"{GUEST_IP}:22",
+            ],
+            capture_output=True,
+        )
+        subprocess.run(
+            ["sudo", "iptables", "-D", "FORWARD", "-i", TAP_NAME, "-j", "ACCEPT"],
+            capture_output=True,
+        )
+        click.echo("✅ iptables rules removed")
+
+        # Remove TAP device
+        subprocess.run(["sudo", "ip", "link", "delete", TAP_NAME], capture_output=True)
+        click.echo(f"✅ TAP device {TAP_NAME} removed")
+
+        click.echo("🎉 Network cleanup completed!")
+
+    except Exception as e:
+        click.echo(f"❌ Network cleanup failed: {e}")
+
+
+def verify_network_ready():
+    """Verify network is ready for VM launch"""
+    try:
+        # Check TAP device exists and is up
+        result = subprocess.run(["ip", "link", "show", TAP_NAME], capture_output=True, text=True)
+        if result.returncode != 0:
+            click.echo(f"❌ TAP device {TAP_NAME} not found")
+            return False
+
+        if "state UP" not in result.stdout:
+            click.echo(f"❌ TAP device {TAP_NAME} is not up")
+            return False
+
+        # Check TAP device has correct IP
+        result = subprocess.run(["ip", "addr", "show", TAP_NAME], capture_output=True, text=True)
+        if TAP_IP not in result.stdout:
+            click.echo(f"❌ TAP device {TAP_NAME} missing IP {TAP_IP}")
+            return False
+
+        # Check IP forwarding is enabled
+        with open("/proc/sys/net/ipv4/ip_forward", "r") as f:
+            if f.read().strip() != "1":
+                click.echo("❌ IP forwarding not enabled")
+                return False
+
+        # Check basic iptables rules exist
+        result = subprocess.run(
+            ["sudo", "iptables", "-t", "nat", "-L", "POSTROUTING", "-n"], capture_output=True, text=True
+        )
+        if GUEST_IP not in result.stdout:
+            click.echo("❌ NAT rules not configured")
+            return False
+
+        click.echo("✅ Network ready for VM launch")
+        return True
+
+    except Exception as e:
+        click.echo(f"❌ Network verification failed: {e}")
+        return False
 
 
 def sync_and_ensure_test_vm():
@@ -70,6 +423,14 @@ def sync_and_ensure_test_vm():
     if stderr and "error" in stderr.lower():
         click.echo(f"❌ Failed to build test VM: {stderr}")
         return False
+
+    # Verify network is ready after VM is built
+    click.echo("🌐 Verifying network configuration...")
+    if not verify_network_ready():
+        click.echo("❌ Network not ready. Setting up networking...")
+        if not setup_host_networking():
+            click.echo("❌ Failed to setup networking. Please run 'guardian network setup' manually.")
+            return False
 
     # Set up and start TDX test VM
     setup_cmd = f"""
@@ -792,6 +1153,104 @@ def cleanup():
             click.echo(f"⚠️  {stderr}")
     except Exception as e:
         click.echo(f"❌ Failed to cleanup: {e}")
+
+
+@network.command()
+def diagnose():
+    """Run network diagnostics"""
+    click.echo("🔍 Running network diagnostics...")
+
+    # Check TUN functionality (improved detection)
+    if os.path.exists("/dev/net/tun"):
+        result = subprocess.run(["test", "-c", "/dev/net/tun"], capture_output=True)
+        if result.returncode == 0:
+            click.echo("✅ TUN functionality available")
+        else:
+            click.echo("❌ TUN device node not functional")
+    else:
+        click.echo("❌ /dev/net/tun missing")
+
+    # Check if TUN module is loaded (fallback check)
+    result = subprocess.run(["lsmod"], capture_output=True, text=True)
+    if "tun" in result.stdout:
+        click.echo("✅ TUN module explicitly loaded")
+    else:
+        click.echo("ℹ️  TUN module not in lsmod (may be built-in)")
+
+    # Check TAP device with detailed status
+    result = subprocess.run(["ip", "link", "show", TAP_NAME], capture_output=True, text=True)
+    if result.returncode == 0:
+        click.echo(f"✅ TAP device {TAP_NAME} exists")
+        if "state UP" in result.stdout:
+            click.echo(f"✅ TAP device {TAP_NAME} is UP")
+        elif "state DOWN" in result.stdout:
+            click.echo(f"❌ TAP device {TAP_NAME} is DOWN")
+        else:
+            click.echo(f"⚠️  TAP device {TAP_NAME} state unclear")
+            click.echo(f"   Status: {result.stdout.strip()}")
+    else:
+        click.echo(f"❌ TAP device {TAP_NAME} not found")
+
+    # Check TAP IP configuration
+    if result.returncode == 0:
+        result = subprocess.run(["ip", "addr", "show", TAP_NAME], capture_output=True, text=True)
+        if TAP_IP in result.stdout:
+            click.echo(f"✅ TAP device has correct IP ({TAP_IP}{SUBNET_MASK})")
+        else:
+            click.echo(f"❌ TAP device missing IP configuration")
+
+    # Check IP forwarding
+    try:
+        with open("/proc/sys/net/ipv4/ip_forward", "r") as f:
+            value = f.read().strip()
+            if value == "1":
+                click.echo("✅ IP forwarding enabled")
+            else:
+                click.echo(f"❌ IP forwarding disabled (value: {value})")
+    except Exception as e:
+        click.echo(f"❌ Could not check IP forwarding: {e}")
+
+    # Check iptables rules with detailed output
+    try:
+        result = subprocess.run(
+            ["sudo", "iptables", "-t", "nat", "-L", "POSTROUTING", "-n"], capture_output=True, text=True
+        )
+        if result.returncode == 0 and GUEST_IP in result.stdout:
+            click.echo("✅ NAT masquerade rules configured")
+        else:
+            click.echo("❌ NAT masquerade rules missing")
+
+        result = subprocess.run(
+            ["sudo", "iptables", "-t", "nat", "-L", "PREROUTING", "-n"], capture_output=True, text=True
+        )
+        if result.returncode == 0 and SSH_PORT in result.stdout:
+            click.echo("✅ SSH port forwarding configured")
+        else:
+            click.echo("❌ SSH port forwarding missing")
+
+        result = subprocess.run(["sudo", "iptables", "-L", "FORWARD", "-n"], capture_output=True, text=True)
+        if result.returncode == 0 and TAP_NAME in result.stdout:
+            click.echo("✅ Forward rules configured")
+        else:
+            click.echo("❌ Forward rules missing")
+
+    except Exception as e:
+        click.echo(f"❌ Could not check iptables rules: {e}")
+
+    # Check main network interface
+    result = subprocess.run(["ip", "route"], capture_output=True, text=True)
+    main_iface = None
+    for line in result.stdout.split("\n"):
+        if "default" in line:
+            parts = line.split()
+            if len(parts) >= 5:
+                main_iface = parts[4]
+                break
+
+    if main_iface:
+        click.echo(f"✅ Main network interface detected: {main_iface}")
+    else:
+        click.echo("❌ Could not detect main network interface")
 
 
 if __name__ == "__main__":

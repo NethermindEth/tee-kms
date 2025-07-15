@@ -15,6 +15,13 @@
 - `guardian ssh "command"` - Execute single command in test VM
 - `guardian config` - Show current configuration
 
+## Network Commands
+
+- `guardian network setup` - Setup host networking for TDX VMs (requires sudo)
+- `guardian network status` - Check network readiness for VM launch
+- `guardian network diagnose` - Run comprehensive network diagnostics
+- `guardian network cleanup` - Clean up network configuration
+
 ## Testing Strategy
 
 ### Rust Unit Tests (TDX Hardware)
