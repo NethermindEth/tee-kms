@@ -570,102 +570,81 @@ def test():
 
 
 def sync_current_state():
-    """Send current git state to remote (including uncommitted changes)"""
     config_manager = get_config()
     if not config_manager.exists():
         click.echo("❌ Not configured. Run 'guardian setup' first.")
         return False
-
     config = config_manager.get()
     remote = config["remote"]
     workspace = config["paths"]["workspace"]
     conn_manager = get_connection_manager(config)
 
     try:
+        if subprocess.run(["git", "rev-parse", "--git-dir"], capture_output=True).returncode != 0:
+            click.echo("❌ Not in a git repository")
+            return False
+
+        merge_base = subprocess.run(["git", "merge-base", "HEAD", "origin/main"], capture_output=True, text=True)
+        if merge_base.returncode != 0:
+            merge_base = subprocess.run(["git", "merge-base", "HEAD", "origin/master"], capture_output=True, text=True)
+        base = merge_base.stdout.strip() if merge_base.returncode == 0 else "HEAD"
+
+        has_changes = bool(
+            subprocess.run(["git", "status", "--porcelain"], capture_output=True, text=True).stdout.strip()
+        )
+        local_head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+
+        if base == local_head and not has_changes:
+            return True
+
         with tempfile.TemporaryDirectory() as temp_dir:
-            bundle_path = os.path.join(temp_dir, "current.bundle")
-
-            # Check if we're in a git repository
-            result = subprocess.run(["git", "rev-parse", "--git-dir"], capture_output=True, text=True)
-            if result.returncode != 0:
-                click.echo("❌ Not in a git repository")
-                return False
-
-            # Check if there are any changes to stage
-            status_result = subprocess.run(["git", "status", "--porcelain"], capture_output=True, text=True)
-            has_changes = bool(status_result.stdout.strip())
+            bundle_path = os.path.join(temp_dir, "sync.bundle")
 
             if has_changes:
-                # Stage all changes temporarily to include uncommitted changes
                 subprocess.run(["git", "add", "."], check=True)
+                subprocess.run(["git", "commit", "-m", "temp sync"], check=True)
 
-                # Create a temporary commit with staged changes
-                subprocess.run(["git", "commit", "-m", "temp commit for sync"], check=True)
+            bundle_range = f"{base}..HEAD" if base != "HEAD" else "HEAD"
+            result = subprocess.run(
+                ["git", "bundle", "create", bundle_path, bundle_range], capture_output=True, text=True
+            )
 
-                # Create bundle with current state (including uncommitted changes)
-                result = subprocess.run(
-                    ["git", "bundle", "create", bundle_path, "HEAD"], capture_output=True, text=True
-                )
-
-                # Reset to previous state (remove the temporary commit)
+            if has_changes:
                 subprocess.run(["git", "reset", "HEAD~1"], check=True)
-            else:
-                # No uncommitted changes, just create bundle from HEAD
-                result = subprocess.run(
-                    ["git", "bundle", "create", bundle_path, "HEAD"], capture_output=True, text=True
-                )
 
             if result.returncode != 0:
-                click.echo(f"❌ Failed to create git bundle: {result.stderr}")
+                click.echo(f"❌ Bundle failed: {result.stderr}")
                 return False
 
-            # Transfer bundle to remote
-            scp_cmd = [
-                "scp",
-                "-i",
-                remote["ssh_key"],
-                bundle_path,
-                f"{remote['username']}@{remote['host']}:/tmp/current.bundle",
-            ]
-
-            result = subprocess.run(scp_cmd, capture_output=True, text=True)
-            if result.returncode != 0:
-                click.echo(f"❌ Failed to transfer bundle: {result.stderr}")
+            if (
+                subprocess.run(
+                    [
+                        "scp",
+                        "-i",
+                        remote["ssh_key"],
+                        bundle_path,
+                        f"{remote['username']}@{remote['host']}:/tmp/sync.bundle",
+                    ],
+                    capture_output=True,
+                ).returncode
+                != 0
+            ):
+                click.echo("❌ Transfer failed")
                 return False
 
-            # Initialize workspace if it doesn't exist
-            init_cmd = f"""
-            if [ ! -d {workspace}/.git ]; then
-                mkdir -p {workspace}
-                cd {workspace}
-                git init 2>/dev/null
-                git config user.email "guardian@localhost"
-                git config user.name "Guardian CLI"
-            fi
-            """
+            init_cmd = f"mkdir -p {workspace} && cd {workspace} && (git status >/dev/null 2>&1 || (git init && git config user.email guardian@localhost && git config user.name Guardian))"
+            conn_manager.execute_command(init_cmd)
 
-            stdout, stderr = conn_manager.execute_command(init_cmd)
-            if stderr and "already exists" not in stderr and "error" in stderr.lower():
-                click.echo(f"❌ Failed to initialize workspace: {stderr}")
-                return False
+            pull_cmd = f"cd {workspace} && (git pull origin main 2>/dev/null || git pull origin master 2>/dev/null || true) && git checkout -f {base} 2>/dev/null || true"
+            conn_manager.execute_command(pull_cmd)
 
-            # Extract bundle and update workspace
-            update_cmd = f"""
-            cd {workspace} &&
-            git fetch /tmp/current.bundle HEAD:temp-master &&
-            git checkout temp-master &&
-            git branch -D master 2>/dev/null || true &&
-            git checkout -b master &&
-            git branch -D temp-master &&
-            rm /tmp/current.bundle
-            """
+            apply_cmd = f"cd {workspace} && git fetch /tmp/sync.bundle && git merge FETCH_HEAD && rm /tmp/sync.bundle"
+            stdout, stderr = conn_manager.execute_command(apply_cmd)
 
-            stdout, stderr = conn_manager.execute_command(update_cmd)
             if stderr and "error" in stderr.lower():
-                click.echo(f"❌ Failed to update workspace: {stderr}")
+                click.echo(f"❌ Apply failed: {stderr}")
                 return False
 
-            # VM files will be built on remote, no need to copy
             return True
 
     except subprocess.CalledProcessError as e:
