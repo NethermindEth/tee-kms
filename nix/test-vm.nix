@@ -350,19 +350,36 @@ let
       CC_PLATFORM = yes;
       CONFIDENTIAL_COMPUTING = yes;
       
-      # Firecracker Requirements
-      VIRTIO_PCI = yes;
-      VIRTIO_NET = yes;
-      VIRTIO_BLK = yes;
-      VIRTIO_CONSOLE = yes;
-      KVM_GUEST = yes;
-      PARAVIRT = yes;
+      # Firecracker Requirements - MMIO-based virtio (NOT PCI)
+      VIRTIO = yes;                     # Core virtio support
+      VIRTIO_MMIO = yes;               # Memory-mapped I/O transport (CRITICAL for Firecracker)
+      VIRTIO_NET = yes;                # Virtio network device support
+      VIRTIO_BLK = yes;                # Block device support
+      VIRTIO_CONSOLE = yes;            # Console support
+      VIRTIO_VSOCKETS = yes;           # Vsock socket support
+      VIRTIO_BALLOON = yes;            # Memory balloon support
+      KVM_GUEST = yes;                 # KVM guest support
+      PARAVIRT = yes;                  # Paravirtualization support
       
-      # Networking
-      TUN = yes;
-      NET = yes;
-      INET = yes;
-      PACKET = yes;
+      # Networking - Essential for TAP/NAT
+      TUN = yes;                       # TUN/TAP device support (required)
+      NET = yes;                       # Networking support
+      INET = yes;                      # TCP/IP networking
+      PACKET = yes;                    # Packet socket
+      BRIDGE = yes;                    # 802.1d Ethernet Bridging
+      NETFILTER = yes;                 # Core netfilter support
+      NF_CONNTRACK = yes;              # Connection tracking support
+      NF_NAT = yes;                    # Network Address Translation
+      IP_NF_IPTABLES = yes;            # IP tables support
+      IP_NF_FILTER = yes;              # IP packet filtering
+      IP_NF_NAT = yes;                 # iptables NAT support
+      
+      # Network namespaces (required for jailer)
+      NET_NS = yes;                    # Network namespace support
+      UTS_NS = yes;                    # UTS namespace support
+      IPC_NS = yes;                    # IPC namespace support
+      USER_NS = yes;                   # User namespace support
+      PID_NS = yes;                    # PID namespace support
       
       # Essential filesystems
       PROC_FS = yes;
@@ -377,6 +394,9 @@ let
       # Console support
       SERIAL_8250 = yes;
       SERIAL_8250_CONSOLE = yes;
+      
+      # Performance optimization
+      PREEMPT_VOLUNTARY = yes;         # Better network throughput
       
       # Security
       SECURITY = yes;
@@ -491,8 +511,7 @@ let
       -d "{
         \"kernel_image_path\": \"$(pwd)/vmlinux\",
         \"initrd_path\": \"$(pwd)/rootfs.img\",
-        \"boot_args\": \"console=ttyS0 rdinit=/sbin/init\"
-      }" || exit 1
+         \"boot_args\": \"console=ttyS0 reboot=k panic=1 pci=off rdinit=/sbin/init\"      }" || exit 1
     
     # Configure machine
     curl -X PUT "http://localhost/machine-config" \
