@@ -341,67 +341,119 @@ let
     done
   '';
 
-  # Use stable kernel with TDX support
-  testKernel = pkgs.linux_6_6.override {
-    structuredExtraConfig = with pkgs.lib.kernel; {
-      # TDX Guest Support
-      INTEL_TDX_GUEST = yes;
-      TDX_GUEST_DRIVER = yes;
-      CC_PLATFORM = yes;
-      CONFIDENTIAL_COMPUTING = yes;
+  # Use newer kernel with TDX support like v0.1.0-tdx.nix
+  kernelSrc = pkgs.fetchurl {
+    url = "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.15.4.tar.xz";
+    sha256 = "sha256-Dq/WJ7YC9Y1zkX0A5PwxlroYy6Z99plaQqp0dE2O+hY=";
+  };
+
+  # Kernel configuration for TDX and Firecracker (based on v0.1.0-tdx.nix)
+  kernelConfig = pkgs.writeText "kernel-config" ''
+    # TDX Requirements (available in 6.15+)
+    CONFIG_INTEL_TDX_GUEST=y
+    CONFIG_TDX_GUEST_DRIVER=y
+    CONFIG_CC_PLATFORM=y
+    CONFIG_ARCH_HAS_CC_PLATFORM=y
+    
+    # Firecracker Critical Requirements
+    CONFIG_VIRTIO_MMIO=y
+    CONFIG_VIRTIO_BLK=y
+    CONFIG_VIRTIO_NET=y
+    CONFIG_BLK_DEV_INITRD=y
+    CONFIG_KVM_GUEST=y
+    
+    # Essential x86-64
+    CONFIG_64BIT=y
+    CONFIG_SMP=y
+    CONFIG_X86_64=y
+    CONFIG_CPU_SUP_INTEL=y
+    CONFIG_X86_LOCAL_APIC=y
+    CONFIG_X86_IO_APIC=y
+    
+    # Platform Minimal
+    CONFIG_ACPI=y
+    CONFIG_PCI=y
+    CONFIG_SERIAL_8250=y
+    CONFIG_SERIAL_8250_CONSOLE=y
+    
+    # Security Essentials
+    CONFIG_SECURITY=y
+    CONFIG_SECCOMP=y
+    
+    # Network Minimal
+    CONFIG_NET=y
+    CONFIG_INET=y
+    CONFIG_PACKET=y
+    CONFIG_UNIX=y
+    CONFIG_TUN=y
+    CONFIG_BRIDGE=y
+    CONFIG_NETFILTER=y
+    CONFIG_NF_CONNTRACK=y
+    CONFIG_NF_NAT=y
+    CONFIG_IP_NF_IPTABLES=y
+    CONFIG_IP_NF_FILTER=y
+    CONFIG_IP_NF_NAT=y
+    
+    # Network namespaces (required for jailer)
+    CONFIG_NET_NS=y
+    CONFIG_UTS_NS=y
+    CONFIG_IPC_NS=y
+    CONFIG_USER_NS=y
+    CONFIG_PID_NS=y
+    
+    # Filesystem Minimal
+    CONFIG_BINFMT_ELF=y
+    CONFIG_ELF_CORE=y
+    CONFIG_MMU=y
+    CONFIG_PROC_FS=y
+    CONFIG_SYSFS=y
+    CONFIG_DEVTMPFS=y
+    CONFIG_TMPFS=y
+    CONFIG_RD_GZIP=y
+    
+    # Crypto Minimal
+    CONFIG_CRYPTO=y
+    
+    # Build settings
+    CONFIG_BUILD_SALT=""
+    CONFIG_LOCALVERSION=""
+    CONFIG_LOCALVERSION_AUTO=n
+    # CONFIG_MODULES is not set
+    # CONFIG_DEBUG_INFO is not set
+    CONFIG_STRIP_ASM_SYMS=y
+  '';
+
+  # Build kernel manually like v0.1.0-tdx.nix
+  testKernel = pkgs.stdenv.mkDerivation {
+    pname = "test-vm-kernel";
+    version = "6.15.4";
+    
+    src = kernelSrc;
+    
+    nativeBuildInputs = with pkgs; [
+      bc bison flex gmp libmpc mpfr openssl perl python3
+      rsync gnutar gzip bzip2 xz zstd cpio elfutils zlib
+      ncurses pkg-config pahole
+    ];
+    
+    preConfigure = ''
+      export TMPDIR="$(mktemp -d)"
+      export HOME="$TMPDIR"
+      export LC_ALL=C
+      export TZ=UTC
       
-      # Firecracker Requirements - MMIO-based virtio (NOT PCI)
-      VIRTIO = yes;                     # Core virtio support
-      VIRTIO_MMIO = yes;               # Memory-mapped I/O transport (CRITICAL for Firecracker)
-      VIRTIO_NET = yes;                # Virtio network device support
-      VIRTIO_BLK = yes;                # Block device support
-      VIRTIO_CONSOLE = yes;            # Console support
-      VIRTIO_VSOCKETS = yes;           # Vsock socket support
-      VIRTIO_BALLOON = yes;            # Memory balloon support
-      KVM_GUEST = yes;                 # KVM guest support
-      PARAVIRT = yes;                  # Paravirtualization support
-      
-      # Networking - Essential for TAP/NAT
-      TUN = yes;                       # TUN/TAP device support (required)
-      NET = yes;                       # Networking support
-      INET = yes;                      # TCP/IP networking
-      PACKET = yes;                    # Packet socket
-      BRIDGE = yes;                    # 802.1d Ethernet Bridging
-      NETFILTER = yes;                 # Core netfilter support
-      NF_CONNTRACK = yes;              # Connection tracking support
-      NF_NAT = yes;                    # Network Address Translation
-      IP_NF_IPTABLES = yes;            # IP tables support
-      IP_NF_FILTER = yes;              # IP packet filtering
-      IP_NF_NAT = yes;                 # iptables NAT support
-      
-      # Network namespaces (required for jailer)
-      NET_NS = yes;                    # Network namespace support
-      UTS_NS = yes;                    # UTS namespace support
-      IPC_NS = yes;                    # IPC namespace support
-      USER_NS = yes;                   # User namespace support
-      PID_NS = yes;                    # PID namespace support
-      
-      # Essential filesystems
-      PROC_FS = yes;
-      SYSFS = yes;
-      DEVTMPFS = yes;
-      TMPFS = yes;
-      
-      # Initramfs support
-      BLK_DEV_INITRD = yes;
-      RD_GZIP = yes;
-      
-      # Console support
-      SERIAL_8250 = yes;
-      SERIAL_8250_CONSOLE = yes;
-      
-      # Performance optimization
-      PREEMPT_VOLUNTARY = yes;         # Better network throughput
-      
-      # Security
-      SECURITY = yes;
-      SECCOMP = yes;
-    };
+      cp ${kernelConfig} .config
+      make olddefconfig
+    '';
+    
+    buildPhase = ''
+      make -j$(nproc) ARCH=x86_64 vmlinux
+    '';
+    
+    installPhase = ''
+      mkdir -p $out
+      cp vmlinux $out/vmlinux
+    '';
   };
 
   # SSH host keys generation
