@@ -951,42 +951,138 @@ def cleanup():
 
 @network.command()
 def diagnose():
-    """Simple network diagnostics"""
+    """Comprehensive host network diagnostics"""
 
-    click.echo("🔍 Network diagnostics:")
+    click.echo("🔍 Host Network Diagnostics")
+    click.echo("=" * 50)
 
-    # Check TUN module
-    result = subprocess.run(["lsmod"], capture_output=True, text=True)
-    if "tun" in result.stdout:
-        click.echo("✅ TUN module loaded")
+    def check_cmd(cmd, success_msg, fail_msg):
+        """Run command and return success status"""
+        result = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+        if result.returncode == 0:
+            click.echo(f"✅ {success_msg}")
+            return True, result.stdout.strip()
+        else:
+            click.echo(f"❌ {fail_msg}")
+            return False, result.stderr.strip()
+
+    # 1. System Environment
+    click.echo("\n📋 System Environment:")
+
+    # Check if running in container
+    if os.path.exists("/.dockerenv"):
+        click.echo("⚠️  Running in Docker container")
+    elif os.path.exists("/proc/vz"):
+        click.echo("⚠️  Running in OpenVZ container")
     else:
-        click.echo("❌ TUN module not loaded")
+        click.echo("✅ Running on bare metal/VM")
+
+    # Check virtualization
+    success, output = check_cmd("systemd-detect-virt", "Virtualization detected", "No virtualization")
+    if success and output != "none":
+        click.echo(f"   Type: {output}")
+
+    # 2. Kernel TUN Support
+    click.echo("\n🔧 Kernel TUN Support:")
+
+    # Check if TUN is built-in or module
+    success, _ = check_cmd(
+        "grep -q '^CONFIG_TUN=y' /boot/config-$(uname -r) 2>/dev/null", "TUN built into kernel", "TUN not built-in"
+    )
+    if not success:
+        success, _ = check_cmd(
+            "grep -q '^CONFIG_TUN=m' /boot/config-$(uname -r) 2>/dev/null",
+            "TUN available as module",
+            "TUN config not found",
+        )
+
+    # Check TUN module status
+    success, _ = check_cmd("lsmod | grep -q '^tun'", "TUN module loaded", "TUN module not in lsmod")
 
     # Check device node
     if os.path.exists("/dev/net/tun"):
-        click.echo("✅ /dev/net/tun exists")
+        click.echo("✅ /dev/net/tun device exists")
+        # Check permissions
+        stat_info = os.stat("/dev/net/tun")
+        mode = oct(stat_info.st_mode)[-3:]
+        click.echo(f"   Permissions: {mode}")
     else:
-        click.echo("❌ /dev/net/tun missing")
+        click.echo("❌ /dev/net/tun device missing")
 
-    # Check TAP interface
+    # Test TUN functionality
+    success, output = check_cmd(
+        "python3 -c \"import fcntl; f=open('/dev/net/tun','r+b'); print('TUN accessible')\"",
+        "TUN device accessible",
+        "TUN device not accessible",
+    )
+
+    # 3. Network Managers
+    click.echo("\n🌐 Network Manager Status:")
+
+    # Check NetworkManager
+    success, _ = check_cmd("systemctl is-active NetworkManager", "NetworkManager active", "NetworkManager inactive")
+
+    # Check systemd-networkd
+    success, _ = check_cmd(
+        "systemctl is-active systemd-networkd", "systemd-networkd active", "systemd-networkd inactive"
+    )
+
+    # 4. Current TAP Status
+    click.echo("\n🔌 Current TAP Interface:")
+
     result = subprocess.run(["ip", "link", "show", TAP_NAME], capture_output=True, text=True)
     if result.returncode == 0:
         if "state UP" in result.stdout:
-            click.echo(f"✅ {TAP_NAME} is UP")
+            click.echo(f"✅ {TAP_NAME} exists and is UP")
         else:
-            click.echo(f"❌ {TAP_NAME} is DOWN")
-    else:
-        click.echo(f"❌ {TAP_NAME} not found")
+            click.echo(f"⚠️  {TAP_NAME} exists but is DOWN")
 
-    # Check IP forwarding
-    try:
-        with open("/proc/sys/net/ipv4/ip_forward", "r") as f:
-            if f.read().strip() == "1":
-                click.echo("✅ IP forwarding enabled")
-            else:
-                click.echo("❌ IP forwarding disabled")
-    except:
-        click.echo("❌ Cannot check IP forwarding")
+        # Show IP configuration
+        result = subprocess.run(["ip", "addr", "show", TAP_NAME], capture_output=True, text=True)
+        if TAP_IP in result.stdout:
+            click.echo(f"✅ {TAP_NAME} has correct IP {TAP_IP}")
+        else:
+            click.echo(f"❌ {TAP_NAME} missing IP {TAP_IP}")
+    else:
+        click.echo(f"❌ {TAP_NAME} interface not found")
+
+    # 5. Capabilities and Security
+    click.echo("\n🔒 Security Context:")
+
+    # Check if running as root
+    if os.geteuid() == 0:
+        click.echo("✅ Running as root")
+    else:
+        click.echo("⚠️  Not running as root")
+        # Check capabilities
+        success, output = check_cmd("getcap $(which python3)", "Python capabilities", "No Python capabilities")
+
+    # Check SELinux
+    success, output = check_cmd("getenforce", "SELinux status", "SELinux not available")
+    if success and output != "Disabled":
+        click.echo(f"⚠️  SELinux enabled: {output}")
+
+    # 6. Functional Test
+    click.echo("\n🧪 Functional Test:")
+
+    # Try to create a temporary TAP device
+    test_tap = "test-tap-diag"
+    success, _ = check_cmd(
+        f"sudo ip tuntap add {test_tap} mode tap",
+        f"Can create TAP device {test_tap}",
+        f"Cannot create TAP device {test_tap}",
+    )
+    if success:
+        # Clean up
+        subprocess.run(f"sudo ip link delete {test_tap}", shell=True, capture_output=True)
+        click.echo(f"✅ TAP creation/deletion works")
+
+    click.echo("\n" + "=" * 50)
+    click.echo("💡 If issues persist, check:")
+    click.echo("   - Kernel modules: modprobe tun")
+    click.echo("   - Permissions: sudo access")
+    click.echo("   - Container limits: --cap-add=NET_ADMIN")
+    click.echo("   - SELinux policies: setsebool -P container_use_devices=true")
 
 
 if __name__ == "__main__":
