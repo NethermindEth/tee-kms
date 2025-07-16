@@ -56,14 +56,9 @@ def ssh(command):
     conn_manager = get_connection_manager(config)
     workspace = config["paths"]["workspace"]
 
-    try:
-        from .rich_display import create_rich_display
+    from .textual_display import launch_tui
 
-        rich_available = True
-    except ImportError:
-        rich_available = False
-
-    if command and rich_available:
+    if command:
         # Execute single command with rich display
         cmd_str = " ".join(command)
         ssh_cmd = f"""
@@ -75,34 +70,20 @@ def ssh(command):
         if not sync_and_ensure_test_vm():
             return
 
-        display = create_rich_display()
+        display = launch_tui()
         with display.live_display() as update:
-            display.start_step(f"Executing command: {cmd_str}")
+            display.set_current_step("execute", f"Executing command: {cmd_str}")
             try:
                 for line in conn_manager.execute_command_streaming(ssh_cmd):
                     display.add_output(line)
                     update()
-                display.complete_step(success=True)
+                display.clear_current_step()
+                display.add_output("✓ Command completed successfully", important=True)
+                update()
             except Exception as e:
                 display.add_output(f"❌ Command failed: {e}", important=True)
-                display.complete_step(success=False)
-    elif command:
-        # Execute single command without rich display
-        # Ensure test VM is running and synced
-        if not sync_and_ensure_test_vm():
-            return
-
-        cmd_str = " ".join(command)
-        ssh_cmd = f"""
-        cd {workspace}/test-vm-instance &&
-        ssh -o ConnectTimeout=10 -o StrictHostKeyChecking=no guardian@172.16.0.2 "{cmd_str}"
-        """
-
-        try:
-            for line in conn_manager.execute_command_streaming(ssh_cmd):
-                click.echo(line)
-        except Exception as e:
-            click.echo(f"❌ Command failed: {e}")
+                display.clear_current_step()
+                update()
     else:
         # Interactive SSH session (rich display not applicable)
         # Ensure test VM is running and synced

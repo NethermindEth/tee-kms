@@ -1,205 +1,168 @@
-"""Rich-based display manager for Guardian CLI operations"""
+"""
+Clean Rich-based Guardian CLI display.
+Simple, focused implementation that actually works.
+"""
 
-import threading
-import time
-from collections import deque
-from contextlib import contextmanager
-from typing import Optional, Callable, List
-
-from rich.console import Console, Group
+from rich.console import Console
 from rich.live import Live
 from rich.panel import Panel
+from rich.spinner import Spinner
 from rich.text import Text
+from collections import deque
+import threading
+import time
+from contextlib import contextmanager
+from typing import Optional, List
 
 
-class GuardianRichDisplay:
-    """Rich display manager for Guardian CLI with two-panel layout"""
+class GuardianDisplay:
+    """Simple Rich-based display with clean API"""
 
-    def __init__(self, output_lines: int = 25):
+    def __init__(self):
         self.console = Console()
-        self.output_buffer = deque(maxlen=output_lines)
-        self.steps_buffer = deque(maxlen=10)
-        self._lock = threading.Lock()
-        self.current_step = None
-        self.scroll_position = 0
-        self.max_scroll_position = 0
+        self.current_step_name: Optional[str] = None
+        self.current_step_description: Optional[str] = None
+        self.completed_steps: List[tuple[str, str]] = []
+        self.output_lines = deque(maxlen=1000)
+        self.spinner = Spinner("dots")
+        self._lock = threading.RLock()  # Use RLock for better thread safety
+        self._live_instance = None
+        self._auto_refresh_enabled = True
 
-    def _create_display(self) -> Group:
-        """Create the two-panel display layout"""
+    def set_current_step(self, step_name: Optional[str], step_description: Optional[str] = None):
+        """Set the current step (completes previous step automatically)"""
         with self._lock:
-            # Steps panel content
-            if self.steps_buffer:
-                steps_text = "\n".join(self.steps_buffer)
+            # Complete previous step if exists
+            if self.current_step_name:
+                self.completed_steps.append((self.current_step_name, self.current_step_description or ""))
+
+            # Set new step
+            self.current_step_name = step_name
+            self.current_step_description = step_description
+
+            # Add to output log
+            if step_name:
+                self.add_output(f"→ Starting: {step_name}", important=True)
+
+            # Auto-refresh if live instance is available
+            if self._live_instance and self._auto_refresh_enabled:
+                self._refresh_display()
+
+    def clear_current_step(self):
+        """Clear the current step"""
+        self.set_current_step(None)
+
+    def force_refresh(self):
+        """Force an immediate refresh of the display"""
+        if self._live_instance:
+            self._refresh_display()
+
+    def add_output(self, line: str, important: bool = False):
+        """Add a line to the output display"""
+        with self._lock:
+            if important:
+                line = f"[bold]{line}[/bold]"
+            self.output_lines.append(line)
+            # Auto-refresh if live instance is available
+            if self._live_instance and self._auto_refresh_enabled:
+                self._refresh_display()
+
+    def _create_display(self):
+        """Create the display layout"""
+        with self._lock:
+            # Steps panel
+            step_lines = []
+
+            # Show completed steps (last 5)
+            for step_name, step_desc in self.completed_steps[-5:]:
+                step_lines.append(f"✅ [green]{step_name}[/green]: {step_desc}")
+
+            # Show current step with spinner
+            if self.current_step_name:
+                spinner_text = self.spinner.render(time.time())
+                step_lines.append(
+                    f"{spinner_text} [yellow]{self.current_step_name}[/yellow]: {self.current_step_description or ''}"
+                )
+
+            if not step_lines:
+                step_lines = ["[dim]Ready to begin...[/dim]"]
+
+            steps_content = "\n".join(step_lines)
+            steps_panel = Panel(steps_content, title="🔧 Operation Steps", border_style="blue", height=8)
+
+            # Output panel
+            if self.output_lines:
+                output_content = "\n".join(list(self.output_lines)[-10:])  # Show last 10 lines
             else:
-                steps_text = "[dim]Waiting for operation to begin...[/dim]"
+                output_content = "[dim]Waiting for output...[/dim]"
 
-            # Output panel content with scrolling
-            if self.output_buffer:
-                # Calculate visible window
-                visible_lines = min(20, len(self.output_buffer))
-                start_idx = max(0, len(self.output_buffer) - visible_lines - self.scroll_position)
-                end_idx = len(self.output_buffer) - self.scroll_position
+            output_panel = Panel(output_content, title="📋 Command Output", border_style="cyan", height=12)
 
-                if end_idx <= 0:
-                    visible_output = list(self.output_buffer)[-visible_lines:]
-                else:
-                    visible_output = list(self.output_buffer)[start_idx:end_idx]
+            return [steps_panel, Text(""), output_panel]
 
-                output_text = "\n".join(visible_output)
+    def _refresh_display(self):
+        """Internal method to refresh the live display"""
+        if self._live_instance:
+            try:
+                from rich.console import Group
 
-                # Add scroll indicator if needed
-                if len(self.output_buffer) > visible_lines:
-                    total_lines = len(self.output_buffer)
-                    showing_start = start_idx + 1
-                    showing_end = min(end_idx, total_lines)
-                    scroll_info = f"[dim]Lines {showing_start}-{showing_end} of {total_lines}[/dim]"
-                    output_text = f"{scroll_info}\n{output_text}"
-            else:
-                output_text = "[dim]Waiting for command output...[/dim]"
-
-        return Group(
-            Panel(
-                steps_text,
-                title="🔧 Operation Steps",
-                border_style="blue",
-                padding=(0, 1),
-                height=8,
-            ),
-            Text(""),
-            Panel(
-                output_text,
-                title="📋 Command Output",
-                border_style="cyan",
-                padding=(0, 1),
-                height=22,
-            ),
-        )
+                # Use lock to ensure thread-safe updates
+                with self._lock:
+                    self._live_instance.update(Group(*self._create_display()))
+            except Exception:
+                # Ignore refresh errors to prevent crashes
+                pass
 
     @contextmanager
     def live_display(self):
-        """Context manager for the live display"""
-        with Live(self._create_display(), refresh_per_second=4, console=self.console) as live:
+        """Context manager for live display with auto-refresh"""
+        from rich.console import Group
 
-            def update():
-                live.update(self._create_display())
+        with Live(
+            Group(*self._create_display()),
+            refresh_per_second=10,  # Increased from 2 to 10 FPS for smoother updates
+            transient=True,
+            console=self.console,
+            auto_refresh=True,  # Enable auto-refresh
+        ) as live:
+            # Store live instance for auto-refresh
+            self._live_instance = live
+
+            def manual_update():
+                """Manual update function for backward compatibility"""
+                self._refresh_display()
 
             try:
-                yield update
+                yield manual_update
+            except KeyboardInterrupt:
+                # Clean exit on Ctrl+C
+                self._auto_refresh_enabled = False  # Disable auto-refresh during cleanup
+                self.add_output("❌ Operation cancelled by user", important=True)
+                self._refresh_display()
+                return
             finally:
-                update()
-
-    def add_step(self, description: str, status: str = "pending"):
-        """Add or update a step in the steps panel"""
-        with self._lock:
-            # Status indicators
-            status_icons = {"pending": "⏳", "in_progress": "🔄", "completed": "✅", "failed": "❌"}
-
-            icon = status_icons.get(status, "⏳")
-
-            if status == "completed":
-                step_text = f"{icon} [green]{description}[/green]"
-            elif status == "failed":
-                step_text = f"{icon} [red]{description}[/red]"
-            elif status == "in_progress":
-                step_text = f"{icon} [yellow]{description}[/yellow]"
-            else:
-                step_text = f"{icon} {description}"
-
-            # Update existing step or add new one
-            if self.current_step and self.steps_buffer:
-                # Replace the last step if it's the current one being updated
-                self.steps_buffer[-1] = step_text
-            else:
-                self.steps_buffer.append(step_text)
-
-            if status == "in_progress":
-                self.current_step = description
-
-    def start_step(self, description: str):
-        """Start a new step"""
-        self.add_step(description, "in_progress")
-        self.add_output(f"→ {description}", important=True)
-
-    def complete_step(self, success: bool = True):
-        """Mark current step as complete"""
-        if self.current_step:
-            status = "completed" if success else "failed"
-            self.add_step(self.current_step, status)
-
-            if success:
-                self.add_output("✓ Completed", important=True)
-            else:
-                self.add_output("✗ Failed", important=True)
-
-            self.current_step = None
-
-    def add_output(self, line: str, important: bool = False):
-        """Add a line to the output buffer"""
-        with self._lock:
-            if important:
-                self.output_buffer.append(f"[bold]{line}[/bold]")
-            else:
-                self.output_buffer.append(line)
-
-            # Update max scroll position
-            self.max_scroll_position = max(0, len(self.output_buffer) - 20)
-
-    def scroll_up(self, lines: int = 5):
-        """Scroll output up"""
-        with self._lock:
-            self.scroll_position = min(self.scroll_position + lines, self.max_scroll_position)
-
-    def scroll_down(self, lines: int = 5):
-        """Scroll output down"""
-        with self._lock:
-            self.scroll_position = max(0, self.scroll_position - lines)
-
-    def scroll_to_bottom(self):
-        """Scroll to bottom of output"""
-        with self._lock:
-            self.scroll_position = 0
-
-    def clear_output(self):
-        """Clear the output buffer"""
-        with self._lock:
-            self.output_buffer.clear()
-            self.scroll_position = 0
-            self.max_scroll_position = 0
-
-    def clear_steps(self):
-        """Clear the steps buffer"""
-        with self._lock:
-            self.steps_buffer.clear()
-            self.current_step = None
-
-    def run_command_streaming(
-        self, command_generator, update_callback: Callable, step_description: Optional[str] = None
-    ):
-        """
-        Run a streaming command with rich display integration
-
-        Args:
-            command_generator: Generator that yields command output lines
-            update_callback: Function to call after each update
-            step_description: Optional step description to track
-        """
-        if step_description:
-            self.start_step(step_description)
-
-        try:
-            for line in command_generator:
-                self.add_output(line)
-                update_callback()
-
-            if step_description:
-                self.complete_step(success=True)
-        except Exception as e:
-            self.add_output(f"Error: {e}", important=True)
-            if step_description:
-                self.complete_step(success=False)
-            raise
+                self._auto_refresh_enabled = False  # Disable auto-refresh during cleanup
+                self._refresh_display()
+                self._live_instance = None
 
 
-def create_rich_display(output_lines: int = 25) -> GuardianRichDisplay:
-    """Factory function to create a GuardianRichDisplay instance"""
-    return GuardianRichDisplay(output_lines=output_lines)
+class DisplayContext:
+    """Context manager for Guardian display"""
+
+    def __init__(self, display: GuardianDisplay):
+        self.display = display
+
+    def __enter__(self):
+        return self.display
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        pass
+
+
+def launch_tui() -> GuardianDisplay:
+    """Launch a new Guardian display instance"""
+    return GuardianDisplay()
+
+
+# Backward compatibility alias
+create_rich_display = launch_tui

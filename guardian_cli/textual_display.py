@@ -1,0 +1,302 @@
+"""
+Textual-based Guardian CLI display with concurrent execution.
+Complete rewrite with thread-safe message queue architecture.
+"""
+
+import threading
+import queue
+import time
+import signal
+import sys
+from contextlib import contextmanager
+from dataclasses import dataclass
+from enum import Enum
+from typing import Optional, List, Callable
+
+from textual.app import App, ComposeResult
+from textual.widgets import Static, RichLog
+from textual.containers import Vertical
+from textual.reactive import reactive
+
+
+class MessageType(Enum):
+    OUTPUT_LINE = "output_line"
+    STEP_CHANGE = "step_change"
+    STEP_COMPLETE = "step_complete"
+    ERROR = "error"
+    WORK_COMPLETE = "work_complete"
+    WORK_FAILED = "work_failed"
+
+
+@dataclass
+class Message:
+    type: MessageType
+    data: dict
+
+
+class ThreadSafeDisplay:
+    """Thread-safe display interface that sends messages to the TUI"""
+
+    def __init__(self, message_queue: queue.Queue):
+        self.message_queue = message_queue
+
+    def add_output(self, line: str, important: bool = False):
+        """Thread-safe output addition"""
+        self.message_queue.put(Message(MessageType.OUTPUT_LINE, {"line": line, "important": important}))
+
+    def set_current_step(self, step_name: Optional[str], step_description: Optional[str] = None):
+        """Thread-safe step change"""
+        if step_name is None:
+            self.message_queue.put(Message(MessageType.STEP_COMPLETE, {}))
+        else:
+            self.message_queue.put(
+                Message(MessageType.STEP_CHANGE, {"step": step_name, "description": step_description or ""})
+            )
+
+    def clear_current_step(self):
+        """Clear the current step"""
+        self.set_current_step(None)
+
+
+class GuardianApp(App):
+    """Textual app that consumes messages from worker thread"""
+
+    CSS = """
+    #steps { 
+        height: 8; 
+        border: solid blue; 
+        padding: 1;
+    }
+    #output { 
+        height: 12; 
+        border: solid cyan; 
+        padding: 1;
+    }
+    """
+
+    def __init__(self, message_queue: queue.Queue, work_complete: threading.Event):
+        super().__init__()
+        self.message_queue = message_queue
+        self.work_complete = work_complete
+        self.should_exit = False
+
+        # Display state
+        self._completed_steps = []
+        self._current_step = None
+        self._current_desc = ""
+        self._output_lines = []
+
+    def compose(self) -> ComposeResult:
+        """Create the widget layout"""
+        with Vertical():
+            yield Static("Ready to begin...", id="steps", markup=True)
+            yield RichLog(id="output", max_lines=1000, markup=True)
+
+    def on_mount(self):
+        """Initialize the display when app starts"""
+        self.title = "Guardian CLI"
+        # Set up message processing timer (faster for smoother UI)
+        self.set_interval(0.05, self.process_messages)
+        self.refresh_display()
+
+    def on_key(self, event):
+        """Handle key presses"""
+        if event.key == "ctrl+c":
+            self.add_output_line("❌ Operation cancelled by user", important=True)
+            self.should_exit = True
+            self.work_complete.set()
+            self.exit()
+
+    def process_messages(self):
+        """Process messages from the worker thread"""
+        messages_processed = 0
+        max_messages_per_cycle = 10  # Prevent blocking the UI
+
+        while messages_processed < max_messages_per_cycle:
+            try:
+                message = self.message_queue.get_nowait()
+                self.handle_message(message)
+                messages_processed += 1
+            except queue.Empty:
+                break
+
+        # Check if work is complete
+        if self.work_complete.is_set() and not self.should_exit:
+            self.should_exit = True
+            # Give a moment for final messages to be processed
+            self.set_timer(1.0, self.exit)
+
+    def handle_message(self, message: Message):
+        """Handle a single message from the worker thread"""
+        if message.type == MessageType.OUTPUT_LINE:
+            self.add_output_line(message.data["line"], message.data.get("important", False))
+
+        elif message.type == MessageType.STEP_CHANGE:
+            self.change_current_step(message.data["step"], message.data["description"])
+
+        elif message.type == MessageType.STEP_COMPLETE:
+            self.complete_current_step()
+
+        elif message.type == MessageType.ERROR:
+            self.add_output_line(f"❌ {message.data['error']}", important=True)
+
+        elif message.type == MessageType.WORK_COMPLETE:
+            self.add_output_line("✅ All tasks completed successfully", important=True)
+
+        elif message.type == MessageType.WORK_FAILED:
+            self.add_output_line(f"❌ Work failed: {message.data['error']}", important=True)
+
+        # Refresh display after handling message
+        self.refresh_display()
+
+    def add_output_line(self, line: str, important: bool = False):
+        """Add a line to the output display"""
+        if important:
+            line = f"[bold]{line}[/bold]"
+        self._output_lines.append(line)
+
+    def change_current_step(self, step_name: str, step_description: str):
+        """Change the current step"""
+        # Complete previous step if exists
+        if self._current_step:
+            self._completed_steps.append((self._current_step, self._current_desc or ""))
+
+        # Set new step
+        self._current_step = step_name
+        self._current_desc = step_description
+
+        # Add to output log
+        self.add_output_line(f"→ Starting: {step_name}", important=True)
+
+    def complete_current_step(self):
+        """Complete the current step"""
+        if self._current_step:
+            self._completed_steps.append((self._current_step, self._current_desc or ""))
+            self._current_step = None
+            self._current_desc = ""
+
+    def refresh_display(self):
+        """Refresh the display with current state"""
+        try:
+            # Update steps panel
+            steps_widget = self.query_one("#steps", Static)
+
+            step_lines = []
+
+            # Show completed steps (last 5)
+            for step_name, step_desc in self._completed_steps[-5:]:
+                step_lines.append(f"✅ [green]{step_name}[/green]: {step_desc}")
+
+            # Show current step with spinner
+            if self._current_step:
+                spinner_chars = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+                spinner_char = spinner_chars[int(time.time() * 8) % len(spinner_chars)]
+                step_lines.append(f"{spinner_char} [yellow]{self._current_step}[/yellow]: {self._current_desc}")
+
+            if not step_lines:
+                step_lines = ["[dim]Ready to begin...[/dim]"]
+
+            steps_content = "\n".join(step_lines)
+            steps_widget.update(steps_content)
+
+            # Update output panel
+            output_log = self.query_one("#output", RichLog)
+
+            if not self._output_lines:
+                output_log.clear()
+                output_log.write("[dim]Waiting for output...[/dim]")
+            else:
+                # Show last 10 lines
+                recent_lines = self._output_lines[-10:]
+                output_log.clear()
+                for line in recent_lines:
+                    output_log.write(line)
+
+        except Exception as e:
+            # Ignore errors during refresh to prevent crashes
+            pass
+
+
+class GuardianDisplay:
+    """Main display class with concurrent execution support"""
+
+    def __init__(self):
+        self.app = None
+        self.message_queue = None
+        self.work_complete = None
+        self.worker_thread = None
+        self.work_exception = None
+
+    @contextmanager
+    def live_display(self):
+        """Context manager for live display with concurrent work execution"""
+
+        # Initialize thread-safe components
+        self.message_queue = queue.Queue()
+        self.work_complete = threading.Event()
+        self.work_exception = None
+
+        # Create thread-safe display interface
+        thread_safe_display = ThreadSafeDisplay(self.message_queue)
+
+        # Create the Textual app
+        self.app = GuardianApp(self.message_queue, self.work_complete)
+
+        # Set up signal handling
+        def signal_handler(signum, frame):
+            thread_safe_display.add_output("❌ Operation cancelled by user", important=True)
+            self.work_complete.set()
+            if self.app:
+                self.app.exit()
+            sys.exit(0)
+
+        original_handler = signal.signal(signal.SIGINT, signal_handler)
+
+        def execute_work(work_func: Callable[[ThreadSafeDisplay], None]):
+            """Execute work function in a separate thread"""
+
+            def work_wrapper():
+                try:
+                    work_func(thread_safe_display)
+                    self.message_queue.put(Message(MessageType.WORK_COMPLETE, {}))
+                except Exception as e:
+                    self.work_exception = e
+                    self.message_queue.put(Message(MessageType.WORK_FAILED, {"error": str(e)}))
+                finally:
+                    self.work_complete.set()
+
+            # Start worker thread
+            self.worker_thread = threading.Thread(target=work_wrapper, daemon=True)
+            self.worker_thread.start()
+
+        try:
+            # Yield the work executor to the caller
+            yield execute_work
+
+            # Run the Textual app (blocks until work complete or user exit)
+            self.app.run()
+
+            # Wait for worker thread to complete
+            if self.worker_thread and self.worker_thread.is_alive():
+                self.worker_thread.join(timeout=1.0)
+
+            # Check for work exceptions
+            if self.work_exception:
+                raise self.work_exception
+
+        except KeyboardInterrupt:
+            self.work_complete.set()
+            raise
+        finally:
+            # Cleanup
+            signal.signal(signal.SIGINT, original_handler)
+            self.work_complete.set()
+
+
+def launch_tui() -> GuardianDisplay:
+    """Launch a new Guardian display instance"""
+    return GuardianDisplay()
+
+
+# Backward compatibility alias
+create_rich_display = launch_tui

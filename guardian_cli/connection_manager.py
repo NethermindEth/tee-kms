@@ -75,6 +75,45 @@ class PooledSSHConnection:
                 self.last_used = time.time()
                 return stdout.read().decode(), stderr.read().decode()
 
+    def _stream_command_output(self, stdout, stderr):
+        """Helper method to stream command output with better real-time handling"""
+        # Set non-blocking mode for better real-time output
+        stdout.channel.settimeout(0.1)
+        stderr.channel.settimeout(0.1)
+
+        while True:
+            try:
+                # Try to read stdout with small timeout for responsiveness
+                line = stdout.readline()
+                if line:
+                    if isinstance(line, bytes):
+                        yield line.decode().rstrip()
+                    else:
+                        yield line.rstrip()
+                    continue
+
+                # Also check stderr for error output
+                try:
+                    error_line = stderr.readline()
+                    if error_line:
+                        if isinstance(error_line, bytes):
+                            yield f"[red]ERROR: {error_line.decode().rstrip()}[/red]"
+                        else:
+                            yield f"[red]ERROR: {error_line.rstrip()}[/red]"
+                        continue
+                except Exception:
+                    pass
+
+                # Check if command is still running
+                if stdout.channel.exit_status_ready():
+                    break
+
+            except Exception:
+                # Timeout or other non-fatal error, continue
+                if stdout.channel.exit_status_ready():
+                    break
+                continue
+
     def execute_command_streaming(self, command):
         """Execute command with streaming output and automatic reconnection"""
         with self.lock:
@@ -82,17 +121,10 @@ class PooledSSHConnection:
                 self.connect()
 
             try:
-                stdin, stdout, stderr = self.client.exec_command(command, timeout=600)
+                stdin, stdout, stderr = self.client.exec_command(command, timeout=600, bufsize=0)
                 self.last_used = time.time()
 
-                while True:
-                    line = stdout.readline()
-                    if not line:
-                        break
-                    if isinstance(line, bytes):
-                        yield line.decode().rstrip()
-                    else:
-                        yield line.rstrip()
+                yield from self._stream_command_output(stdout, stderr)
 
                 exit_code = stdout.channel.recv_exit_status()
                 if exit_code != 0:
@@ -103,17 +135,10 @@ class PooledSSHConnection:
                 # Connection might be stale, try once more
                 self.is_connected = False
                 self.connect()
-                stdin, stdout, stderr = self.client.exec_command(command, timeout=600)
+                stdin, stdout, stderr = self.client.exec_command(command, timeout=600, bufsize=0)
                 self.last_used = time.time()
 
-                while True:
-                    line = stdout.readline()
-                    if not line:
-                        break
-                    if isinstance(line, bytes):
-                        yield line.decode().rstrip()
-                    else:
-                        yield line.rstrip()
+                yield from self._stream_command_output(stdout, stderr)
 
                 exit_code = stdout.channel.recv_exit_status()
                 if exit_code != 0:
