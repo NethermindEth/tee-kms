@@ -114,38 +114,6 @@ def sync_current_state(display=None):
             return False
 
         if display:
-            display.add_output("🔍 Finding merge base with origin...")
-
-        merge_base = subprocess.run(["git", "merge-base", "HEAD", "origin/main"], capture_output=True, text=True)
-        if merge_base.returncode != 0:
-            merge_base = subprocess.run(["git", "merge-base", "HEAD", "origin/master"], capture_output=True, text=True)
-        base = merge_base.stdout.strip() if merge_base.returncode == 0 else "HEAD"
-
-        # Validate that the base commit exists in current branch (fixes squashed commit issues)
-        if base != "HEAD":
-            validate_result = subprocess.run(["git", "cat-file", "-e", base], capture_output=True)
-            if validate_result.returncode != 0:
-                error_msg = "❌ Cannot sync: Your local branch history conflicts with origin."
-                detail_msg = "💡 This often happens after squashing commits."
-                fix_msg = "🔧 Please push your changes to origin first:"
-                current_branch = subprocess.run(
-                    ["git", "branch", "--show-current"], capture_output=True, text=True
-                ).stdout.strip()
-                cmd_msg = f"   git push origin {current_branch} --force-with-lease"
-
-                if display:
-                    display.add_output(error_msg, important=True)
-                    display.add_output(detail_msg)
-                    display.add_output(fix_msg)
-                    display.add_output(cmd_msg)
-                else:
-                    click.echo(error_msg)
-                    click.echo(detail_msg)
-                    click.echo(fix_msg)
-                    click.echo(cmd_msg)
-                return False
-
-        if display:
             display.add_output("📊 Checking for local changes...")
 
         has_changes = bool(
@@ -153,10 +121,9 @@ def sync_current_state(display=None):
         )
         local_head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
 
-        if base == local_head and not has_changes:
+        if not has_changes:
             if display:
-                display.add_output("✅ Already up to date, no sync needed")
-            return True
+                display.add_output("✅ No local changes, syncing HEAD commit only")
 
         with tempfile.TemporaryDirectory() as temp_dir:
             bundle_path = os.path.join(temp_dir, "sync.bundle")
@@ -177,10 +144,7 @@ def sync_current_state(display=None):
             if display:
                 display.add_output("📦 Creating git bundle...")
 
-            bundle_range = f"{base}..HEAD" if base != "HEAD" else "HEAD"
-            result = subprocess.run(
-                ["git", "bundle", "create", bundle_path, bundle_range], capture_output=True, text=True
-            )
+            result = subprocess.run(["git", "bundle", "create", bundle_path, "HEAD"], capture_output=True, text=True)
 
             if has_changes:
                 if display:
@@ -188,25 +152,10 @@ def sync_current_state(display=None):
                 returncode, output = _run_subprocess_streaming(["git", "reset", "HEAD~1"], display)
 
             if result.returncode != 0:
-                error_msg = f"❌ Bundle creation failed: {result.stderr}"
                 if display:
-                    display.add_output(error_msg, important=True)
+                    display.add_output(f"❌ Bundle creation failed: {result.stderr}", important=True)
                 else:
-                    click.echo(error_msg)
-
-                if "bad revision" in result.stderr.lower() or "unknown revision" in result.stderr.lower():
-                    detail_msg = "💡 Branch history conflicts with origin. Push your changes first:"
-                    current_branch = subprocess.run(
-                        ["git", "branch", "--show-current"], capture_output=True, text=True
-                    ).stdout.strip()
-                    cmd_msg = f"   git push origin {current_branch} --force-with-lease"
-
-                    if display:
-                        display.add_output(detail_msg)
-                        display.add_output(cmd_msg)
-                    else:
-                        click.echo(detail_msg)
-                        click.echo(cmd_msg)
+                    click.echo(f"❌ Bundle creation failed: {result.stderr}")
                 return False
 
             if display:
@@ -224,11 +173,10 @@ def sync_current_state(display=None):
             )
 
             if scp_result.returncode != 0:
-                error_msg = "❌ Transfer failed"
                 if display:
-                    display.add_output(error_msg, important=True)
+                    display.add_output("❌ Transfer failed", important=True)
                 else:
-                    click.echo(error_msg)
+                    click.echo("❌ Transfer failed")
                 return False
 
             if display:
@@ -238,23 +186,18 @@ def sync_current_state(display=None):
             conn_manager.execute_command(init_cmd)
 
             if display:
-                display.add_output("🔄 Force resetting remote repository to clean state...")
+                display.add_output("🔄 Fetching and syncing to local HEAD...")
 
-            # Force reset remote repository to clean state
-            reset_cmd = f"""cd {workspace} && 
+            sync_cmd = f"""cd {workspace} && 
                 git fetch origin --force 2>/dev/null || true &&
-                git reset --hard origin/main 2>/dev/null || git reset --hard origin/master 2>/dev/null || true &&
-                git clean -fd &&
-                git checkout -f {base} 2>/dev/null || git checkout -f origin/main 2>/dev/null || git checkout -f origin/master 2>/dev/null || true"""
+                git checkout -f {local_head} 2>/dev/null || git reset --hard {local_head} 2>/dev/null || true &&
+                git clean -fd"""
 
-            stdout, stderr = conn_manager.execute_command(reset_cmd)
-            if display and stdout:
-                display.add_output(f"Reset output: {stdout}")
+            stdout, stderr = conn_manager.execute_command(sync_cmd)
 
             if display:
-                display.add_output("🔀 Applying local changes with force reset...")
+                display.add_output("🔀 Applying local changes...")
 
-            # Apply bundle with force reset instead of merge to avoid conflicts
             apply_cmd = f"""cd {workspace} && 
                 git fetch /tmp/sync.bundle &&
                 git reset --hard FETCH_HEAD &&
@@ -262,11 +205,10 @@ def sync_current_state(display=None):
             stdout, stderr = conn_manager.execute_command(apply_cmd)
 
             if stderr and "error" in stderr.lower():
-                error_msg = f"❌ Apply failed: {stderr}"
                 if display:
-                    display.add_output(error_msg, important=True)
+                    display.add_output(f"❌ Apply failed: {stderr}", important=True)
                 else:
-                    click.echo(error_msg)
+                    click.echo(f"❌ Apply failed: {stderr}")
                 return False
 
             if display:
@@ -290,7 +232,7 @@ def sync_current_state(display=None):
         return False
 
 
-def sync_and_ensure_test_vm():
+def sync_and_ensure_test_vm(logger=None):
     """Sync code and ensure test VM is running with simplified Nix-only approach"""
     config_manager = get_config()
     if not config_manager.exists():
@@ -301,7 +243,7 @@ def sync_and_ensure_test_vm():
     conn_manager = get_connection_manager(config)
     workspace = config["paths"]["workspace"]
 
-    display = launch_tui()
+    display = launch_tui(logger, "guardian vm launch")
 
     def work_function(display):
         """Work function that runs in worker thread"""

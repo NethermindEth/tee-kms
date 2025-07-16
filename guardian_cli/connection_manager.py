@@ -10,11 +10,43 @@ from contextlib import contextmanager
 
 
 class TeeLogger:
-    """Logger that writes to both display and log file"""
+    """Simple logger that writes to log file"""
 
     def __init__(self, log_file_path=None):
         self.log_file_path = log_file_path
         self.log_file = None
+
+        if log_file_path:
+            try:
+                os.makedirs(os.path.dirname(log_file_path), exist_ok=True)
+                self.log_file = open(log_file_path, "w", encoding="utf-8")
+                timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                self.log_file.write(f"=== Guardian CLI Log - {timestamp} ===\n\n")
+                self.log_file.flush()
+            except Exception as e:
+                print(f"Warning: Could not create log file {log_file_path}: {e}")
+                self.log_file = None
+
+    def write(self, text):
+        """Write text to log file"""
+        if self.log_file:
+            try:
+                timestamp = datetime.now().strftime("%H:%M:%S")
+                # Clean up rich markup
+                clean_text = text.replace("[red]", "").replace("[/red]", "").replace("ERROR: ERROR:", "ERROR:")
+                self.log_file.write(f"[{timestamp}] {clean_text}\n")
+                self.log_file.flush()
+            except Exception:
+                pass
+
+    def close(self):
+        """Close log file"""
+        if self.log_file:
+            try:
+                self.log_file.close()
+            except Exception:
+                pass
+            self.log_file = None
         if log_file_path:
             os.makedirs(os.path.dirname(log_file_path), exist_ok=True)
             self.log_file = open(log_file_path, "w", encoding="utf-8")
@@ -147,7 +179,7 @@ class PooledSSHConnection:
                         output_line = line.rstrip()
 
                     if logger:
-                        logger.log_line(output_line)
+                        logger.write(output_line)
                     yield output_line
                     continue
 
@@ -161,7 +193,7 @@ class PooledSSHConnection:
                             error_output = f"[red]ERROR: {error_line.rstrip()}[/red]"
 
                         if logger:
-                            logger.log_line(error_output)
+                            logger.write(error_output)
                         yield error_output
                         continue
                 except Exception:
@@ -184,7 +216,8 @@ class PooledSSHConnection:
                 self.connect()
 
             if logger:
-                logger.log_command_start(command)
+                logger.write(f"COMMAND START: {command}")
+                logger.write("-" * 60)
 
             try:
                 stdin, stdout, stderr = self.client.exec_command(command, timeout=600, bufsize=0)
@@ -194,7 +227,8 @@ class PooledSSHConnection:
 
                 exit_code = stdout.channel.recv_exit_status()
                 if logger:
-                    logger.log_command_end(exit_code)
+                    logger.write("-" * 60)
+                    logger.write(f"COMMAND END: Exit code {exit_code}")
 
                 if exit_code != 0:
                     error_output = stderr.read().decode()
@@ -211,7 +245,8 @@ class PooledSSHConnection:
 
                 exit_code = stdout.channel.recv_exit_status()
                 if logger:
-                    logger.log_command_end(exit_code)
+                    logger.write("-" * 60)
+                    logger.write(f"COMMAND END: Exit code {exit_code}")
 
                 if exit_code != 0:
                     error_output = stderr.read().decode()

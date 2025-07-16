@@ -60,39 +60,45 @@ def ssh(command):
     from .textual_display import launch_tui
 
     if command:
-        # Execute single command with rich display
-        cmd_str = " ".join(command)
-        ssh_cmd = f"""
-        cd {workspace}/test-vm-instance &&
-        ssh -o ConnectTimeout=10 -o StrictHostKeyChecking=no guardian@172.16.0.2 "{cmd_str}"
-        """
-
-        # Ensure test VM is running and synced
-        if not sync_and_ensure_test_vm():
-            return
-
-        # Setup logging
+        # Setup logging FIRST - before any potential failures
         log_file_path = os.path.join(os.getcwd(), "logs", "guardian_ssh.log")
         logger = TeeLogger(log_file_path)
 
-        display = launch_tui()
-        with display.live_display() as update:
-            display.set_current_step("execute", f"Executing command: {cmd_str}")
-            try:
-                for line in conn_manager.execute_command_streaming(ssh_cmd, logger):
-                    display.add_output(line)
+        try:
+            cmd_str = " ".join(command)
+            logger.write(f"Starting guardian ssh command: {cmd_str}")
+
+            ssh_cmd = f"""
+            cd {workspace}/test-vm-instance &&
+            ssh -o ConnectTimeout=10 -o StrictHostKeyChecking=no guardian@172.16.0.2 "{cmd_str}"
+            """
+
+            # Ensure test VM is running and synced
+            logger.write("Checking test VM setup...")
+            if not sync_and_ensure_test_vm(logger):
+                logger.write("❌ Failed to setup test VM")
+                return
+
+            logger.write("✓ Test VM setup completed successfully")
+
+            display = launch_tui(logger, f"guardian ssh {cmd_str}")
+            with display.live_display() as update:
+                display.set_current_step("execute", f"Executing command: {cmd_str}")
+                try:
+                    for line in conn_manager.execute_command_streaming(ssh_cmd, logger):
+                        display.add_output(line)
+                        update()
+                    display.clear_current_step()
+                    display.add_output("✓ Command completed successfully", important=True)
+                    display.add_output(f"📝 Full log saved to: {log_file_path}", important=True)
                     update()
-                display.clear_current_step()
-                display.add_output("✓ Command completed successfully", important=True)
-                display.add_output(f"📝 Full log saved to: {log_file_path}", important=True)
-                update()
-            except Exception as e:
-                display.add_output(f"❌ Command failed: {e}", important=True)
-                display.add_output(f"📝 Full log saved to: {log_file_path}", important=True)
-                display.clear_current_step()
-                update()
-            finally:
-                logger.close()
+                except Exception as e:
+                    display.add_output(f"❌ Command failed: {e}", important=True)
+                    display.add_output(f"📝 Full log saved to: {log_file_path}", important=True)
+                    display.clear_current_step()
+                    update()
+        finally:
+            logger.close()
     else:
         # Interactive SSH session (rich display not applicable)
         # Ensure test VM is running and synced

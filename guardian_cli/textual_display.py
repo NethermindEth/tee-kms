@@ -14,8 +14,8 @@ from enum import Enum
 from typing import Optional, List, Callable
 
 from textual.app import App, ComposeResult
-from textual.widgets import Static, RichLog
-from textual.containers import Vertical
+from textual.widgets import Static, RichLog, Header
+from textual.containers import Vertical, Horizontal
 from textual.reactive import reactive
 
 
@@ -37,11 +37,17 @@ class Message:
 class ThreadSafeDisplay:
     """Thread-safe display interface that sends messages to the TUI"""
 
-    def __init__(self, message_queue: queue.Queue):
+    def __init__(self, message_queue: queue.Queue, logger=None):
         self.message_queue = message_queue
+        self.logger = logger
 
     def add_output(self, line: str, important: bool = False):
-        """Thread-safe output addition"""
+        """Thread-safe output addition with automatic logging"""
+        # Log the line if logger is available
+        if self.logger:
+            self.logger.write(line)
+
+        # Send to TUI display
         self.message_queue.put(Message(MessageType.OUTPUT_LINE, {"line": line, "important": important}))
 
     def set_current_step(self, step_name: Optional[str], step_description: Optional[str] = None):
@@ -62,23 +68,41 @@ class GuardianApp(App):
     """Textual app that consumes messages from worker thread"""
 
     CSS = """
+    Screen {
+        background: transparent;
+    }
+    
+    #header {
+        height: 3;
+        border: round $primary;
+        margin: 0 0 0 0;
+        padding: 0 1;
+        background: transparent;
+    }
+    
     #steps { 
         height: 8; 
-        border: solid blue; 
+        border: round $accent;
+        margin: 0 0 0 0;
         padding: 1;
+        background: transparent;
     }
+    
     #output { 
-        height: 12; 
-        border: solid cyan; 
+        border: round $secondary;
+        margin: 0 0 0 0;
         padding: 1;
+        background: transparent;
     }
     """
 
-    def __init__(self, message_queue: queue.Queue, work_complete: threading.Event):
+    def __init__(self, message_queue: queue.Queue, work_complete: threading.Event, command_name: str = "Guardian CLI"):
         super().__init__()
         self.message_queue = message_queue
         self.work_complete = work_complete
         self.should_exit = False
+        self.command_name = command_name
+        self.start_time = time.time()
 
         # Display state
         self._completed_steps = []
@@ -89,6 +113,7 @@ class GuardianApp(App):
     def compose(self) -> ComposeResult:
         """Create the widget layout"""
         with Vertical():
+            yield Static("", id="header", markup=True)
             yield Static("Ready to begin...", id="steps", markup=True)
             yield RichLog(id="output", max_lines=1000, markup=True)
 
@@ -178,6 +203,13 @@ class GuardianApp(App):
     def refresh_display(self):
         """Refresh the display with current state"""
         try:
+            # Update header with command and uptime
+            header_widget = self.query_one("#header", Static)
+            uptime = int(time.time() - self.start_time)
+            uptime_str = f"{uptime // 60:02d}:{uptime % 60:02d}"
+            header_content = f"[bold]{self.command_name}[/bold] • Uptime: [cyan]{uptime_str}[/cyan]"
+            header_widget.update(header_content)
+
             # Update steps panel
             steps_widget = self.query_one("#steps", Static)
 
@@ -220,12 +252,14 @@ class GuardianApp(App):
 class GuardianDisplay:
     """Main display class with concurrent execution support"""
 
-    def __init__(self):
+    def __init__(self, logger=None, command_name="Guardian CLI"):
         self.app = None
         self.message_queue = None
         self.work_complete = None
         self.worker_thread = None
         self.work_exception = None
+        self.logger = logger
+        self.command_name = command_name
 
     @contextmanager
     def live_display(self):
@@ -236,11 +270,11 @@ class GuardianDisplay:
         self.work_complete = threading.Event()
         self.work_exception = None
 
-        # Create thread-safe display interface
-        thread_safe_display = ThreadSafeDisplay(self.message_queue)
+        # Create thread-safe display interface with logger
+        thread_safe_display = ThreadSafeDisplay(self.message_queue, self.logger)
 
         # Create the Textual app
-        self.app = GuardianApp(self.message_queue, self.work_complete)
+        self.app = GuardianApp(self.message_queue, self.work_complete, self.command_name)
 
         # Set up signal handling
         def signal_handler(signum, frame):
@@ -293,9 +327,9 @@ class GuardianDisplay:
             self.work_complete.set()
 
 
-def launch_tui() -> GuardianDisplay:
-    """Launch a new Guardian display instance"""
-    return GuardianDisplay()
+def launch_tui(logger=None, command_name="Guardian CLI") -> GuardianDisplay:
+    """Launch a new Guardian display instance with optional logger and command name"""
+    return GuardianDisplay(logger, command_name)
 
 
 # Backward compatibility alias
