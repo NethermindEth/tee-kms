@@ -4,7 +4,62 @@ import paramiko
 import threading
 import time
 import weakref
+import os
+from datetime import datetime
 from contextlib import contextmanager
+
+
+class TeeLogger:
+    """Logger that writes to both display and log file"""
+
+    def __init__(self, log_file_path=None):
+        self.log_file_path = log_file_path
+        self.log_file = None
+        if log_file_path:
+            os.makedirs(os.path.dirname(log_file_path), exist_ok=True)
+            self.log_file = open(log_file_path, "w", encoding="utf-8")
+            self._write_header()
+
+    def _write_header(self):
+        """Write log file header"""
+        if self.log_file:
+            timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            self.log_file.write(f"=== Guardian CLI Log - {timestamp} ===\n")
+            self.log_file.flush()
+
+    def log_line(self, line):
+        """Log a line to file with timestamp"""
+        if self.log_file:
+            timestamp = datetime.now().strftime("%H:%M:%S")
+            # Remove rich markup for clean log file
+            clean_line = line.replace("[red]", "").replace("[/red]", "")
+            self.log_file.write(f"[{timestamp}] {clean_line}\n")
+            self.log_file.flush()
+
+    def log_command_start(self, command):
+        """Log command execution start"""
+        if self.log_file:
+            timestamp = datetime.now().strftime("%H:%M:%S")
+            self.log_file.write(f"\n[{timestamp}] COMMAND START: {command}\n")
+            self.log_file.write("-" * 80 + "\n")
+            self.log_file.flush()
+
+    def log_command_end(self, exit_code=None):
+        """Log command execution end"""
+        if self.log_file:
+            timestamp = datetime.now().strftime("%H:%M:%S")
+            self.log_file.write("-" * 80 + "\n")
+            if exit_code is not None:
+                self.log_file.write(f"[{timestamp}] COMMAND END: Exit code {exit_code}\n\n")
+            else:
+                self.log_file.write(f"[{timestamp}] COMMAND END\n\n")
+            self.log_file.flush()
+
+    def close(self):
+        """Close log file"""
+        if self.log_file:
+            self.log_file.close()
+            self.log_file = None
 
 
 class PooledSSHConnection:
@@ -75,7 +130,7 @@ class PooledSSHConnection:
                 self.last_used = time.time()
                 return stdout.read().decode(), stderr.read().decode()
 
-    def _stream_command_output(self, stdout, stderr):
+    def _stream_command_output(self, stdout, stderr, logger=None):
         """Helper method to stream command output with better real-time handling"""
         # Set non-blocking mode for better real-time output
         stdout.channel.settimeout(0.1)
@@ -87,9 +142,13 @@ class PooledSSHConnection:
                 line = stdout.readline()
                 if line:
                     if isinstance(line, bytes):
-                        yield line.decode().rstrip()
+                        output_line = line.decode().rstrip()
                     else:
-                        yield line.rstrip()
+                        output_line = line.rstrip()
+
+                    if logger:
+                        logger.log_line(output_line)
+                    yield output_line
                     continue
 
                 # Also check stderr for error output
@@ -97,9 +156,13 @@ class PooledSSHConnection:
                     error_line = stderr.readline()
                     if error_line:
                         if isinstance(error_line, bytes):
-                            yield f"[red]ERROR: {error_line.decode().rstrip()}[/red]"
+                            error_output = f"[red]ERROR: {error_line.decode().rstrip()}[/red]"
                         else:
-                            yield f"[red]ERROR: {error_line.rstrip()}[/red]"
+                            error_output = f"[red]ERROR: {error_line.rstrip()}[/red]"
+
+                        if logger:
+                            logger.log_line(error_output)
+                        yield error_output
                         continue
                 except Exception:
                     pass
@@ -114,19 +177,25 @@ class PooledSSHConnection:
                     break
                 continue
 
-    def execute_command_streaming(self, command):
+    def execute_command_streaming(self, command, logger=None):
         """Execute command with streaming output and automatic reconnection"""
         with self.lock:
             if not self.is_alive():
                 self.connect()
 
+            if logger:
+                logger.log_command_start(command)
+
             try:
                 stdin, stdout, stderr = self.client.exec_command(command, timeout=600, bufsize=0)
                 self.last_used = time.time()
 
-                yield from self._stream_command_output(stdout, stderr)
+                yield from self._stream_command_output(stdout, stderr, logger)
 
                 exit_code = stdout.channel.recv_exit_status()
+                if logger:
+                    logger.log_command_end(exit_code)
+
                 if exit_code != 0:
                     error_output = stderr.read().decode()
                     raise Exception(f"Command failed with exit code {exit_code}: {error_output}")
@@ -138,9 +207,12 @@ class PooledSSHConnection:
                 stdin, stdout, stderr = self.client.exec_command(command, timeout=600, bufsize=0)
                 self.last_used = time.time()
 
-                yield from self._stream_command_output(stdout, stderr)
+                yield from self._stream_command_output(stdout, stderr, logger)
 
                 exit_code = stdout.channel.recv_exit_status()
+                if logger:
+                    logger.log_command_end(exit_code)
+
                 if exit_code != 0:
                     error_output = stderr.read().decode()
                     raise Exception(f"Command failed with exit code {exit_code}: {error_output}")
@@ -238,10 +310,10 @@ class ConnectionManager:
         with self.pool.get_connection() as conn:
             return conn.execute_command(command)
 
-    def execute_command_streaming(self, command):
+    def execute_command_streaming(self, command, logger=None):
         """Execute command with streaming output using pooled connection"""
         with self.pool.get_connection() as conn:
-            yield from conn.execute_command_streaming(command)
+            yield from conn.execute_command_streaming(command, logger)
 
 
 # Global connection manager with proper cleanup

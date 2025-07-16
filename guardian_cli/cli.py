@@ -2,9 +2,10 @@
 
 import click
 import subprocess
+import os
 from .setup import GuardianSetup
 from .config import GuardianConfig, get_config
-from .connection_manager import get_connection_manager
+from .connection_manager import get_connection_manager, TeeLogger
 from .network import network
 from .vm import vm, sync_and_ensure_test_vm
 from .test import test
@@ -70,20 +71,28 @@ def ssh(command):
         if not sync_and_ensure_test_vm():
             return
 
+        # Setup logging
+        log_file_path = os.path.join(os.getcwd(), "logs", "guardian_ssh.log")
+        logger = TeeLogger(log_file_path)
+
         display = launch_tui()
         with display.live_display() as update:
             display.set_current_step("execute", f"Executing command: {cmd_str}")
             try:
-                for line in conn_manager.execute_command_streaming(ssh_cmd):
+                for line in conn_manager.execute_command_streaming(ssh_cmd, logger):
                     display.add_output(line)
                     update()
                 display.clear_current_step()
                 display.add_output("✓ Command completed successfully", important=True)
+                display.add_output(f"📝 Full log saved to: {log_file_path}", important=True)
                 update()
             except Exception as e:
                 display.add_output(f"❌ Command failed: {e}", important=True)
+                display.add_output(f"📝 Full log saved to: {log_file_path}", important=True)
                 display.clear_current_step()
                 update()
+            finally:
+                logger.close()
     else:
         # Interactive SSH session (rich display not applicable)
         # Ensure test VM is running and synced

@@ -25,6 +25,7 @@ __pycache__
 # Logs
 *.log
 firecracker.log
+logs/
 
 # Runtime
 /tmp/
