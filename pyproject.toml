@@ -8,14 +8,14 @@ dependencies = [
     "rich>=13.0.0",
     "textual>=0.45.0",
     "paramiko>=3.0.0",
+    "pyyaml>=6.0.0",
 ]
 
 [project.scripts]
 guardian = "guardian_cli.cli:cli"
 
 [tool.hatch.build.targets.wheel]
-packages = ["."]
-include = ["guardian_cli"]
+packages = ["guardian_cli"]
 
 [build-system]
 requires = ["hatchling"]
