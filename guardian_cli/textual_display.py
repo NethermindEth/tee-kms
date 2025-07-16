@@ -21,6 +21,7 @@ class MessageType(Enum):
     ERROR = "error"
     WORK_COMPLETE = "work_complete"
     WORK_FAILED = "work_failed"
+    HEARTBEAT = "heartbeat"
 
 
 @dataclass
@@ -57,6 +58,10 @@ class ThreadSafeDisplay:
     def clear_current_step(self):
         """Clear the current step"""
         self.set_current_step(None)
+
+    def send_heartbeat(self):
+        """Send a heartbeat message to keep UI responsive during long operations"""
+        self.message_queue.put(Message(MessageType.HEARTBEAT, {}))
 
 
 class GuardianApp:
@@ -139,6 +144,8 @@ class GuardianApp:
         app.title = "Guardian CLI"
         # Set up message processing timer (faster for smoother UI)
         app.set_interval(0.05, lambda: self.process_messages(app))
+        # Set up independent UI refresh timer for uptime/spinner updates
+        app.set_interval(0.1, lambda: self.refresh_display(app))
         self.refresh_display(app)
 
     def on_key(self, app, event):
@@ -188,8 +195,13 @@ class GuardianApp:
         elif message.type == MessageType.WORK_FAILED:
             self.add_output_line(f"❌ Work failed: {message.data['error']}", important=True)
 
-        # Refresh display after handling message
-        self.refresh_display(app)
+        elif message.type == MessageType.HEARTBEAT:
+            # Heartbeat messages don't need special handling, just ensure UI stays responsive
+            pass
+
+        # Only refresh display for non-heartbeat messages (independent timer handles regular refresh)
+        if message.type != MessageType.HEARTBEAT:
+            self.refresh_display(app)
 
     def add_output_line(self, line: str, important: bool = False):
         """Add a line to the output display"""
@@ -223,14 +235,14 @@ class GuardianApp:
             # ruff: noqa: E402
             from textual.widgets import Static, RichLog
 
-            # Update header with command and uptime
+            # Update header with command and uptime (always refresh for live uptime)
             header_widget = app.query_one("#header", Static)
             uptime = int(time.time() - self.start_time)
             uptime_str = f"{uptime // 60:02d}:{uptime % 60:02d}"
             header_content = f"[bold]{self.command_name}[/bold] • Uptime: [cyan]{uptime_str}[/cyan]"
             header_widget.update(header_content)
 
-            # Update steps panel
+            # Update steps panel (always refresh for live spinner)
             steps_widget = app.query_one("#steps", Static)
 
             step_lines = []
@@ -239,10 +251,10 @@ class GuardianApp:
             for step_name, step_desc in self._completed_steps[-5:]:
                 step_lines.append(f"✅ [green]{step_name}[/green]: {step_desc}")
 
-            # Show current step with spinner
+            # Show current step with animated spinner (faster animation for smoother effect)
             if self._current_step:
                 spinner_chars = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
-                spinner_char = spinner_chars[int(time.time() * 8) % len(spinner_chars)]
+                spinner_char = spinner_chars[int(time.time() * 10) % len(spinner_chars)]
                 step_lines.append(f"{spinner_char} [yellow]{self._current_step}[/yellow]: {self._current_desc}")
 
             if not step_lines:
@@ -251,18 +263,24 @@ class GuardianApp:
             steps_content = "\n".join(step_lines)
             steps_widget.update(steps_content)
 
-            # Update output panel
+            # Update output panel (only if there are new lines to avoid flicker)
             output_log = app.query_one("#output", RichLog)
 
             if not self._output_lines:
-                output_log.clear()
-                output_log.write("[dim]Waiting for output...[/dim]")
+                if not hasattr(self, "_output_empty_shown"):
+                    output_log.clear()
+                    output_log.write("[dim]Waiting for output...[/dim]")
+                    self._output_empty_shown = True
             else:
-                # Show last 10 lines
+                # Show last 10 lines, but only update if content changed
                 recent_lines = self._output_lines[-10:]
-                output_log.clear()
-                for line in recent_lines:
-                    output_log.write(line)
+                if not hasattr(self, "_last_output_lines") or self._last_output_lines != recent_lines:
+                    output_log.clear()
+                    for line in recent_lines:
+                        output_log.write(line)
+                    self._last_output_lines = recent_lines.copy()
+                    if hasattr(self, "_output_empty_shown"):
+                        delattr(self, "_output_empty_shown")
 
         except Exception as e:
             # Ignore errors during refresh to prevent crashes

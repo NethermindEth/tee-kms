@@ -90,55 +90,39 @@ def ssh(command):
                 logger.write("✓ VM already running and ready - connecting directly")
 
                 display = launch_tui(logger, f"guardian ssh {cmd_str}")
-                with display.live_display() as update:
-                    display.set_current_step("execute", f"Executing command: {cmd_str}")
-                    try:
-                        for line in conn_manager.execute_command_streaming(ssh_cmd, logger):
-                            display.add_output(line)
-                            update()
-                        display.clear_current_step()
-                        display.add_output("✓ Command completed successfully", important=True)
-                        display.add_output(f"📝 Full log saved to: {log_file_path}", important=True)
-                        update()
-                    except Exception as e:
-                        display.add_output(f"❌ Command failed: {e}", important=True)
-                        display.add_output(f"📝 Full log saved to: {log_file_path}", important=True)
-                        display.clear_current_step()
-                        update()
-            else:
-                # VM not ready - do full setup
-                logger.write("VM not ready - performing full setup...")
+                with display.live_display() as execute_work:
 
-                display = launch_tui(logger, f"guardian ssh {cmd_str}")
-                with display.live_display() as update:
-                    # Sync code to host
-                    display.set_current_step("sync", "Syncing code to remote host")
-                    if not sync_code_to_host(display):
-                        display.add_output("❌ Failed to sync code", important=True)
-                        display.clear_current_step()
-                        return
-                    display.add_output("✓ Code synced successfully", important=True)
+                    def work_func(display):
+                        # Sync code to host
+                        display.set_current_step("sync", "Syncing code to remote host")
+                        try:
+                            sync_result = conn_manager.sync_code_to_host()
+                            if sync_result:
+                                display.add_output("✓ Code synced successfully", important=True)
+                            else:
+                                display.add_output("⚠️ Code sync skipped (no changes)", important=True)
+                        except Exception as e:
+                            display.add_output(f"❌ Code sync failed: {e}", important=True)
+                            display.clear_current_step()
+                            return
 
-                    # Ensure VM is running
-                    if not ensure_test_vm(display):
-                        display.add_output("❌ Failed to setup test VM", important=True)
-                        return
+                        # Execute command
+                        display.set_current_step("execute", f"Executing command: {cmd_str}")
+                        try:
+                            for line in conn_manager.execute_command_streaming(ssh_cmd, logger):
+                                if line is None:  # Heartbeat signal
+                                    display.send_heartbeat()
+                                else:
+                                    display.add_output(line)
+                            display.clear_current_step()
+                            display.add_output("✓ Command completed successfully", important=True)
+                            display.add_output(f"📝 Full log saved to: {log_file_path}", important=True)
+                        except Exception as e:
+                            display.add_output(f"❌ Command failed: {e}", important=True)
+                            display.add_output(f"📝 Full log saved to: {log_file_path}", important=True)
+                            display.clear_current_step()
 
-                    # Execute command
-                    display.set_current_step("execute", f"Executing command: {cmd_str}")
-                    try:
-                        for line in conn_manager.execute_command_streaming(ssh_cmd, logger):
-                            display.add_output(line)
-                            update()
-                        display.clear_current_step()
-                        display.add_output("✓ Command completed successfully", important=True)
-                        display.add_output(f"📝 Full log saved to: {log_file_path}", important=True)
-                        update()
-                    except Exception as e:
-                        display.add_output(f"❌ Command failed: {e}", important=True)
-                        display.add_output(f"📝 Full log saved to: {log_file_path}", important=True)
-                        display.clear_current_step()
-                        update()
+                    execute_work(work_func)
         finally:
             logger.close()
     else:

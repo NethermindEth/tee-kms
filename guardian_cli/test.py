@@ -85,7 +85,10 @@ def unit():
 
             try:
                 for line in conn_manager.execute_command_streaming(test_cmd):
-                    display.add_output(line)
+                    if line is None:  # Heartbeat signal
+                        display.send_heartbeat()
+                    else:
+                        display.add_output(line)
                 display.add_output("✅ Unit tests completed successfully", important=True)
                 display.add_output(f"📝 Full log saved to: {log_file_path}", important=True)
                 return True
@@ -148,7 +151,10 @@ def integration():
             display.set_current_step("integration_tests", "Running Python integration tests")
             try:
                 for line in conn_manager.execute_command_streaming(cmd, logger):
-                    display.add_output(line)
+                    if line is None:  # Heartbeat signal
+                        display.send_heartbeat()
+                    else:
+                        display.add_output(line)
                 display.clear_current_step()
                 display.add_output("✓ Integration tests completed successfully", important=True)
                 display.add_output(f"📝 Full log saved to: {log_file_path}", important=True)

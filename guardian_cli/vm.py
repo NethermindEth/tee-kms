@@ -286,8 +286,12 @@ def ensure_test_vm(display=None):
         display.set_current_step("build", "Building TDX test VM")
     try:
         for line in conn_manager.execute_command_streaming(build_cmd):
-            if display:
-                display.add_output(line)
+            if line is None:  # Heartbeat signal
+                if display:
+                    display.send_heartbeat()
+            else:
+                if display:
+                    display.add_output(line)
         if display:
             display.add_output("✅ VM built successfully", important=True)
     except Exception as e:
@@ -400,8 +404,12 @@ def ensure_test_vm(display=None):
         display.set_current_step("setup", "Setting up and starting TDX test VM")
     try:
         for line in conn_manager.execute_command_streaming(setup_cmd):
-            if display:
-                display.add_output(line)
+            if line is None:  # Heartbeat signal
+                if display:
+                    display.send_heartbeat()
+            else:
+                if display:
+                    display.add_output(line)
         if display:
             display.add_output("✅ TDX test VM started successfully", important=True)
         return True
@@ -502,7 +510,8 @@ def logs(vm_id, follow):
         cmd = f"cd {workspace}/test-vm-instance && tail -f vm.log 2>/dev/null || echo 'No logs found'"
         try:
             for line in conn_manager.execute_command_streaming(cmd):
-                click.echo(line)
+                if line is not None:  # Skip heartbeat signals for simple echo
+                    click.echo(line)
         except KeyboardInterrupt:
             click.echo("\n📝 Log following stopped")
         except Exception as e:
@@ -694,7 +703,10 @@ def cleanup_vm_resources(display=None):
     try:
         if display:
             for line in conn_manager.execute_command_streaming(cmd):
-                display.add_output(line)
+                if line is None:  # Heartbeat signal
+                    display.send_heartbeat()
+                else:
+                    display.add_output(line)
         else:
             stdout, stderr = conn_manager.execute_command(cmd)
             click.echo(stdout)

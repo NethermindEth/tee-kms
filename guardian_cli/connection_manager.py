@@ -183,11 +183,16 @@ class PooledSSHConnection:
 
     def _stream_command_output(self, stdout, stderr, logger=None):
         """Helper method to stream command output with better real-time handling"""
-        # Set non-blocking mode for better real-time output
-        stdout.channel.settimeout(0.1)
-        stderr.channel.settimeout(0.1)
+        # Set shorter timeout for more responsive UI updates
+        stdout.channel.settimeout(0.05)
+        stderr.channel.settimeout(0.05)
+
+        last_heartbeat = time.time()
+        heartbeat_interval = 0.5  # Send heartbeat every 500ms during silent periods
 
         while True:
+            output_received = False
+
             try:
                 # Try to read stdout with small timeout for responsiveness
                 line = stdout.readline()
@@ -200,6 +205,8 @@ class PooledSSHConnection:
                     if logger:
                         logger.write(output_line)
                     yield output_line
+                    output_received = True
+                    last_heartbeat = time.time()
                     continue
 
                 # Also check stderr for error output
@@ -214,9 +221,17 @@ class PooledSSHConnection:
                         if logger:
                             logger.write(error_output)
                         yield error_output
+                        output_received = True
+                        last_heartbeat = time.time()
                         continue
                 except Exception:
                     pass
+
+                # Send heartbeat if no output for a while to keep UI responsive
+                current_time = time.time()
+                if not output_received and (current_time - last_heartbeat) >= heartbeat_interval:
+                    yield None  # Heartbeat signal
+                    last_heartbeat = current_time
 
                 # Check if command is still running
                 if stdout.channel.exit_status_ready():
@@ -226,6 +241,12 @@ class PooledSSHConnection:
                 # Timeout or other non-fatal error, continue
                 if stdout.channel.exit_status_ready():
                     break
+
+                # Still send heartbeat during timeouts
+                current_time = time.time()
+                if (current_time - last_heartbeat) >= heartbeat_interval:
+                    yield None  # Heartbeat signal
+                    last_heartbeat = current_time
                 continue
 
     def execute_command_streaming(self, command, logger=None):
