@@ -272,8 +272,13 @@ class GuardianApp:
                     output_log.write("[dim]Waiting for output...[/dim]")
                     self._output_empty_shown = True
             else:
-                # Show last 10 lines, but only update if content changed
-                recent_lines = self._output_lines[-10:]
+                # Calculate available lines for output based on terminal size
+                terminal_height = app.size.height
+                # Available space = terminal height - header(3) - steps(8) - borders/padding(4)
+                available_output_lines = max(5, terminal_height - 3 - 8 - 4)
+
+                # Show dynamic number of recent lines instead of hardcoded 10
+                recent_lines = self._output_lines[-available_output_lines:]
                 if not hasattr(self, "_last_output_lines") or self._last_output_lines != recent_lines:
                     output_log.clear()
                     for line in recent_lines:

@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 import os
 import time
+import json
 from .config import get_config
 from .connection_manager import get_connection_manager
 from .textual_display import launch_tui
@@ -24,8 +25,6 @@ def vm():
 @vm.command()
 def list():
     """List all running Firecracker VMs (optimized)"""
-    click.echo("🔍 Guardian VMs")
-
     config_manager = get_config()
     if not config_manager.exists():
         click.echo("❌ Not configured. Run 'guardian setup' first.")
@@ -35,32 +34,31 @@ def list():
     conn_manager = get_connection_manager(config)
     workspace = config_manager.get_paths_config()["workspace"]
 
+    # Print header
+    click.echo("VM NAME                 STATUS       DETAILS")
+    click.echo("─" * 60)
+
     # Optimized VM status check - much faster than original
     check_cmd = f"""
-    cd {workspace} 2>/dev/null || {{ echo "❌ Workspace not found"; exit 1; }}
-    
-    # Quick VM instance check
+    cd {workspace}
     if [ -d test-vm-instance ] && [ -f test-vm-instance/vm.pid ]; then
         PID=$(cat test-vm-instance/vm.pid 2>/dev/null)
         if [ -n "$PID" ] && kill -0 $PID 2>/dev/null; then
             UPTIME=$(ps -o etime= -p $PID 2>/dev/null | tr -d ' ')
-            echo "test-vm-instance    🟢 Running    PID:$PID    Up:$UPTIME"
+            
+            # Get tap interface IP
+            TAP_IP=$(ip addr show tap0 2>/dev/null | grep 'inet ' | awk '{{print $2}}' | cut -d'/' -f1 || echo "N/A")
+            
+            # VM is configured with 2GB RAM, 2 vCPUs, tap0 interface (from launch script)
+            echo "test-vm-instance        🟢 Running   PID:$PID Up:$UPTIME 2GB/2vCPU tap0:$TAP_IP"
         else
-            echo "test-vm-instance    🔴 Dead      PID:$PID (stale)"
+            echo "test-vm-instance        🔴 Dead      PID:$PID (stale)"
         fi
     elif [ -d test-vm-instance ]; then
-        echo "test-vm-instance    ⚫ Stopped    No PID file"
+        echo "test-vm-instance        ⚫ Stopped    No PID file"
     else
         echo "No VM instances found"
     fi
-    
-    # Quick firecracker process check
-    echo ""
-    echo "Active Firecracker processes:"
-    pgrep -f firecracker | head -5 | while read pid; do
-        cmd=$(ps -p $pid -o args --no-headers 2>/dev/null | cut -c1-60)
-        echo "  PID $pid: $cmd"
-    done 2>/dev/null || echo "  No active Firecracker processes"
     """
 
     try:
@@ -314,12 +312,6 @@ def ensure_test_vm(display=None):
     if display:
         display.add_output("✅ Network configuration verified", important=True)
 
-    # Start VM if not already running
-    if is_vm_running_and_ready():
-        if display:
-            display.add_output("✅ VM already running and ready", important=True)
-        return True
-
     # Set up and start TDX test VM
     setup_cmd = f"""
         cd {workspace} &&
@@ -327,9 +319,9 @@ def ensure_test_vm(display=None):
         mkdir -p test-vm-instance &&
         cd test-vm-instance &&
         
-        # Copy files from nix result
-        echo "📁 Setting up VM files..."
-        rm -f vmlinux rootfs.img launch-firecracker-vm.sh 2>/dev/null || true &&
+        # Copy fresh VM files from Nix store
+        echo "📁 Setting up VM files from Nix store..."
+        rm -f vmlinux rootfs.img 2>/dev/null || true &&
         
         if [ -f ../test-vm/vmlinux ]; then
             cp -L ../test-vm/vmlinux . && echo "✅ Copied vmlinux"
@@ -345,16 +337,8 @@ def ensure_test_vm(display=None):
             exit 1
         fi &&
         
-        if [ -f ../test-vm/launch-firecracker-vm.sh ]; then
-            cp -L ../test-vm/launch-firecracker-vm.sh . && echo "✅ Copied launch script"
-        else
-            echo "❌ launch-firecracker-vm.sh not found in ../test-vm/"
-            exit 1
-        fi &&
-        
         # Set permissions
         chmod 644 vmlinux rootfs.img &&
-        chmod +x launch-firecracker-vm.sh &&
         
         # Kill existing VM if running
         if [ -f vm.pid ] && kill -0 $(cat vm.pid) 2>/dev/null; then
@@ -364,24 +348,32 @@ def ensure_test_vm(display=None):
             rm -f vm.pid
         fi &&
         
-        # Start Firecracker VM
-        echo "🔥 Starting Firecracker VM..."
-        ./launch-firecracker-vm.sh > vm.log 2>&1 &
-        SHELL_PID=$!
-        
-        # Wait for actual Firecracker process to start
-        sleep 2
-        FIRECRACKER_PID=$(pgrep -f "firecracker.*api-sock" | head -1)
-        if [ -n "$FIRECRACKER_PID" ]; then
-            echo $FIRECRACKER_PID > vm.pid
-            echo "✅ Firecracker started (PID: $FIRECRACKER_PID)"
-        else
-            echo "❌ Firecracker process not found"
-            exit 1
-        fi &&
-        
-        # Wait for SSH to be ready (direct connection to guest IP)
-        echo "⏳ Waiting for VM to boot and SSH to be ready..."
+        # VM files prepared - Firecracker will be started by Python code
+        echo "✅ VM files prepared for Firecracker startup"
+        """
+
+    if display:
+        display.set_current_step("setup", "Setting up and starting TDX test VM")
+    try:
+        # Execute setup command (file preparation)
+        for line in conn_manager.execute_command_streaming(setup_cmd):
+            if line is None:  # Heartbeat signal
+                if display:
+                    display.send_heartbeat()
+            else:
+                if display:
+                    display.add_output(line)
+
+        # Start Firecracker VM using direct API calls
+        if not start_firecracker_vm_remote(conn_manager, workspace, display):
+            return False
+
+        # Wait for SSH to be ready
+        if display:
+            display.add_output("⏳ Waiting for VM to boot and SSH to be ready...")
+
+        ssh_ready_cmd = f"""
+        cd {workspace}/test-vm-instance &&
         for i in {{1..30}}; do
             if ssh -o ConnectTimeout=3 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null guardian@172.16.0.2 "echo 'ready'" 2>/dev/null; then
                 echo "✅ VM ready (attempt $i)"
@@ -389,8 +381,6 @@ def ensure_test_vm(display=None):
             fi
             if [ $i -eq 30 ]; then
                 echo "❌ VM failed to start after 2.5 minutes"
-                echo "VM log:"
-                tail -20 vm.log
                 exit 1
             fi
             if [ $((i % 5)) -eq 0 ]; then
@@ -400,16 +390,14 @@ def ensure_test_vm(display=None):
         done
         """
 
-    if display:
-        display.set_current_step("setup", "Setting up and starting TDX test VM")
-    try:
-        for line in conn_manager.execute_command_streaming(setup_cmd):
+        for line in conn_manager.execute_command_streaming(ssh_ready_cmd):
             if line is None:  # Heartbeat signal
                 if display:
                     display.send_heartbeat()
             else:
                 if display:
                     display.add_output(line)
+
         if display:
             display.add_output("✅ TDX test VM started successfully", important=True)
         return True
@@ -417,6 +405,137 @@ def ensure_test_vm(display=None):
         if display:
             display.add_output(f"❌ Failed to setup test VM: {e}", important=True)
             display.clear_current_step()
+        return False
+
+
+def firecracker_api_call_ssh(conn_manager, socket_path, endpoint, data, vm_dir):
+    """Helper to make Firecracker API calls via SSH"""
+    json_data = json.dumps(data)
+    cmd = f"""curl -s -X PUT "http://localhost/{endpoint}" --unix-socket {socket_path} -H "Content-Type: application/json" -d '{json_data}' """
+
+    # Log the API call
+    conn_manager.execute_command(f'cd {vm_dir} && echo "$(date): API call: {endpoint}" >> vm.log')
+
+    # Execute the API call
+    stdout, stderr = conn_manager.execute_command(cmd)
+
+    # Log result
+    if stderr:
+        conn_manager.execute_command(
+            f'cd {vm_dir} && echo "$(date): ❌ API call failed: {endpoint} - {stderr}" >> vm.log'
+        )
+        raise Exception(f"API call failed: {endpoint} - {stderr}")
+    else:
+        conn_manager.execute_command(f'cd {vm_dir} && echo "$(date): ✅ API call success: {endpoint}" >> vm.log')
+
+    return stdout
+
+
+def start_firecracker_vm_remote(conn_manager, workspace_dir, display=None):
+    """Start Firecracker VM with direct SSH command execution"""
+    vm_dir = f"{workspace_dir}/test-vm-instance"
+
+    if display:
+        display.add_output("🔥 Starting Firecracker VM...")
+
+    try:
+        # 1. Initialize log and verify files
+        conn_manager.execute_command(f'cd {vm_dir} && echo "$(date): Starting Firecracker VM..." > vm.log')
+        stdout, stderr = conn_manager.execute_command(f"cd {vm_dir} && ls -la vmlinux rootfs.img")
+        if stderr or "vmlinux" not in stdout or "rootfs.img" not in stdout:
+            raise Exception("Required VM files missing")
+
+        if display:
+            display.add_output("✅ VM files verified")
+
+        # 2. Start Firecracker process
+        socket_path = f"/tmp/firecracker-{os.getpid()}.socket"
+        conn_manager.execute_command(
+            f'cd {vm_dir} && echo "$(date): Starting Firecracker with socket {socket_path}" >> vm.log'
+        )
+        conn_manager.execute_command(f"cd {vm_dir} && firecracker --api-sock {socket_path} >> vm.log 2>&1 &")
+
+        if display:
+            display.add_output("🔥 Firecracker process started")
+
+        # 3. Get Firecracker PID and wait for socket
+        time.sleep(2)
+        stdout, _ = conn_manager.execute_command("pgrep firecracker")
+        if not stdout.strip():
+            raise Exception("Firecracker process not found")
+        firecracker_pid = stdout.strip().split("\n")[0]
+
+        # Wait for socket
+        if display:
+            display.add_output("⏳ Waiting for API socket...")
+        for i in range(50):
+            stdout, _ = conn_manager.execute_command(f'test -S {socket_path} && echo "ready"')
+            if "ready" in stdout:
+                break
+            time.sleep(0.1)
+        else:
+            conn_manager.execute_command(f"kill {firecracker_pid} 2>/dev/null || true")
+            raise Exception("Socket timeout")
+
+        if display:
+            display.add_output("✅ API socket ready")
+
+        # 4. Configure VM via API calls (using helper)
+        if display:
+            display.add_output("⚙️ Configuring boot source...")
+        firecracker_api_call_ssh(
+            conn_manager,
+            socket_path,
+            "boot-source",
+            {
+                "kernel_image_path": f"{vm_dir}/vmlinux",
+                "initrd_path": f"{vm_dir}/rootfs.img",
+                "boot_args": "console=ttyS0 reboot=k panic=1 pci=off rdinit=/init ip=172.16.0.2::172.16.0.1:255.255.255.252::eth0:off",
+            },
+            vm_dir,
+        )
+
+        if display:
+            display.add_output("⚙️ Configuring machine...")
+        firecracker_api_call_ssh(
+            conn_manager, socket_path, "machine-config", {"vcpu_count": 2, "mem_size_mib": 2048}, vm_dir
+        )
+
+        if display:
+            display.add_output("⚙️ Configuring network...")
+        firecracker_api_call_ssh(
+            conn_manager,
+            socket_path,
+            "network-interfaces/eth0",
+            {"iface_id": "eth0", "guest_mac": "06:00:AC:10:00:02", "host_dev_name": "tap0"},
+            vm_dir,
+        )
+
+        if display:
+            display.add_output("🚀 Starting VM instance...")
+        firecracker_api_call_ssh(conn_manager, socket_path, "actions", {"action_type": "InstanceStart"}, vm_dir)
+
+        # 5. Save PID and log success
+        conn_manager.execute_command(f"cd {vm_dir} && echo {firecracker_pid} > vm.pid")
+        conn_manager.execute_command(
+            f'cd {vm_dir} && echo "$(date): ✅ Firecracker VM started (PID: {firecracker_pid})" >> vm.log'
+        )
+
+        if display:
+            display.add_output(f"✅ Firecracker VM started (PID: {firecracker_pid})")
+            display.add_output("🌐 Guest IP: 172.16.0.2")
+            display.add_output("🔑 SSH: guardian@172.16.0.2")
+
+        return True
+
+    except Exception as e:
+        if display:
+            display.add_output(f"❌ Failed to start Firecracker: {e}", important=True)
+        # Log the error
+        try:
+            conn_manager.execute_command(f'cd {vm_dir} && echo "$(date): ❌ Error: {e}" >> vm.log')
+        except:
+            pass  # Don't fail if logging fails
         return False
 
 
