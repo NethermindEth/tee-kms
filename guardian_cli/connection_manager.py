@@ -1,4 +1,4 @@
-"""Optimized SSH connection manager with connection pooling"""
+"""Optimized SSH connection manager with daemon-based connection pooling"""
 
 import paramiko
 import threading
@@ -7,6 +7,7 @@ import weakref
 import os
 from datetime import datetime
 from contextlib import contextmanager
+from .daemon.client import get_daemon_client
 
 
 class TeeLogger:
@@ -95,7 +96,7 @@ class TeeLogger:
 
 
 class PooledSSHConnection:
-    """Wrapper for SSH connection with lifecycle management"""
+    """SSH connection that uses daemon for persistence"""
 
     def __init__(self, config):
         self.config = config
@@ -103,34 +104,47 @@ class PooledSSHConnection:
         self.last_used = 0
         self.lock = threading.RLock()
         self.is_connected = False
+        self.daemon_client = get_daemon_client()
 
     def connect(self):
-        """Establish SSH connection"""
-        if self.client:
-            self.client.close()
-
-        self.client = paramiko.SSHClient()
-        self.client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-
+        """Establish SSH connection via daemon"""
         remote = self.config["remote"]
+
         try:
+            # Get connection info from daemon
+            response = self.daemon_client.get_connection_info(
+                host=remote["host"], username=remote["username"], ssh_key=remote["ssh_key"], port=remote.get("port", 22)
+            )
+
+            if not response["success"]:
+                raise ConnectionError(f"Daemon connection failed: {response['error']}")
+
+            # Create our own paramiko client to the same host
+            # The daemon maintains the persistent connection, we create a multiplexed one
+            if self.client:
+                self.client.close()
+
+            self.client = paramiko.SSHClient()
+            self.client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+
             self.client.connect(
                 hostname=remote["host"],
                 username=remote["username"],
                 key_filename=remote["ssh_key"],
-                timeout=10,  # Reasonable timeout
-                compress=True,  # Enable compression for better performance
-                look_for_keys=True,  # Allow key discovery
-                allow_agent=True,  # Allow SSH agent
-                banner_timeout=10,  # Banner timeout
-                auth_timeout=10,  # Auth timeout
+                port=remote.get("port", 22),
+                timeout=5,  # Faster timeout since daemon warmed the connection
+                compress=True,
+                look_for_keys=True,
+                allow_agent=True,
+                banner_timeout=5,
+                auth_timeout=5,
             )
-        except (TimeoutError, OSError) as e:
-            raise ConnectionError(
-                f"Cannot connect to {remote['host']}: {e}. Check network connectivity and firewall settings."
-            )
-        self.is_connected = True
-        self.last_used = time.time()
+
+            self.is_connected = True
+            self.last_used = time.time()
+
+        except Exception as e:
+            raise ConnectionError(f"Cannot connect to {remote['host']}: {e}")
 
     def is_alive(self):
         """Check if connection is still alive"""

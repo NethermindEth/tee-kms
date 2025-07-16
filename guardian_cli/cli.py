@@ -3,6 +3,7 @@
 import click
 import subprocess
 import os
+import sys
 from .setup import GuardianSetup
 from .config import GuardianConfig, get_config
 from .connection_manager import get_connection_manager, TeeLogger
@@ -162,6 +163,145 @@ def ssh(command):
                 click.echo(f"❌ SSH session failed")
         except Exception as e:
             click.echo(f"❌ SSH failed: {e}")
+
+
+@cli.group()
+def daemon():
+    """Daemon management commands"""
+    pass
+
+
+@daemon.command()
+def start():
+    """Start Guardian daemon"""
+    from .daemon.simple_daemon import get_simple_daemon
+
+    daemon_instance = get_simple_daemon()
+    success, message = daemon_instance.start_daemon()
+
+    if success:
+        click.echo("✅ Guardian daemon started")
+    else:
+        click.echo(f"❌ {message}")
+        sys.exit(1)
+
+
+@daemon.command()
+def stop():
+    """Stop Guardian daemon"""
+    from .daemon.simple_daemon import get_simple_daemon
+
+    daemon_instance = get_simple_daemon()
+    success, message = daemon_instance.stop_daemon()
+
+    if success:
+        click.echo("✅ Guardian daemon stopped")
+    else:
+        click.echo(f"❌ {message}")
+        sys.exit(1)
+
+
+@daemon.command()
+def status():
+    """Show daemon status"""
+    from .daemon.simple_daemon import get_simple_daemon
+
+    daemon_instance = get_simple_daemon()
+    success, message, info = daemon_instance.daemon_status()
+
+    if success:
+        click.echo(f"✅ {message}")
+        if info:
+            click.echo(f"   Active connections: {info.get('active_connections', 0)}")
+            click.echo(f"   Total connections: {info.get('total_connections', 0)}")
+            uptime = info.get("uptime", 0)
+            click.echo(f"   Uptime: {uptime:.1f} seconds")
+    else:
+        click.echo(f"❌ {message}")
+        sys.exit(1)
+
+
+@daemon.command()
+def restart():
+    """Restart Guardian daemon"""
+    from .daemon.simple_daemon import get_simple_daemon
+
+    daemon_instance = get_simple_daemon()
+
+    # Stop if running
+    if daemon_instance.is_running():
+        success, message = daemon_instance.stop_daemon()
+        if not success:
+            click.echo(f"❌ Failed to stop daemon: {message}")
+            sys.exit(1)
+        click.echo("✅ Daemon stopped")
+
+    # Start
+    success, message = daemon_instance.start_daemon()
+    if success:
+        click.echo("✅ Guardian daemon restarted")
+    else:
+        click.echo(f"❌ Failed to start daemon: {message}")
+        sys.exit(1)
+
+
+@daemon.command()
+def stop():
+    """Stop Guardian daemon"""
+    from .daemon.core import get_daemon
+
+    daemon_instance = get_daemon()
+    success, message = daemon_instance.stop_daemon()
+
+    if success:
+        click.echo("✅ Guardian daemon stopped")
+    else:
+        click.echo(f"❌ {message}")
+        sys.exit(1)
+
+
+@daemon.command()
+def status():
+    """Show daemon status"""
+    from .daemon.core import get_daemon
+
+    daemon_instance = get_daemon()
+    success, message, info = daemon_instance.daemon_status()
+
+    if success:
+        click.echo(f"✅ {message}")
+        if info:
+            click.echo(f"   Active connections: {info.get('active_connections', 0)}")
+            click.echo(f"   Total connections: {info.get('total_connections', 0)}")
+            uptime = info.get("uptime", 0)
+            click.echo(f"   Uptime: {uptime:.1f} seconds")
+    else:
+        click.echo(f"❌ {message}")
+        sys.exit(1)
+
+
+@daemon.command()
+def restart():
+    """Restart Guardian daemon"""
+    from .daemon.core import get_daemon
+
+    daemon_instance = get_daemon()
+
+    # Stop if running
+    if daemon_instance.is_running():
+        success, message = daemon_instance.stop_daemon()
+        if not success:
+            click.echo(f"❌ Failed to stop daemon: {message}")
+            sys.exit(1)
+        click.echo("✅ Daemon stopped")
+
+    # Start
+    success, message = daemon_instance.start_daemon()
+    if success:
+        click.echo("✅ Guardian daemon restarted")
+    else:
+        click.echo(f"❌ Failed to start daemon: {message}")
+        sys.exit(1)
 
 
 if __name__ == "__main__":
