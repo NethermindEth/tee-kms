@@ -4,6 +4,8 @@ import click
 import subprocess
 import time
 import os
+from .config import get_config
+from .connection_manager import get_connection_manager
 
 # Network constants (following Firecracker docs)
 TAP_NAME = "tap0"
@@ -22,87 +24,113 @@ def network():
 def setup():
     """Setup host networking for TDX VMs"""
     if setup_host_networking():
-        click.echo("🎉 Network setup completed successfully!")
+        click.echo("🎉 Network setup completed successfully on remote host!")
     else:
-        click.echo("❌ Network setup failed")
+        click.echo("❌ Network setup failed on remote host")
 
 
 @network.command()
 def status():
     """Check network status"""
     if verify_network_ready():
-        click.echo("🎉 Network is ready for VM launch")
+        click.echo("🎉 Network is ready for VM launch on remote host")
     else:
-        click.echo("❌ Network is not ready")
+        click.echo("❌ Network is not ready on remote host")
         click.echo("Run 'guardian network setup' to configure networking")
 
 
 @network.command()
 def show():
     """Show detailed network configuration"""
-    click.echo("🌐 Firecracker Network Configuration")
+    config_manager = get_config()
+    if not config_manager.exists():
+        click.echo("❌ Not configured. Run 'guardian setup' first.")
+        return
+
+    config = config_manager.get()
+    conn_manager = get_connection_manager(config)
+
+    click.echo("🌐 Firecracker Network Configuration (Remote Host)")
     click.echo("=" * 50)
 
     # TAP Device Status
     click.echo("\n📡 TAP Device:")
-    result = subprocess.run(["ip", "addr", "show", TAP_NAME], capture_output=True, text=True)
-    if result.returncode == 0:
-        lines = result.stdout.strip().split("\n")
-        for line in lines:
-            if TAP_NAME in line or "inet " in line or "state " in line:
-                click.echo(f"   {line.strip()}")
-    else:
+    try:
+        stdout, stderr = conn_manager.execute_command(f"ip addr show {TAP_NAME}")
+        if not stderr:
+            lines = stdout.strip().split("\n")
+            for line in lines:
+                if TAP_NAME in line or "inet " in line or "state " in line:
+                    click.echo(f"   {line.strip()}")
+        else:
+            click.echo(f"   ❌ {TAP_NAME} not found")
+    except Exception:
         click.echo(f"   ❌ {TAP_NAME} not found")
 
     # IP Forwarding
     click.echo("\n🔄 IP Forwarding:")
     try:
-        with open("/proc/sys/net/ipv4/ip_forward", "r") as f:
-            forwarding = f.read().strip()
+        stdout, stderr = conn_manager.execute_command("cat /proc/sys/net/ipv4/ip_forward")
+        if not stderr:
+            forwarding = stdout.strip()
             status = "✅ Enabled" if forwarding == "1" else "❌ Disabled"
             click.echo(f"   {status}")
-    except:
+        else:
+            click.echo("   ❌ Cannot check")
+    except Exception:
         click.echo("   ❌ Cannot check")
 
     # nftables Configuration
     click.echo("\n🔥 nftables (Modern):")
-    result = subprocess.run(["sudo", "nft", "list", "table", "firecracker"], capture_output=True, text=True)
-    if result.returncode == 0:
-        click.echo("   ✅ firecracker table exists")
-        # Show key rules
-        if "masquerade" in result.stdout.lower():
-            click.echo("   ✅ NAT masquerade rule configured")
-        if TAP_NAME in result.stdout:
-            click.echo(f"   ✅ Forward rule for {TAP_NAME} configured")
-    else:
+    try:
+        stdout, stderr = conn_manager.execute_command("sudo nft list table firecracker")
+        if not stderr:
+            click.echo("   ✅ firecracker table exists")
+            # Show key rules
+            if "masquerade" in stdout.lower():
+                click.echo("   ✅ NAT masquerade rule configured")
+            if TAP_NAME in stdout:
+                click.echo(f"   ✅ Forward rule for {TAP_NAME} configured")
+        else:
+            click.echo("   ❌ firecracker table not found")
+    except Exception:
         click.echo("   ❌ firecracker table not found")
 
     # Legacy iptables check
     click.echo("\n🔧 Legacy iptables:")
-    result = subprocess.run(["sudo", "iptables", "-t", "nat", "-L", "POSTROUTING"], capture_output=True, text=True)
-    if result.returncode == 0 and GUEST_IP in result.stdout:
-        click.echo("   ⚠️  Legacy iptables rules detected")
-    else:
+    try:
+        stdout, stderr = conn_manager.execute_command("sudo iptables -t nat -L POSTROUTING")
+        if not stderr and GUEST_IP in stdout:
+            click.echo("   ⚠️  Legacy iptables rules detected")
+        else:
+            click.echo("   ✅ No conflicting legacy rules")
+    except Exception:
         click.echo("   ✅ No conflicting legacy rules")
 
     # Main Interface
     click.echo("\n🌍 Main Interface:")
-    result = subprocess.run(["ip", "route", "get", "8.8.8.8"], capture_output=True, text=True)
-    if result.returncode == 0:
-        for part in result.stdout.split():
-            if part == "dev":
-                idx = result.stdout.split().index(part)
-                if idx + 1 < len(result.stdout.split()):
-                    main_iface = result.stdout.split()[idx + 1]
-                    click.echo(f"   Interface: {main_iface}")
-                    break
+    try:
+        stdout, stderr = conn_manager.execute_command("ip route get 8.8.8.8")
+        if not stderr:
+            for part in stdout.split():
+                if part == "dev":
+                    idx = stdout.split().index(part)
+                    if idx + 1 < len(stdout.split()):
+                        main_iface = stdout.split()[idx + 1]
+                        click.echo(f"   Interface: {main_iface}")
+                        break
+    except Exception:
+        pass
 
     # Connectivity Test
     click.echo("\n🔗 Connectivity:")
-    result = subprocess.run(["ping", "-c", "1", "-W", "2", TAP_IP], capture_output=True, text=True)
-    if result.returncode == 0:
-        click.echo(f"   ✅ TAP gateway {TAP_IP} reachable")
-    else:
+    try:
+        stdout, stderr = conn_manager.execute_command(f"ping -c 1 -W 2 {TAP_IP}")
+        if not stderr:
+            click.echo(f"   ✅ TAP gateway {TAP_IP} reachable")
+        else:
+            click.echo(f"   ❌ TAP gateway {TAP_IP} unreachable")
+    except Exception:
         click.echo(f"   ❌ TAP gateway {TAP_IP} unreachable")
 
     click.echo("\n" + "=" * 50)
@@ -116,15 +144,25 @@ def show():
 @network.command()
 def cleanup():
     """Clean network configuration (nftables and legacy iptables)"""
+    config_manager = get_config()
+    if not config_manager.exists():
+        click.echo("❌ Not configured. Run 'guardian setup' first.")
+        return
+
+    config = config_manager.get()
+    conn_manager = get_connection_manager(config)
 
     def run_cmd(cmd, description):
-        result = subprocess.run(f"sudo {cmd}", shell=True, capture_output=True, text=True)
-        if result.returncode == 0:
-            click.echo(f"✅ {description}")
-        else:
+        try:
+            stdout, stderr = conn_manager.execute_command(f"sudo {cmd}")
+            if not stderr:
+                click.echo(f"✅ {description}")
+            else:
+                click.echo(f"⚠️  {description} (may not exist)")
+        except Exception:
             click.echo(f"⚠️  {description} (may not exist)")
 
-    click.echo("🧹 Cleaning up network configuration...")
+    click.echo("🧹 Cleaning up network configuration on remote host...")
 
     # Remove nftables firecracker table (modern approach)
     run_cmd("nft delete table firecracker", "Remove nftables firecracker table")
@@ -148,30 +186,47 @@ def cleanup():
 @network.command()
 def diagnose():
     """Comprehensive host network diagnostics"""
+    config_manager = get_config()
+    if not config_manager.exists():
+        click.echo("❌ Not configured. Run 'guardian setup' first.")
+        return
 
-    click.echo("🔍 Host Network Diagnostics")
+    config = config_manager.get()
+    conn_manager = get_connection_manager(config)
+
+    click.echo("🔍 Remote Host Network Diagnostics")
     click.echo("=" * 50)
 
     def check_cmd(cmd, success_msg, fail_msg):
-        """Run command and return success status"""
-        result = subprocess.run(cmd, shell=True, capture_output=True, text=True)
-        if result.returncode == 0:
-            click.echo(f"✅ {success_msg}")
-            return True, result.stdout.strip()
-        else:
+        """Run command on remote host and return success status"""
+        try:
+            stdout, stderr = conn_manager.execute_command(cmd)
+            if not stderr:
+                click.echo(f"✅ {success_msg}")
+                return True, stdout.strip()
+            else:
+                click.echo(f"❌ {fail_msg}")
+                return False, stderr.strip()
+        except Exception as e:
             click.echo(f"❌ {fail_msg}")
-            return False, result.stderr.strip()
+            return False, str(e)
 
     # 1. System Environment
     click.echo("\n📋 System Environment:")
 
-    # Check if running in container
-    if os.path.exists("/.dockerenv"):
-        click.echo("⚠️  Running in Docker container")
-    elif os.path.exists("/proc/vz"):
-        click.echo("⚠️  Running in OpenVZ container")
-    else:
-        click.echo("✅ Running on bare metal/VM")
+    # Check if running in container (on remote host)
+    try:
+        stdout, stderr = conn_manager.execute_command("test -f /.dockerenv")
+        if not stderr:
+            click.echo("⚠️  Remote host running in Docker container")
+        else:
+            stdout, stderr = conn_manager.execute_command("test -f /proc/vz")
+            if not stderr:
+                click.echo("⚠️  Remote host running in OpenVZ container")
+            else:
+                click.echo("✅ Remote host running on bare metal/VM")
+    except Exception:
+        click.echo("✅ Remote host running on bare metal/VM")
 
     # Check virtualization
     success, output = check_cmd("systemd-detect-virt", "Virtualization detected", "No virtualization")
@@ -195,15 +250,19 @@ def diagnose():
     # Check TUN module status
     success, _ = check_cmd("lsmod | grep -q '^tun'", "TUN module loaded", "TUN module not in lsmod")
 
-    # Check device node
-    if os.path.exists("/dev/net/tun"):
-        click.echo("✅ /dev/net/tun device exists")
-        # Check permissions
-        stat_info = os.stat("/dev/net/tun")
-        mode = oct(stat_info.st_mode)[-3:]
-        click.echo(f"   Permissions: {mode}")
-    else:
-        click.echo("❌ /dev/net/tun device missing")
+    # Check device node (on remote host)
+    try:
+        stdout, stderr = conn_manager.execute_command("test -e /dev/net/tun")
+        if not stderr:
+            click.echo("✅ /dev/net/tun device exists on remote host")
+            # Check permissions
+            stdout, stderr = conn_manager.execute_command("stat -c '%a' /dev/net/tun")
+            if not stderr:
+                click.echo(f"   Permissions: {stdout.strip()}")
+        else:
+            click.echo("❌ /dev/net/tun device missing on remote host")
+    except Exception:
+        click.echo("❌ /dev/net/tun device missing on remote host")
 
     # Test TUN functionality
     success, output = check_cmd(
@@ -226,30 +285,34 @@ def diagnose():
     # 4. Current TAP Status
     click.echo("\n🔌 Current TAP Interface:")
 
-    result = subprocess.run(["ip", "link", "show", TAP_NAME], capture_output=True, text=True)
-    if result.returncode == 0:
-        if "state UP" in result.stdout:
-            click.echo(f"✅ {TAP_NAME} exists and is UP")
-        else:
-            click.echo(f"⚠️  {TAP_NAME} exists but is DOWN")
+    try:
+        stdout, stderr = conn_manager.execute_command(f"ip link show {TAP_NAME}")
+        if not stderr:
+            if "state UP" in stdout:
+                click.echo(f"✅ {TAP_NAME} exists and is UP")
+            else:
+                click.echo(f"⚠️  {TAP_NAME} exists but is DOWN")
 
-        # Show IP configuration
-        result = subprocess.run(["ip", "addr", "show", TAP_NAME], capture_output=True, text=True)
-        if TAP_IP in result.stdout:
-            click.echo(f"✅ {TAP_NAME} has correct IP {TAP_IP}")
+            # Show IP configuration
+            stdout, stderr = conn_manager.execute_command(f"ip addr show {TAP_NAME}")
+            if not stderr and TAP_IP in stdout:
+                click.echo(f"✅ {TAP_NAME} has correct IP {TAP_IP}")
+            else:
+                click.echo(f"❌ {TAP_NAME} missing IP {TAP_IP}")
         else:
-            click.echo(f"❌ {TAP_NAME} missing IP {TAP_IP}")
-    else:
+            click.echo(f"❌ {TAP_NAME} interface not found")
+    except Exception:
         click.echo(f"❌ {TAP_NAME} interface not found")
 
     # 5. Capabilities and Security
     click.echo("\n🔒 Security Context:")
 
-    # Check if running as root
-    if os.geteuid() == 0:
-        click.echo("✅ Running as root")
+    # Check if running as root (on remote host)
+    success, output = check_cmd("id -u", "Check user ID", "Cannot check user ID")
+    if success and output.strip() == "0":
+        click.echo("✅ Running as root on remote host")
     else:
-        click.echo("⚠️  Not running as root")
+        click.echo("⚠️  Not running as root on remote host")
         # Check capabilities
         success, output = check_cmd("getcap $(which python3)", "Python capabilities", "No Python capabilities")
 
@@ -301,8 +364,11 @@ def diagnose():
     )
     if success:
         # Clean up
-        subprocess.run(f"sudo ip link delete {test_tap}", shell=True, capture_output=True)
-        click.echo(f"✅ TAP creation/deletion works")
+        try:
+            conn_manager.execute_command(f"sudo ip link delete {test_tap}")
+            click.echo(f"✅ TAP creation/deletion works")
+        except Exception:
+            pass
 
     click.echo("\n" + "=" * 50)
     click.echo("💡 If issues persist, check:")
@@ -317,25 +383,42 @@ def diagnose():
 def setup_host_networking():
     """Modern nftables-based network setup for Firecracker VMs (following official recommendations)"""
 
+    config_manager = get_config()
+    if not config_manager.exists():
+        click.echo("❌ Not configured. Run 'guardian setup' first.")
+        return False
+
+    config = config_manager.get()
+    conn_manager = get_connection_manager(config)
+
     def run_cmd(cmd, description, ignore_errors=False):
-        """Run command with simple error handling"""
-        result = subprocess.run(f"sudo {cmd}", shell=True, capture_output=True, text=True)
-        if result.returncode != 0 and not ignore_errors:
-            click.echo(f"❌ {description} failed: {result.stderr.strip()}")
-            return False
-        click.echo(f"✅ {description}")
-        return True
+        """Run command on remote host with simple error handling"""
+        try:
+            stdout, stderr = conn_manager.execute_command(f"sudo {cmd}")
+            if stderr and not ignore_errors:
+                click.echo(f"❌ {description} failed: {stderr.strip()}")
+                return False
+            click.echo(f"✅ {description}")
+            return True
+        except Exception as e:
+            if not ignore_errors:
+                click.echo(f"❌ {description} failed: {e}")
+                return False
+            return True
 
     def check_nft_available():
-        """Check if nftables is available"""
-        result = subprocess.run("which nft", shell=True, capture_output=True)
-        return result.returncode == 0
+        """Check if nftables is available on remote host"""
+        try:
+            stdout, stderr = conn_manager.execute_command("which nft")
+            return not stderr
+        except:
+            return False
 
-    click.echo("🌐 Setting up Firecracker networking (nftables)...")
+    click.echo("🌐 Setting up Firecracker networking (nftables) on remote host...")
 
     # Check nftables availability
     if not check_nft_available():
-        click.echo("❌ nftables (nft) not available. Install with: sudo apt install nftables")
+        click.echo("❌ nftables (nft) not available on remote host. Install with: sudo apt install nftables")
         return False
 
     # 1. Ensure TUN module is loaded
@@ -358,18 +441,22 @@ def setup_host_networking():
         return False
 
     # 5. Get main interface (simple detection)
-    result = subprocess.run(["ip", "route", "get", "8.8.8.8"], capture_output=True, text=True)
-    if result.returncode != 0:
+    try:
+        stdout, stderr = conn_manager.execute_command("ip route get 8.8.8.8")
+        if stderr:
+            click.echo("❌ Cannot detect main network interface")
+            return False
+    except Exception as e:
         click.echo("❌ Cannot detect main network interface")
         return False
 
     # Extract interface from route output
     main_iface = None
-    for part in result.stdout.split():
+    for part in stdout.split():
         if part == "dev":
-            idx = result.stdout.split().index(part)
-            if idx + 1 < len(result.stdout.split()):
-                main_iface = result.stdout.split()[idx + 1]
+            idx = stdout.split().index(part)
+            if idx + 1 < len(stdout.split()):
+                main_iface = stdout.split()[idx + 1]
                 break
 
     if not main_iface:
@@ -415,20 +502,32 @@ def setup_host_networking():
     time.sleep(1)  # Let interface settle
 
     # Check TAP device
-    result = subprocess.run(["ip", "addr", "show", TAP_NAME], capture_output=True, text=True)
-    if result.returncode != 0 or TAP_IP not in result.stdout or "state UP" not in result.stdout:
+    try:
+        stdout, stderr = conn_manager.execute_command(f"ip addr show {TAP_NAME}")
+        if stderr or TAP_IP not in stdout or "state UP" not in stdout:
+            click.echo("❌ TAP interface validation failed")
+            return False
+    except Exception:
         click.echo("❌ TAP interface validation failed")
         return False
 
     # Check nftables rules
-    result = subprocess.run(["sudo", "nft", "list", "table", "firecracker"], capture_output=True, text=True)
-    if result.returncode != 0:
+    try:
+        stdout, stderr = conn_manager.execute_command("sudo nft list table firecracker")
+        if stderr:
+            click.echo("❌ nftables rules validation failed")
+            return False
+    except Exception:
         click.echo("❌ nftables rules validation failed")
         return False
 
     # Test connectivity to TAP gateway
-    result = subprocess.run(["ping", "-c", "1", "-W", "2", TAP_IP], capture_output=True, text=True)
-    if result.returncode != 0:
+    try:
+        stdout, stderr = conn_manager.execute_command(f"ping -c 1 -W 2 {TAP_IP}")
+        if stderr:
+            click.echo("❌ TAP connectivity test failed")
+            return False
+    except Exception:
         click.echo("❌ TAP connectivity test failed")
         return False
 
@@ -444,48 +543,68 @@ def setup_host_networking():
 def verify_network_ready():
     """Enhanced network readiness check for nftables setup"""
 
+    config_manager = get_config()
+    if not config_manager.exists():
+        click.echo("❌ Not configured. Run 'guardian setup' first.")
+        return False
+
+    config = config_manager.get()
+    conn_manager = get_connection_manager(config)
+
     # Check TAP device exists and is up
-    result = subprocess.run(["ip", "addr", "show", TAP_NAME], capture_output=True, text=True)
-    if result.returncode != 0:
+    try:
+        stdout, stderr = conn_manager.execute_command(f"ip addr show {TAP_NAME}")
+        if stderr:
+            click.echo(f"❌ TAP device {TAP_NAME} not found")
+            return False
+
+        if TAP_IP not in stdout:
+            click.echo(f"❌ TAP device missing IP {TAP_IP}")
+            return False
+
+        if "state UP" not in stdout:
+            click.echo(f"❌ TAP device {TAP_NAME} is not up")
+            return False
+    except Exception:
         click.echo(f"❌ TAP device {TAP_NAME} not found")
-        return False
-
-    if TAP_IP not in result.stdout:
-        click.echo(f"❌ TAP device missing IP {TAP_IP}")
-        return False
-
-    if "state UP" not in result.stdout:
-        click.echo(f"❌ TAP device {TAP_NAME} is not up")
         return False
 
     # Check IP forwarding
     try:
-        with open("/proc/sys/net/ipv4/ip_forward", "r") as f:
-            if f.read().strip() != "1":
-                click.echo("❌ IP forwarding not enabled")
-                return False
-    except:
+        stdout, stderr = conn_manager.execute_command("cat /proc/sys/net/ipv4/ip_forward")
+        if stderr or stdout.strip() != "1":
+            click.echo("❌ IP forwarding not enabled")
+            return False
+    except Exception:
         click.echo("❌ Cannot check IP forwarding")
         return False
 
     # Check nftables firecracker table exists
-    result = subprocess.run(["sudo", "nft", "list", "table", "firecracker"], capture_output=True, text=True)
-    if result.returncode != 0:
+    try:
+        stdout, stderr = conn_manager.execute_command("sudo nft list table firecracker")
+        if stderr:
+            click.echo("❌ nftables firecracker table not found")
+            return False
+    except Exception:
         click.echo("❌ nftables firecracker table not found")
         return False
 
     # Check for required rules
-    if "masquerade" not in result.stdout.lower():
+    if "masquerade" not in stdout.lower():
         click.echo("❌ NAT masquerade rule not found")
         return False
 
-    if TAP_NAME not in result.stdout:
+    if TAP_NAME not in stdout:
         click.echo(f"❌ TAP forward rule for {TAP_NAME} not found")
         return False
 
     # Test TAP connectivity
-    result = subprocess.run(["ping", "-c", "1", "-W", "2", TAP_IP], capture_output=True, text=True)
-    if result.returncode != 0:
+    try:
+        stdout, stderr = conn_manager.execute_command(f"ping -c 1 -W 2 {TAP_IP}")
+        if stderr:
+            click.echo(f"❌ Cannot ping TAP gateway {TAP_IP}")
+            return False
+    except Exception:
         click.echo(f"❌ Cannot ping TAP gateway {TAP_IP}")
         return False
 

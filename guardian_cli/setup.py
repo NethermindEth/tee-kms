@@ -85,19 +85,10 @@ class GuardianSetup:
             click.echo(f"👤 Username: {config['remote']['username']}")
             click.echo(f"📁 Workspace: {config['paths']['workspace']}")
 
-            # Setup host networking
-            click.echo("\n🌐 Setting up host networking for TDX VMs...")
-            click.echo("This requires sudo access for network configuration.")
-
-            if click.confirm("Setup host networking now?", default=True):
-                from .cli import setup_host_networking
-
-                if setup_host_networking():
-                    click.echo("✅ Host networking configured successfully!")
-                else:
-                    click.echo("⚠️  Host networking setup failed. You can run it later with 'guardian network setup'")
-            else:
-                click.echo("⚠️  Skipping network setup. Run 'guardian network setup' later.")
+            # Network setup info
+            click.echo("\n🌐 Network Configuration:")
+            click.echo("Network setup will be handled automatically on the remote host when needed.")
+            click.echo("No local network configuration required.")
 
             click.echo("")
             click.echo("Next steps:")
