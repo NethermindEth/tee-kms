@@ -1,6 +1,5 @@
 """Optimized configuration management for Guardian CLI with caching"""
 
-import yaml
 import os
 import threading
 import time
@@ -61,6 +60,9 @@ class GuardianConfig:
 
     def load(self):
         """Load configuration from file with caching"""
+        # ruff: noqa: E402
+        import yaml
+
         try:
             if self.config_path.exists():
                 with open(self.config_path, "r") as f:
@@ -76,6 +78,9 @@ class GuardianConfig:
 
     def save(self, config: Dict):
         """Save configuration to file and update cache"""
+        # ruff: noqa: E402
+        import yaml
+
         with self._cache_lock:
             self.config_dir.mkdir(exist_ok=True)
             with open(self.config_path, "w") as f:

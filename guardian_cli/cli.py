@@ -4,12 +4,7 @@ import click
 import subprocess
 import os
 import sys
-from .setup import GuardianSetup
-from .config import GuardianConfig, get_config
-from .connection_manager import get_connection_manager, TeeLogger
-from .network import network
-from .vm import vm, sync_and_ensure_test_vm
-from .test import test
+from .config import get_config
 
 
 @click.group()
@@ -18,15 +13,28 @@ def cli():
     pass
 
 
-# Register command groups from modules
-cli.add_command(network)
-cli.add_command(vm)
-cli.add_command(test)
+def _register_command_groups():
+    """Lazy registration of command groups"""
+    # ruff: noqa: E402
+    from .network import network
+    from .vm import vm
+    from .test import test
+
+    cli.add_command(network)
+    cli.add_command(vm)
+    cli.add_command(test)
+
+
+# Register command groups on first access
+_register_command_groups()
 
 
 @cli.command()
 def setup():
     """Interactive setup wizard"""
+    # ruff: noqa: E402
+    from .setup import GuardianSetup
+
     setup_wizard = GuardianSetup()
     setup_wizard.run_setup()
 
@@ -49,6 +57,11 @@ def config():
 @click.argument("command", nargs=-1)
 def ssh(command):
     """SSH into test VM for debugging"""
+    # ruff: noqa: E402
+    from .connection_manager import get_connection_manager, TeeLogger
+    from .textual_display import launch_tui
+    from .vm import is_vm_running_and_ready, sync_code_to_host, ensure_test_vm
+
     config_manager = get_config()
     if not config_manager.exists():
         click.echo("❌ Not configured. Run 'guardian setup' first.")
@@ -57,10 +70,6 @@ def ssh(command):
     config = config_manager.get()
     conn_manager = get_connection_manager(config)
     workspace = config["paths"]["workspace"]
-
-    from .textual_display import launch_tui
-
-    from .vm import is_vm_running_and_ready, sync_code_to_host, ensure_test_vm
 
     if command:
         # Setup logging FIRST - before any potential failures
@@ -141,6 +150,9 @@ def ssh(command):
             click.echo("✓ VM already running and ready - connecting directly")
         else:
             # VM not ready - do full setup
+            # ruff: noqa: E402
+            from .vm import sync_and_ensure_test_vm
+
             click.echo("VM not ready - performing setup...")
             if not sync_and_ensure_test_vm():
                 click.echo("❌ Failed to setup test VM")
@@ -174,6 +186,7 @@ def daemon():
 @daemon.command()
 def start():
     """Start Guardian daemon"""
+    # ruff: noqa: E402
     from .daemon.simple_daemon import get_simple_daemon
 
     daemon_instance = get_simple_daemon()
@@ -189,6 +202,7 @@ def start():
 @daemon.command()
 def stop():
     """Stop Guardian daemon"""
+    # ruff: noqa: E402
     from .daemon.simple_daemon import get_simple_daemon
 
     daemon_instance = get_simple_daemon()
@@ -204,6 +218,7 @@ def stop():
 @daemon.command()
 def status():
     """Show daemon status"""
+    # ruff: noqa: E402
     from .daemon.simple_daemon import get_simple_daemon
 
     daemon_instance = get_simple_daemon()
@@ -224,68 +239,10 @@ def status():
 @daemon.command()
 def restart():
     """Restart Guardian daemon"""
+    # ruff: noqa: E402
     from .daemon.simple_daemon import get_simple_daemon
 
     daemon_instance = get_simple_daemon()
-
-    # Stop if running
-    if daemon_instance.is_running():
-        success, message = daemon_instance.stop_daemon()
-        if not success:
-            click.echo(f"❌ Failed to stop daemon: {message}")
-            sys.exit(1)
-        click.echo("✅ Daemon stopped")
-
-    # Start
-    success, message = daemon_instance.start_daemon()
-    if success:
-        click.echo("✅ Guardian daemon restarted")
-    else:
-        click.echo(f"❌ Failed to start daemon: {message}")
-        sys.exit(1)
-
-
-@daemon.command()
-def stop():
-    """Stop Guardian daemon"""
-    from .daemon.core import get_daemon
-
-    daemon_instance = get_daemon()
-    success, message = daemon_instance.stop_daemon()
-
-    if success:
-        click.echo("✅ Guardian daemon stopped")
-    else:
-        click.echo(f"❌ {message}")
-        sys.exit(1)
-
-
-@daemon.command()
-def status():
-    """Show daemon status"""
-    from .daemon.core import get_daemon
-
-    daemon_instance = get_daemon()
-    success, message, info = daemon_instance.daemon_status()
-
-    if success:
-        click.echo(f"✅ {message}")
-        if info:
-            click.echo(f"   Active connections: {info.get('active_connections', 0)}")
-            click.echo(f"   Total connections: {info.get('total_connections', 0)}")
-            uptime = info.get("uptime", 0)
-            click.echo(f"   Uptime: {uptime:.1f} seconds")
-    else:
-        click.echo(f"❌ {message}")
-        sys.exit(1)
-
-
-@daemon.command()
-def restart():
-    """Restart Guardian daemon"""
-    from .daemon.core import get_daemon
-
-    daemon_instance = get_daemon()
 
     # Stop if running
     if daemon_instance.is_running():

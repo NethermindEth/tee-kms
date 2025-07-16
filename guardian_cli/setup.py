@@ -1,7 +1,6 @@
 """Interactive setup wizard for Guardian CLI"""
 
 import click
-import paramiko
 from pathlib import Path
 import subprocess
 from .config import GuardianConfig, get_config
@@ -46,6 +45,9 @@ class GuardianSetup:
         # Test connection and setup everything
         click.echo("\n🔧 Connecting and setting up...")
         try:
+            # ruff: noqa: E402
+            import paramiko
+
             client = paramiko.SSHClient()
             client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
             client.connect(hostname=host, username=username, key_filename=ssh_key, timeout=10)

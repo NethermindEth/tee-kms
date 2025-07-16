@@ -1,13 +1,11 @@
 """Optimized SSH connection manager with daemon-based connection pooling"""
 
-import paramiko
 import threading
 import time
 import weakref
 import os
 from datetime import datetime
 from contextlib import contextmanager
-from .daemon.client import get_daemon_client
 
 
 class TeeLogger:
@@ -104,10 +102,17 @@ class PooledSSHConnection:
         self.last_used = 0
         self.lock = threading.RLock()
         self.is_connected = False
-        self.daemon_client = get_daemon_client()
+        self.daemon_client = None
 
     def connect(self):
         """Establish SSH connection via daemon"""
+        # ruff: noqa: E402
+        import paramiko
+        from .daemon.client import get_daemon_client
+
+        if self.daemon_client is None:
+            self.daemon_client = get_daemon_client()
+
         remote = self.config["remote"]
 
         try:

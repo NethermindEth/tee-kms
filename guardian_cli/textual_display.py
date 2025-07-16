@@ -13,11 +13,6 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Optional, List, Callable
 
-from textual.app import App, ComposeResult
-from textual.widgets import Static, RichLog, Header
-from textual.containers import Vertical, Horizontal
-from textual.reactive import reactive
-
 
 class MessageType(Enum):
     OUTPUT_LINE = "output_line"
@@ -64,45 +59,70 @@ class ThreadSafeDisplay:
         self.set_current_step(None)
 
 
-class GuardianApp(App):
+class GuardianApp:
     """Textual app that consumes messages from worker thread"""
 
-    CSS = """
-    Screen {
-        background: transparent;
-    }
-    
-    #header {
-        height: 3;
-        border: round $primary;
-        margin: 0 0 0 0;
-        padding: 0 1;
-        background: transparent;
-    }
-    
-    #steps { 
-        height: 8; 
-        border: round $accent;
-        margin: 0 0 0 0;
-        padding: 1;
-        background: transparent;
-    }
-    
-    #output { 
-        border: round $secondary;
-        margin: 0 0 0 0;
-        padding: 1;
-        background: transparent;
-    }
-    """
-
     def __init__(self, message_queue: queue.Queue, work_complete: threading.Event, command_name: str = "Guardian CLI"):
-        super().__init__()
+        # ruff: noqa: E402
+        from textual.app import App
+
+        # Create the actual App class dynamically
+        class _GuardianApp(App):
+            CSS = """
+            Screen {
+                background: transparent;
+            }
+            
+            #header {
+                height: 3;
+                border: round $primary;
+                margin: 0 0 0 0;
+                padding: 0 1;
+                background: transparent;
+            }
+            
+            #steps { 
+                height: 8; 
+                border: round $accent;
+                margin: 0 0 0 0;
+                padding: 1;
+                background: transparent;
+            }
+            
+            #output { 
+                border: round $secondary;
+                margin: 0 0 0 0;
+                padding: 1;
+                background: transparent;
+            }
+            """
+
+            def __init__(self, outer_self):
+                super().__init__()
+                self.outer = outer_self
+
+            def compose(self):
+                # ruff: noqa: E402
+                from textual.widgets import Static, RichLog
+                from textual.containers import Vertical
+
+                with Vertical():
+                    yield Static("", id="header", markup=True)
+                    yield Static("Ready to begin...", id="steps", markup=True)
+                    yield RichLog(id="output", max_lines=1000, markup=True)
+
+            def on_mount(self):
+                self.outer.on_mount(self)
+
+            def on_key(self, event):
+                self.outer.on_key(self, event)
+
         self.message_queue = message_queue
         self.work_complete = work_complete
         self.should_exit = False
         self.command_name = command_name
         self.start_time = time.time()
+        self.app = _GuardianApp(self)
 
         # Display state
         self._completed_steps = []
@@ -110,29 +130,26 @@ class GuardianApp(App):
         self._current_desc = ""
         self._output_lines = []
 
-    def compose(self) -> ComposeResult:
-        """Create the widget layout"""
-        with Vertical():
-            yield Static("", id="header", markup=True)
-            yield Static("Ready to begin...", id="steps", markup=True)
-            yield RichLog(id="output", max_lines=1000, markup=True)
+    def run(self):
+        """Run the textual app"""
+        return self.app.run()
 
-    def on_mount(self):
+    def on_mount(self, app):
         """Initialize the display when app starts"""
-        self.title = "Guardian CLI"
+        app.title = "Guardian CLI"
         # Set up message processing timer (faster for smoother UI)
-        self.set_interval(0.05, self.process_messages)
-        self.refresh_display()
+        app.set_interval(0.05, lambda: self.process_messages(app))
+        self.refresh_display(app)
 
-    def on_key(self, event):
+    def on_key(self, app, event):
         """Handle key presses"""
         if event.key == "ctrl+c":
             self.add_output_line("❌ Operation cancelled by user", important=True)
             self.should_exit = True
             self.work_complete.set()
-            self.exit()
+            app.exit()
 
-    def process_messages(self):
+    def process_messages(self, app):
         """Process messages from the worker thread"""
         messages_processed = 0
         max_messages_per_cycle = 10  # Prevent blocking the UI
@@ -140,7 +157,7 @@ class GuardianApp(App):
         while messages_processed < max_messages_per_cycle:
             try:
                 message = self.message_queue.get_nowait()
-                self.handle_message(message)
+                self.handle_message(message, app)
                 messages_processed += 1
             except queue.Empty:
                 break
@@ -149,9 +166,9 @@ class GuardianApp(App):
         if self.work_complete.is_set() and not self.should_exit:
             self.should_exit = True
             # Give a moment for final messages to be processed
-            self.set_timer(1.0, self.exit)
+            app.set_timer(1.0, app.exit)
 
-    def handle_message(self, message: Message):
+    def handle_message(self, message: Message, app):
         """Handle a single message from the worker thread"""
         if message.type == MessageType.OUTPUT_LINE:
             self.add_output_line(message.data["line"], message.data.get("important", False))
@@ -172,7 +189,7 @@ class GuardianApp(App):
             self.add_output_line(f"❌ Work failed: {message.data['error']}", important=True)
 
         # Refresh display after handling message
-        self.refresh_display()
+        self.refresh_display(app)
 
     def add_output_line(self, line: str, important: bool = False):
         """Add a line to the output display"""
@@ -200,18 +217,21 @@ class GuardianApp(App):
             self._current_step = None
             self._current_desc = ""
 
-    def refresh_display(self):
+    def refresh_display(self, app):
         """Refresh the display with current state"""
         try:
+            # ruff: noqa: E402
+            from textual.widgets import Static, RichLog
+
             # Update header with command and uptime
-            header_widget = self.query_one("#header", Static)
+            header_widget = app.query_one("#header", Static)
             uptime = int(time.time() - self.start_time)
             uptime_str = f"{uptime // 60:02d}:{uptime % 60:02d}"
             header_content = f"[bold]{self.command_name}[/bold] • Uptime: [cyan]{uptime_str}[/cyan]"
             header_widget.update(header_content)
 
             # Update steps panel
-            steps_widget = self.query_one("#steps", Static)
+            steps_widget = app.query_one("#steps", Static)
 
             step_lines = []
 
@@ -232,7 +252,7 @@ class GuardianApp(App):
             steps_widget.update(steps_content)
 
             # Update output panel
-            output_log = self.query_one("#output", RichLog)
+            output_log = app.query_one("#output", RichLog)
 
             if not self._output_lines:
                 output_log.clear()
