@@ -67,7 +67,7 @@ def show():
 
 @network.command()
 def cleanup():
-    """Clean network configuration"""
+    """Enhanced network configuration cleanup"""
     config_manager = get_config()
     if not config_manager.exists():
         click.echo("❌ Not configured. Run 'guardian setup' first.")
@@ -76,22 +76,38 @@ def cleanup():
     config = config_manager.get()
     conn_manager = get_connection_manager(config)
 
-    click.echo("🧹 Cleaning up...")
+    click.echo("🌐 Enhanced network cleanup...")
 
     cleanup_script = f"""
+    # 1. Kill any processes using the TAP interface
+    echo "🔥 Killing processes using TAP interface..."
+    lsof /dev/net/tun 2>/dev/null | grep firecracker | awk '{{print $2}}' | xargs -r kill -9 2>/dev/null || true
+    
+    # 2. Remove firewall rules
+    echo "🛡️  Removing firewall rules..."
     sudo nft delete table firecracker 2>/dev/null || true
+    
+    # 3. Delete TAP interface (complete release)
+    echo "🌐 Deleting TAP interface..."
     sudo ip link delete {TAP_NAME} 2>/dev/null || true
-    echo "Cleanup complete"
+    
+    # 4. Clean up any remaining Firecracker sockets
+    echo "🧹 Cleaning up Firecracker sockets..."
+    rm -f /tmp/firecracker-*.socket
+    
+    echo "✅ Enhanced network cleanup complete"
     """
 
     try:
         stdout, stderr = conn_manager.execute_command(cleanup_script)
-        if "Cleanup complete" in stdout:
-            click.echo("✅ Cleanup completed")
+        if "Enhanced network cleanup complete" in stdout:
+            click.echo("✅ Network cleanup completed")
         else:
-            click.echo("⚠️  Cleanup may have had issues")
+            click.echo("⚠️  Network cleanup may have had issues")
+            if stderr:
+                click.echo(f"Error details: {stderr}")
     except Exception as e:
-        click.echo(f"❌ Cleanup failed: {e}")
+        click.echo(f"❌ Network cleanup failed: {e}")
 
 
 @network.command()

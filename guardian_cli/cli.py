@@ -59,6 +59,8 @@ def ssh(command):
 
     from .textual_display import launch_tui
 
+    from .vm import is_vm_running_and_ready, sync_code_to_host, ensure_test_vm
+
     if command:
         # Setup logging FIRST - before any potential failures
         log_file_path = os.path.join(os.getcwd(), "logs", "guardian_ssh.log")
@@ -73,37 +75,75 @@ def ssh(command):
             ssh -o ConnectTimeout=10 -o StrictHostKeyChecking=no guardian@172.16.0.2 "{cmd_str}"
             """
 
-            # Ensure test VM is running and synced
-            logger.write("Checking test VM setup...")
-            if not sync_and_ensure_test_vm(logger):
-                logger.write("❌ Failed to setup test VM")
-                return
+            # Check if VM is already running and ready
+            if is_vm_running_and_ready():
+                logger.write("✓ VM already running and ready - connecting directly")
 
-            logger.write("✓ Test VM setup completed successfully")
-
-            display = launch_tui(logger, f"guardian ssh {cmd_str}")
-            with display.live_display() as update:
-                display.set_current_step("execute", f"Executing command: {cmd_str}")
-                try:
-                    for line in conn_manager.execute_command_streaming(ssh_cmd, logger):
-                        display.add_output(line)
+                display = launch_tui(logger, f"guardian ssh {cmd_str}")
+                with display.live_display() as update:
+                    display.set_current_step("execute", f"Executing command: {cmd_str}")
+                    try:
+                        for line in conn_manager.execute_command_streaming(ssh_cmd, logger):
+                            display.add_output(line)
+                            update()
+                        display.clear_current_step()
+                        display.add_output("✓ Command completed successfully", important=True)
+                        display.add_output(f"📝 Full log saved to: {log_file_path}", important=True)
                         update()
-                    display.clear_current_step()
-                    display.add_output("✓ Command completed successfully", important=True)
-                    display.add_output(f"📝 Full log saved to: {log_file_path}", important=True)
-                    update()
-                except Exception as e:
-                    display.add_output(f"❌ Command failed: {e}", important=True)
-                    display.add_output(f"📝 Full log saved to: {log_file_path}", important=True)
-                    display.clear_current_step()
-                    update()
+                    except Exception as e:
+                        display.add_output(f"❌ Command failed: {e}", important=True)
+                        display.add_output(f"📝 Full log saved to: {log_file_path}", important=True)
+                        display.clear_current_step()
+                        update()
+            else:
+                # VM not ready - do full setup
+                logger.write("VM not ready - performing full setup...")
+
+                display = launch_tui(logger, f"guardian ssh {cmd_str}")
+                with display.live_display() as update:
+                    # Sync code to host
+                    display.set_current_step("sync", "Syncing code to remote host")
+                    if not sync_code_to_host(display):
+                        display.add_output("❌ Failed to sync code", important=True)
+                        display.clear_current_step()
+                        return
+                    display.add_output("✓ Code synced successfully", important=True)
+
+                    # Ensure VM is running
+                    if not ensure_test_vm(display):
+                        display.add_output("❌ Failed to setup test VM", important=True)
+                        return
+
+                    # Execute command
+                    display.set_current_step("execute", f"Executing command: {cmd_str}")
+                    try:
+                        for line in conn_manager.execute_command_streaming(ssh_cmd, logger):
+                            display.add_output(line)
+                            update()
+                        display.clear_current_step()
+                        display.add_output("✓ Command completed successfully", important=True)
+                        display.add_output(f"📝 Full log saved to: {log_file_path}", important=True)
+                        update()
+                    except Exception as e:
+                        display.add_output(f"❌ Command failed: {e}", important=True)
+                        display.add_output(f"📝 Full log saved to: {log_file_path}", important=True)
+                        display.clear_current_step()
+                        update()
         finally:
             logger.close()
     else:
-        # Interactive SSH session (rich display not applicable)
-        # Ensure test VM is running and synced
-        if not sync_and_ensure_test_vm():
-            return
+        # Interactive SSH session
+        click.echo("🔗 Starting interactive SSH session...")
+
+        # Check if VM is already running and ready
+        if is_vm_running_and_ready():
+            click.echo("✓ VM already running and ready - connecting directly")
+        else:
+            # VM not ready - do full setup
+            click.echo("VM not ready - performing setup...")
+            if not sync_and_ensure_test_vm():
+                click.echo("❌ Failed to setup test VM")
+                return
 
         ssh_cmd = f"ssh -o StrictHostKeyChecking=no guardian@172.16.0.2"
 
