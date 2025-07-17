@@ -170,6 +170,11 @@ let
     
     nativeBuildInputs = [ pkgs.perl ];
     
+    postPatch = ''
+      patchShebangs Configure
+      substituteInPlace config --replace '/usr/bin/env' '${pkgs.coreutils}/bin/env'
+    '';
+    
     configurePhase = ''
       # Configure OpenSSL with root prefix to avoid /nix/store in ENGINESDIR
       ./config \
@@ -515,7 +520,11 @@ EOF
         
         // Start SSH daemon
         printf("🔌 Starting SSH daemon...\n");
-        system("/bin/sshd");
+        system("/bin/sshd -f /etc/ssh/sshd_config");
+        
+        // Bring up the network interface
+        printf("🔌 Bringing up network interface...\n");
+        system("ip link set dev eth0 up");
         
         printf("✅ TDX Static Userspace ready\n");
         printf("📁 Workspace: /workspace\n");
@@ -579,7 +588,7 @@ EOF
     
     # Create BusyBox symlinks for common commands
     cd rootfs/bin
-    for cmd in sh ash ls cp mv rm mkdir chmod chown mount umount kill sleep cat echo true false test printf clear reset dmesg ps free uptime whoami id groups which basename dirname head tail wc sort uniq cut tr sed grep find xargs tee yes sync reboot halt poweroff; do
+    for cmd in sh ash ls cp mv rm mkdir chmod chown mount umount kill sleep cat echo true false test printf clear reset dmesg ps free uptime whoami id groups which basename dirname head tail wc sort uniq cut tr sed grep find xargs tee yes sync reboot halt poweroff ip; do
       ln -sf busybox $cmd
     done
     cd ../..
@@ -601,8 +610,6 @@ PasswordAuthentication yes
 PermitEmptyPasswords yes
 PubkeyAuthentication no
 ChallengeResponseAuthentication no
-UsePAM no
-UsePrivilegeSeparation no
 HostKey /etc/ssh/ssh_host_rsa_key
 HostKey /etc/ssh/ssh_host_ed25519_key
 PidFile /var/run/sshd.pid

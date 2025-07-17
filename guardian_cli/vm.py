@@ -275,8 +275,8 @@ def ensure_test_vm(display=None):
     # Build VM image if needed
     build_cmd = f"""
         cd {workspace} &&
-        echo "🔨 Building TDX test VM..."
-        /nix/var/nix/profiles/default/bin/nix-build nix/test-vm.nix -o test-vm &&
+        echo "🔨 Building TDX test VM..." &&
+        /nix/var/nix/profiles/default/bin/nix-build nix/test-vm.nix -o test-vm 2>&1 | sed 's/^/[dim]/' | sed 's/$/[\/dim]/' &&
         echo "✅ VM built: $(readlink test-vm)"
         """
 
