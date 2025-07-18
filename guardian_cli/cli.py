@@ -42,15 +42,18 @@ def setup():
 @cli.command()
 def config():
     """Show current configuration"""
-    config_manager = get_config()
-    if not config_manager.exists():
-        click.echo("❌ Not configured. Run 'guardian setup' first.")
-        return
-
-    config = config_manager.get()
-    click.echo(f"Host: {config['remote']['host']}")
-    click.echo(f"User: {config['remote']['username']}")
-    click.echo(f"Workspace: {config['paths']['workspace']}")
+    from .utils import format_table
+    
+    config = get_config().get()
+    
+    table_rows = [
+        ["Host", config['remote']['host'], "Remote server"],
+        ["User", config['remote']['username'], "SSH username"],
+        ["Workspace", config['paths']['workspace'], "Remote workspace path"]
+    ]
+    
+    headers = ["⚙️ Configuration", "Value", "Description"]
+    click.echo(format_table(table_rows, headers))
 
 
 @cli.command()
@@ -62,22 +65,11 @@ def ssh(command):
     from .textual_display import launch_tui
     from .vm import is_vm_running_and_ready, sync_code_to_host, ensure_test_vm
 
-    config_manager = get_config()
-    if not config_manager.exists():
-        click.echo("❌ Not configured. Run 'guardian setup' first.")
-        return
-
-    config = config_manager.get()
+    config = get_config().get()
     workspace = config["paths"]["workspace"]
 
     if command:
-        # Setup logging directory
-        log_dir = os.path.join(os.getcwd(), "logs")
-        os.makedirs(log_dir, exist_ok=True)
-        log_file_path = os.path.join(log_dir, "guardian_ssh.log")
-
-        # Create logger for this session
-        logger = TeeLogger(log_file_path)
+        logger = TeeLogger("logs/guardian_ssh.log")
         
         try:
             cmd_str = " ".join(command)

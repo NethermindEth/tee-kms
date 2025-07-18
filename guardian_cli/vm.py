@@ -24,45 +24,38 @@ def vm():
 
 @vm.command()
 def list():
-    """List all running Firecracker VMs (optimized)"""
-    config_manager = get_config()
-    if not config_manager.exists():
-        click.echo("❌ Not configured. Run 'guardian setup' first.")
-        return
+    """List all running Firecracker VMs"""
+    from .utils import format_table
+    
+    config = get_config().get()
+    workspace = config["paths"]["workspace"]
 
-    config = config_manager.get()
-    workspace = config_manager.get_paths_config()["workspace"]
-
-    # Print header
-    click.echo("VM NAME                 STATUS       DETAILS")
-    click.echo("─" * 60)
-
-    # Optimized VM status check - much faster than original
+    # Optimized VM status check
     check_cmd = f"""
     cd {workspace}
     if [ -d test-vm-instance ] && [ -f test-vm-instance/vm.pid ]; then
         PID=$(cat test-vm-instance/vm.pid 2>/dev/null)
         if [ -n "$PID" ] && kill -0 $PID 2>/dev/null; then
             UPTIME=$(ps -o etime= -p $PID 2>/dev/null | tr -d ' ')
-            
-            # Get tap interface IP
             TAP_IP=$(ip addr show tap0 2>/dev/null | grep 'inet ' | awk '{{print $2}}' | cut -d'/' -f1 || echo "N/A")
-            
-            # VM is configured with 2GB RAM, 2 vCPUs, tap0 interface (from launch script)
-            echo "test-vm-instance        🟢 Running   PID:$PID Up:$UPTIME 2GB/2vCPU tap0:$TAP_IP"
+            echo "test-vm-instance|🟢 Running|PID:$PID Up:$UPTIME 2GB/2vCPU tap0:$TAP_IP"
         else
-            echo "test-vm-instance        🔴 Dead      PID:$PID (stale)"
+            echo "test-vm-instance|🔴 Dead|PID:$PID (stale)"
         fi
     elif [ -d test-vm-instance ]; then
-        echo "test-vm-instance        ⚫ Stopped    No PID file"
+        echo "test-vm-instance|⚫ Stopped|No PID file"
     else
-        echo "No VM instances found"
+        echo "none|⚫ None|No VM instances found"
     fi
     """
 
     try:
         result = remote_execute(config, check_cmd)
-        click.echo(result.stdout)
+        if result.stdout.strip():
+            table_rows = [line.split('|')[:3] if '|' in line else [line, "", ""] for line in result.stdout.strip().split('\n')]
+            headers = ["🖥️ VM Name", "Status", "Details"]
+            click.echo(format_table(table_rows, headers))
+        
         if result.stderr and "pgrep" not in result.stderr and "ps" not in result.stderr:
             click.echo(f"⚠️  {result.stderr}")
         if result.returncode != 0:
@@ -98,8 +91,7 @@ def sync_current_state(display=None):
     import tempfile
     import os
 
-    config_manager = get_config()
-    config = config_manager.get()
+    config = get_config().get()
     workspace = config["paths"]["workspace"]
 
     try:
@@ -234,11 +226,7 @@ def sync_current_state(display=None):
 
 def is_vm_running_and_ready():
     """Quick check if VM is running and SSH ready"""
-    config_manager = get_config()
-    if not config_manager.exists():
-        return False
-
-    config = config_manager.get()
+    config = get_config().get()
     workspace = config["paths"]["workspace"]
 
     try:
@@ -248,7 +236,7 @@ def is_vm_running_and_ready():
             [ -f vm.pid ] || exit 1
             PID=$(cat vm.pid)
             kill -0 $PID 2>/dev/null || exit 1
-            ssh -o ConnectTimeout=3 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null guardian@172.16.0.2 "echo ready" 2>/dev/null
+            ssh -o ConnectTimeout=2 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null guardian@172.16.0.2 "echo ready" 2>/dev/null
         """
         result = remote_execute(config, check_cmd.strip())
         return "ready" in result.stdout
@@ -263,13 +251,7 @@ def sync_code_to_host(display=None):
 
 def ensure_test_vm(display=None):
     """Ensure test VM is built and running (idempotent)"""
-    config_manager = get_config()
-    if not config_manager.exists():
-        if display:
-            display.add_output("❌ Not configured. Run 'guardian setup' first.", important=True)
-        return False
-
-    config = config_manager.get()
+    config = get_config().get()
     workspace = config["paths"]["workspace"]
 
     # Build VM image if needed
@@ -365,28 +347,28 @@ def ensure_test_vm(display=None):
                     display.add_output(line)
 
         # Start Firecracker VM using direct API calls
-        if not start_firecracker_vm_remote(conn_manager, workspace, display):
+        if not start_firecracker_vm_remote(workspace, display):
             return False
 
-        # Wait for SSH to be ready
+        # Wait for SSH to be ready (Firecracker VMs boot very fast, max 10 seconds)
         if display:
             display.add_output("⏳ Waiting for VM to boot and SSH to be ready...")
 
         ssh_ready_cmd = f"""
         cd {workspace}/test-vm-instance &&
-        for i in {{1..30}}; do
-            if ssh -o ConnectTimeout=3 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null guardian@172.16.0.2 "echo 'ready'" 2>/dev/null; then
+        for i in {{1..10}}; do
+            if ssh -o ConnectTimeout=2 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null guardian@172.16.0.2 "echo 'ready'" 2>/dev/null; then
                 echo "✅ VM ready (attempt $i)"
                 break
             fi
-            if [ $i -eq 30 ]; then
-                echo "❌ VM failed to start after 2.5 minutes"
+            if [ $i -eq 10 ]; then
+                echo "❌ VM failed to start after 10 seconds"
                 exit 1
             fi
-            if [ $((i % 5)) -eq 0 ]; then
-                echo "Attempt $i/30: Still waiting..."
+            if [ $((i % 3)) -eq 0 ]; then
+                echo "Attempt $i/10: Still waiting..."
             fi
-            sleep 5
+            sleep 1
         done
         """
 
@@ -408,7 +390,7 @@ def ensure_test_vm(display=None):
         return False
 
 
-def firecracker_api_call_ssh(conn_manager, socket_path, endpoint, data, vm_dir):
+def firecracker_api_call_ssh(config, socket_path, endpoint, data, vm_dir):
     """Helper to make Firecracker API calls via SSH"""
     json_data = json.dumps(data)
     cmd = f"""curl -s -X PUT "http://localhost/{endpoint}" --unix-socket {socket_path} -H "Content-Type: application/json" -d '{json_data}' """
@@ -431,22 +413,17 @@ def firecracker_api_call_ssh(conn_manager, socket_path, endpoint, data, vm_dir):
     return result.stdout
 
 
-def start_firecracker_vm_remote(conn_manager, workspace_dir, display=None):
+def start_firecracker_vm_remote(workspace_dir, display=None):
     """Start Firecracker VM with direct SSH command execution"""
     vm_dir = f"{workspace_dir}/test-vm-instance"
+    config = get_config().get()
 
     if display:
         display.add_output("🔥 Starting Firecracker VM...")
 
     try:
-        # 1. Initialize log and verify files
+        # 1. Initialize log
         remote_execute(config, f'cd {vm_dir} && echo "$(date): Starting Firecracker VM..." > vm.log')
-        result = remote_execute(config, f"cd {vm_dir} && ls -la vmlinux rootfs.img")
-        if result.stderr or "vmlinux" not in result.stdout or "rootfs.img" not in result.stdout:
-            raise Exception("Required VM files missing")
-
-        if display:
-            display.add_output("✅ VM files verified")
 
         # 2. Start Firecracker process
         socket_path = f"/tmp/firecracker-{os.getpid()}.socket"
@@ -465,17 +442,22 @@ def start_firecracker_vm_remote(conn_manager, workspace_dir, display=None):
             raise Exception("Firecracker process not found")
         firecracker_pid = result.stdout.strip().split("\n")[0]
 
-        # Wait for socket
+        # Wait for socket (using Firecracker's recommended approach: 5 retries, 200ms intervals)
         if display:
             display.add_output("⏳ Waiting for API socket...")
-        for i in range(50):
-            result = remote_execute(config, f'test -S {socket_path} && echo "ready"')
-            if "ready" in result.stdout:
-                break
-            time.sleep(0.1)
+        for i in range(5):
+            try:
+                # Use stat to check socket existence (Firecracker's official method)
+                result = remote_execute(config, f'stat {socket_path} >/dev/null 2>&1 && echo "ready"')
+                if "ready" in result.stdout:
+                    break
+            except:
+                pass
+            if i < 4:  # Don't sleep on the last attempt
+                time.sleep(0.2)  # 200ms as per Firecracker docs
         else:
             remote_execute(config, f"kill {firecracker_pid} 2>/dev/null || true")
-            raise Exception("Socket timeout")
+            raise Exception("API socket timeout after 1 second (expected ~80ms startup)")
 
         if display:
             display.add_output("✅ API socket ready")
@@ -484,7 +466,7 @@ def start_firecracker_vm_remote(conn_manager, workspace_dir, display=None):
         if display:
             display.add_output("⚙️ Configuring boot source...")
         firecracker_api_call_ssh(
-            conn_manager,
+            config,
             socket_path,
             "boot-source",
             {
@@ -498,13 +480,13 @@ def start_firecracker_vm_remote(conn_manager, workspace_dir, display=None):
         if display:
             display.add_output("⚙️ Configuring machine...")
         firecracker_api_call_ssh(
-            conn_manager, socket_path, "machine-config", {"vcpu_count": 2, "mem_size_mib": 2048}, vm_dir
+            config, socket_path, "machine-config", {"vcpu_count": 2, "mem_size_mib": 2048}, vm_dir
         )
 
         if display:
             display.add_output("⚙️ Configuring network...")
         firecracker_api_call_ssh(
-            conn_manager,
+            config,
             socket_path,
             "network-interfaces/eth0",
             {"iface_id": "eth0", "guest_mac": "06:00:AC:10:00:02", "host_dev_name": "tap0"},
@@ -513,7 +495,13 @@ def start_firecracker_vm_remote(conn_manager, workspace_dir, display=None):
 
         if display:
             display.add_output("🚀 Starting VM instance...")
-        firecracker_api_call_ssh(conn_manager, socket_path, "actions", {"action_type": "InstanceStart"}, vm_dir)
+        
+        # Small delay before InstanceStart to ensure configuration is set (Firecracker recommendation)
+        time.sleep(0.015)
+        firecracker_api_call_ssh(config, socket_path, "actions", {"action_type": "InstanceStart"}, vm_dir)
+        
+        # Brief delay after InstanceStart before proceeding (Firecracker recommendation)
+        time.sleep(0.1)
 
         # 5. Save PID and log success
         remote_execute(config, f"cd {vm_dir} && echo {firecracker_pid} > vm.pid")
@@ -541,11 +529,7 @@ def start_firecracker_vm_remote(conn_manager, workspace_dir, display=None):
 
 def sync_code_to_vm(display=None):
     """Sync code from host workspace to running VM"""
-    config_manager = get_config()
-    if not config_manager.exists():
-        return False
-
-    config = config_manager.get()
+    config = get_config().get()
     workspace = config["paths"]["workspace"]
 
     sync_cmd = f"""
@@ -615,13 +599,7 @@ def sync_and_ensure_test_vm(logger=None):
 @click.option("--follow", "-f", is_flag=True, help="Follow log output")
 def logs(vm_id, follow):
     """Show VM logs"""
-    config_manager = get_config()
-    if not config_manager.exists():
-        click.echo("❌ Not configured. Run 'guardian setup' first.")
-        return
-
-    config = config_manager.get()
-    # Connection manager replaced with direct remote_execute calls
+    config = get_config().get()
     workspace = config["paths"]["workspace"]
 
     if follow:
@@ -638,7 +616,7 @@ def logs(vm_id, follow):
         cmd = f"cd {workspace}/test-vm-instance && cat vm.log 2>/dev/null || echo 'No logs found'"
         try:
             result = remote_execute(config, cmd)
-            click.echo(stdout)
+            click.echo(result.stdout)
         except Exception as e:
             click.echo(f"❌ Failed to show logs: {e}")
 
@@ -646,13 +624,7 @@ def logs(vm_id, follow):
 @vm.command()
 def status():
     """Show detailed VM status"""
-    config_manager = get_config()
-    if not config_manager.exists():
-        click.echo("❌ Not configured. Run 'guardian setup' first.")
-        return
-
-    config = config_manager.get()
-    # Connection manager replaced with direct remote_execute calls
+    config = get_config().get()
     workspace = config["paths"]["workspace"]
 
     cmd = f"""
@@ -669,7 +641,7 @@ def status():
             echo "Memory: ${{MEM}}KB"
             
             # Test SSH connectivity
-            if ssh -o ConnectTimeout=3 -o StrictHostKeyChecking=no guardian@172.16.0.2 "echo ready" 2>/dev/null; then
+            if ssh -o ConnectTimeout=2 -o StrictHostKeyChecking=no guardian@172.16.0.2 "echo ready" 2>/dev/null; then
                 echo "SSH: ✅ Ready"
             else
                 echo "SSH: ❌ Not ready"
@@ -684,7 +656,7 @@ def status():
 
     try:
         result = remote_execute(config, cmd)
-        click.echo(stdout)
+        click.echo(result.stdout)
     except Exception as e:
         click.echo(f"❌ Failed to check status: {e}")
 
@@ -692,13 +664,7 @@ def status():
 @vm.command()
 def kill():
     """Force kill VM and cleanup orphaned processes"""
-    config_manager = get_config()
-    if not config_manager.exists():
-        click.echo("❌ Not configured. Run 'guardian setup' first.")
-        return
-
-    config = config_manager.get()
-    # Connection manager replaced with direct remote_execute calls
+    config = get_config().get()
     workspace = config["paths"]["workspace"]
 
     cmd = f"""
@@ -748,19 +714,14 @@ def kill():
 
     try:
         result = remote_execute(config, cmd)
-        click.echo(stdout)
+        click.echo(result.stdout)
     except Exception as e:
         click.echo(f"❌ Failed to kill VM: {e}")
 
 
 def cleanup_vm_resources(display=None):
     """Enhanced cleanup of VM resources, processes, and sockets (reusable function)"""
-    config_manager = get_config()
-    if not config_manager.exists():
-        return False
-
-    config = config_manager.get()
-    # Connection manager replaced with direct remote_execute calls
+    config = get_config().get()
     workspace = config["paths"]["workspace"]
 
     cmd = f"""
@@ -827,7 +788,7 @@ def cleanup_vm_resources(display=None):
                     display.add_output(line)
         else:
             result = remote_execute(config, cmd)
-            click.echo(stdout)
+            click.echo(result.stdout)
         return True
     except Exception as e:
         error_msg = f"❌ Failed to cleanup: {e}"
@@ -841,9 +802,4 @@ def cleanup_vm_resources(display=None):
 @vm.command()
 def cleanup():
     """Enhanced cleanup of VM resources, processes, and sockets"""
-    config_manager = get_config()
-    if not config_manager.exists():
-        click.echo("❌ Not configured. Run 'guardian setup' first.")
-        return
-
     cleanup_vm_resources()

@@ -141,3 +141,34 @@ def _stream_command(ssh_args, timeout):
     
     # Return exit code
     return process.wait(timeout=timeout)
+
+
+def format_table(rows, headers=None):
+    if not rows:
+        return ""
+    
+    all_rows = []
+    if headers:
+        all_rows.append(headers)
+    all_rows.extend(rows)
+    
+    if not all_rows:
+        return ""
+    
+    num_cols = len(all_rows[0])
+    col_widths = [0] * num_cols
+    
+    for row in all_rows:
+        for i, cell in enumerate(row):
+            if i < num_cols:
+                col_widths[i] = max(col_widths[i], len(str(cell)))
+    
+    formatted_rows = []
+    for row in all_rows:
+        formatted_cells = []
+        for j, cell in enumerate(row):
+            if j < num_cols:
+                formatted_cells.append(str(cell).ljust(col_widths[j]))
+        formatted_rows.append("\t".join(formatted_cells))
+    
+    return "\n".join(formatted_rows)

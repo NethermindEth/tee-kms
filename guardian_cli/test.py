@@ -18,21 +18,10 @@ def test():
 @test.command()
 def unit():
     """Run Rust unit tests in TDX test VM"""
-    config_manager = get_config()
-    if not config_manager.exists():
-        click.echo("❌ Not configured. Run 'guardian setup' first.")
-        return
-
-    config = config_manager.get()
+    config = get_config().get()
     workspace = config["paths"]["workspace"]
 
-    # Setup logging directory
-    log_dir = os.path.join(os.getcwd(), "logs")
-    os.makedirs(log_dir, exist_ok=True)
-    log_file_path = os.path.join(log_dir, "guardian_test_unit.log")
-
-    # Create logger for this session
-    logger = TeeLogger(log_file_path)
+    logger = TeeLogger("logs/guardian_test_unit.log")
     
     try:
         display = launch_tui(logger, "guardian test unit")
@@ -115,21 +104,10 @@ def unit():
 @test.command()
 def integration():
     """Run Python integration tests against production cluster"""
-    config_manager = get_config()
-    if not config_manager.exists():
-        click.echo("❌ Not configured. Run 'guardian setup' first.")
-        return
-
-    config = config_manager.get()
+    config = get_config().get()
     workspace = config["paths"]["workspace"]
 
-    # Setup logging directory
-    log_dir = os.path.join(os.getcwd(), "logs")
-    os.makedirs(log_dir, exist_ok=True)
-    log_file_path = os.path.join(log_dir, "guardian_test_integration.log")
-
-    # Create logger for this session
-    logger = TeeLogger(log_file_path)
+    logger = TeeLogger("logs/guardian_test_integration.log")
     
     try:
         display = launch_tui(logger, "guardian test integration")

@@ -42,37 +42,27 @@ def status():
 @network.command()
 def show():
     """Show network configuration"""
-    config_manager = get_config()
-    if not config_manager.exists():
-        click.echo("❌ Not configured. Run 'guardian setup' first.")
-        return
+    from .utils import format_table
+    
+    config = get_config().get()
 
-    config = config_manager.get()
+    # Check TAP device status  
+    tap_status = (lambda: "✅ UP" if (lambda r: r.returncode == 0 and "state UP" in r.stdout)(remote_execute(config, f"ip addr show {TAP_NAME}")) else "❌ Down")() or "❌ Not found"
 
-    click.echo("🌐 Network Configuration")
-    click.echo(f"TAP: {TAP_NAME} ({TAP_IP}{SUBNET_MASK})")
-    click.echo(f"Guest: {GUEST_IP}")
+    table_rows = [
+        ["TAP Interface", TAP_NAME, f"{TAP_IP}{SUBNET_MASK}"],
+        ["Guest IP", GUEST_IP, "VM network address"],
+        ["TAP Status", tap_status, "Interface state"]
+    ]
 
-    # Simple status check
-    try:
-        result = remote_execute(config, f"ip addr show {TAP_NAME}")
-        if result.returncode == 0 and "state UP" in result.stdout:
-            click.echo("✅ TAP device is UP")
-        else:
-            click.echo("❌ TAP device not ready")
-    except Exception:
-        click.echo("❌ TAP device not found")
+    headers = ["🌐 Network Configuration", "Value", "Description"]
+    click.echo(format_table(table_rows, headers))
 
 
 @network.command()
 def cleanup():
     """Enhanced network configuration cleanup"""
-    config_manager = get_config()
-    if not config_manager.exists():
-        click.echo("❌ Not configured. Run 'guardian setup' first.")
-        return
-
-    config = config_manager.get()
+    config = get_config().get()
 
     click.echo("🌐 Enhanced network cleanup...")
 
@@ -102,84 +92,74 @@ def cleanup():
             click.echo("✅ Network cleanup completed")
         else:
             click.echo("⚠️  Network cleanup may have had issues")
-            if stderr:
-                click.echo(f"Error details: {stderr}")
+            if result.stderr:
+                click.echo(f"Error details: {result.stderr}")
     except Exception as e:
         click.echo(f"❌ Network cleanup failed: {e}")
 
 
 @network.command()
 def diagnose():
-    """Simple network diagnostics"""
-    from rich.console import Console
-    from rich.table import Table
-
-    config_manager = get_config()
-    if not config_manager.exists():
-        click.echo("❌ Not configured. Run 'guardian setup' first.")
-        return
-
-    config = config_manager.get()
+    from .utils import format_table
     
+    config = get_config().get()
 
-    console = Console()
-    table = Table(title="🔍 Network Diagnostics")
-    table.add_column("Check", style="cyan")
-    table.add_column("Status", style="bold")
-    table.add_column("Result", style="dim")
-
-    # Simple list of diagnostic commands
     diagnostics = [
         ("systemd-detect-virt", "Virtualization"),
         ("test -e /dev/net/tun && echo 'exists' || echo 'missing'", "TUN device"),
-        ("lsmod | grep tun || echo 'not loaded'", "TUN module"),
-        (f"ip link show {TAP_NAME} 2>/dev/null || echo 'not found'", f"TAP {TAP_NAME}"),
         ("cat /proc/sys/net/ipv4/ip_forward", "IP forwarding"),
-        ("sudo nft list table firecracker 2>/dev/null || echo 'not found'", "Firewall rules"),
         ("id -u", "User ID"),
     ]
 
+    table_rows = []
     for cmd, description in diagnostics:
         try:
             result = remote_execute(config, cmd)
-            stdout, stderr = result.stdout, result.stderr
-
+            stdout = result.stdout.strip() if result.stdout else ""
+            
             if cmd == "systemd-detect-virt":
-                virt_type = stdout.strip() if stdout else "unknown"
-                if virt_type == "none":
-                    status = "[green]✅ Bare metal[/green]"
-                    result = "Physical/VM host"
+                if stdout == "none":
+                    table_rows.append([description, "✅ Bare metal"])
                 else:
-                    status = "[yellow]⚠️ Virtualized[/yellow]"
-                    result = virt_type
+                    table_rows.append([description, f"⚠️ {stdout or 'unknown'}"])
+            elif stdout:
+                table_rows.append([description, f"✅ {stdout}"])
             else:
-                if stdout.strip():
-                    status = "[green]✅ OK[/green]"
-                    result = stdout.strip()
-                elif stderr.strip():
-                    status = "[red]❌ Error[/red]"
-                    result = stderr.strip()
-                else:
-                    status = "[yellow]⚠️ Unknown[/yellow]"
-                    result = "No output"
+                table_rows.append([description, "❌ Failed"])
+        except Exception:
+            table_rows.append([description, "❌ Failed"])
 
-        except Exception as e:
-            status = "[red]❌ Failed[/red]"
-            result = str(e)
+    headers = ["🔍 Network Diagnostics", "Status"]
+    click.echo(format_table(table_rows, headers))
 
-        table.add_row(description, status, result)
+    click.echo()
+    try:
+        result = remote_execute(config, "lsmod | grep tun || echo 'not loaded'")
+        click.echo(f"TUN module: {result.stdout.strip()}")
+    except Exception:
+        click.echo("TUN module: ❌ Failed to check")
 
-    console.print(table)
+    try:
+        result = remote_execute(config, f"ip link show {TAP_NAME} 2>/dev/null || echo 'not found'")
+        click.echo(f"TAP {TAP_NAME}: {result.stdout.strip()}")
+    except Exception:
+        click.echo(f"TAP {TAP_NAME}: ❌ Failed to check")
+
+    try:
+        result = remote_execute(config, "sudo nft list table firecracker 2>/dev/null || echo 'not found'")
+        if result.stdout.strip() and "not found" not in result.stdout:
+            click.echo()
+            click.echo("Firewall rules:")
+            click.echo(result.stdout)
+        else:
+            click.echo("Firewall: ❌ Not configured")
+    except Exception:
+        click.echo("Firewall: ❌ Failed to check")
 
 
 def setup_host_networking():
     """Setup Firecracker networking"""
-    config_manager = get_config()
-    if not config_manager.exists():
-        click.echo("❌ Not configured. Run 'guardian setup' first.")
-        return False
-
-    config = config_manager.get()
+    config = get_config().get()
     
 
     click.echo("🌐 Setting up networking...")
@@ -228,11 +208,7 @@ def setup_host_networking():
 
 def verify_network_ready():
     """Check if network is ready"""
-    config_manager = get_config()
-    if not config_manager.exists():
-        return False
-
-    config = config_manager.get()
+    config = get_config().get()
     
 
     try:
