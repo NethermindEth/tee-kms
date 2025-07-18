@@ -5,7 +5,7 @@ import subprocess
 import time
 import os
 from .config import get_config
-from .connection_manager import get_connection_manager
+from .utils import remote_execute
 
 # Network constants (following Firecracker docs)
 TAP_NAME = "tap0"
@@ -48,7 +48,6 @@ def show():
         return
 
     config = config_manager.get()
-    conn_manager = get_connection_manager(config)
 
     click.echo("🌐 Network Configuration")
     click.echo(f"TAP: {TAP_NAME} ({TAP_IP}{SUBNET_MASK})")
@@ -56,8 +55,8 @@ def show():
 
     # Simple status check
     try:
-        stdout, stderr = conn_manager.execute_command(f"ip addr show {TAP_NAME}")
-        if not stderr and "state UP" in stdout:
+        result = remote_execute(config, f"ip addr show {TAP_NAME}")
+        if result.returncode == 0 and "state UP" in result.stdout:
             click.echo("✅ TAP device is UP")
         else:
             click.echo("❌ TAP device not ready")
@@ -74,7 +73,6 @@ def cleanup():
         return
 
     config = config_manager.get()
-    conn_manager = get_connection_manager(config)
 
     click.echo("🌐 Enhanced network cleanup...")
 
@@ -99,8 +97,8 @@ def cleanup():
     """
 
     try:
-        stdout, stderr = conn_manager.execute_command(cleanup_script)
-        if "Enhanced network cleanup complete" in stdout:
+        result = remote_execute(config, cleanup_script)
+        if "Enhanced network cleanup complete" in result.stdout:
             click.echo("✅ Network cleanup completed")
         else:
             click.echo("⚠️  Network cleanup may have had issues")
@@ -122,7 +120,7 @@ def diagnose():
         return
 
     config = config_manager.get()
-    conn_manager = get_connection_manager(config)
+    
 
     console = Console()
     table = Table(title="🔍 Network Diagnostics")
@@ -143,7 +141,8 @@ def diagnose():
 
     for cmd, description in diagnostics:
         try:
-            stdout, stderr = conn_manager.execute_command(cmd)
+            result = remote_execute(config, cmd)
+            stdout, stderr = result.stdout, result.stderr
 
             if cmd == "systemd-detect-virt":
                 virt_type = stdout.strip() if stdout else "unknown"
@@ -181,7 +180,7 @@ def setup_host_networking():
         return False
 
     config = config_manager.get()
-    conn_manager = get_connection_manager(config)
+    
 
     click.echo("🌐 Setting up networking...")
 
@@ -214,7 +213,8 @@ def setup_host_networking():
     """
 
     try:
-        stdout, stderr = conn_manager.execute_command(setup_script)
+        result = remote_execute(config, setup_script)
+        stdout, stderr = result.stdout, result.stderr
         if "Setup complete" in stdout:
             click.echo("✅ Network setup completed")
             return True
@@ -233,10 +233,11 @@ def verify_network_ready():
         return False
 
     config = config_manager.get()
-    conn_manager = get_connection_manager(config)
+    
 
     try:
-        stdout, stderr = conn_manager.execute_command(f"ip addr show {TAP_NAME}")
+        result = remote_execute(config, f"ip addr show {TAP_NAME}")
+        stdout, stderr = result.stdout, result.stderr
         return not stderr and "state UP" in stdout and TAP_IP in stdout
     except Exception:
         return False

@@ -1,1 +1,0 @@
-# Guardian CLI Daemon Package

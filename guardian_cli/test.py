@@ -3,7 +3,7 @@
 import click
 import os
 from .config import get_config
-from .connection_manager import get_connection_manager, TeeLogger
+from .utils import remote_execute, TeeLogger
 from .textual_display import launch_tui
 from .vm import sync_current_state, ensure_test_vm, sync_code_to_vm, cleanup_vm_resources
 from .network import setup_host_networking
@@ -18,22 +18,23 @@ def test():
 @test.command()
 def unit():
     """Run Rust unit tests in TDX test VM"""
-    # Setup logging FIRST - before any potential failures
-    log_file_path = os.path.join(os.getcwd(), "logs", "guardian_test_unit.log")
+    config_manager = get_config()
+    if not config_manager.exists():
+        click.echo("❌ Not configured. Run 'guardian setup' first.")
+        return
+
+    config = config_manager.get()
+    workspace = config["paths"]["workspace"]
+
+    # Setup logging directory
+    log_dir = os.path.join(os.getcwd(), "logs")
+    os.makedirs(log_dir, exist_ok=True)
+    log_file_path = os.path.join(log_dir, "guardian_test_unit.log")
+
+    # Create logger for this session
     logger = TeeLogger(log_file_path)
-
+    
     try:
-        logger.write("Starting guardian test unit command")
-
-        config_manager = get_config()
-        if not config_manager.exists():
-            logger.write("❌ Not configured. Run 'guardian setup' first.")
-            click.echo("❌ Not configured. Run 'guardian setup' first.")
-            return
-
-        conn_manager = get_connection_manager(config_manager.get())
-        workspace = config_manager.get_paths_config()["workspace"]
-
         display = launch_tui(logger, "guardian test unit")
 
         def work_function(display):
@@ -84,17 +85,19 @@ def unit():
             """
 
             try:
-                for line in conn_manager.execute_command_streaming(test_cmd):
+                for line in remote_execute(config, test_cmd.strip(), streaming=True):
                     if line is None:  # Heartbeat signal
                         display.send_heartbeat()
                     else:
                         display.add_output(line)
+                display.clear_current_step()
                 display.add_output("✅ Unit tests completed successfully", important=True)
                 display.add_output(f"📝 Full log saved to: {log_file_path}", important=True)
                 return True
             except Exception as e:
                 display.add_output(f"❌ Unit tests failed: {e}", important=True)
                 display.add_output(f"📝 Full log saved to: {log_file_path}", important=True)
+                display.clear_current_step()
                 return False
 
         # Execute the work using the concurrent pattern
@@ -103,9 +106,8 @@ def unit():
             result = execute_work(work_function)
 
         if not result:
-            logger.write("❌ Failed to setup test VM. Cannot run unit tests.")
             click.echo("❌ Failed to setup test VM. Cannot run unit tests.")
-
+    
     finally:
         logger.close()
 
@@ -113,18 +115,24 @@ def unit():
 @test.command()
 def integration():
     """Run Python integration tests against production cluster"""
-    # Setup logging FIRST - before any potential failures
-    log_file_path = os.path.join(os.getcwd(), "logs", "guardian_test_integration.log")
+    config_manager = get_config()
+    if not config_manager.exists():
+        click.echo("❌ Not configured. Run 'guardian setup' first.")
+        return
+
+    config = config_manager.get()
+    workspace = config["paths"]["workspace"]
+
+    # Setup logging directory
+    log_dir = os.path.join(os.getcwd(), "logs")
+    os.makedirs(log_dir, exist_ok=True)
+    log_file_path = os.path.join(log_dir, "guardian_test_integration.log")
+
+    # Create logger for this session
     logger = TeeLogger(log_file_path)
-
+    
     try:
-        logger.write("Starting guardian test integration command")
-
-        config_manager = get_config()
-        conn_manager = get_connection_manager(config_manager.get())
-        workspace = config_manager.get_paths_config()["workspace"]
-
-        display = launch_tui(command_name="guardian test chaos")
+        display = launch_tui(logger, "guardian test integration")
 
         def work_function(display):
             # Sync code to remote
@@ -150,7 +158,7 @@ def integration():
 
             display.set_current_step("integration_tests", "Running Python integration tests")
             try:
-                for line in conn_manager.execute_command_streaming(cmd, logger):
+                for line in remote_execute(config, cmd.strip(), streaming=True):
                     if line is None:  # Heartbeat signal
                         display.send_heartbeat()
                     else:
@@ -165,6 +173,6 @@ def integration():
 
         with display.live_display() as execute_work:
             execute_work(work_function)
-
+    
     finally:
         logger.close()

@@ -7,7 +7,7 @@ import os
 import time
 import json
 from .config import get_config
-from .connection_manager import get_connection_manager
+from .utils import remote_execute
 from .textual_display import launch_tui
 from .network import verify_network_ready, setup_host_networking
 
@@ -31,7 +31,6 @@ def list():
         return
 
     config = config_manager.get()
-    conn_manager = get_connection_manager(config)
     workspace = config_manager.get_paths_config()["workspace"]
 
     # Print header
@@ -62,10 +61,12 @@ def list():
     """
 
     try:
-        stdout, stderr = conn_manager.execute_command(check_cmd)
-        click.echo(stdout)
-        if stderr and "pgrep" not in stderr and "ps" not in stderr:
-            click.echo(f"⚠️  {stderr}")
+        result = remote_execute(config, check_cmd)
+        click.echo(result.stdout)
+        if result.stderr and "pgrep" not in result.stderr and "ps" not in result.stderr:
+            click.echo(f"⚠️  {result.stderr}")
+        if result.returncode != 0:
+            click.echo(f"❌ Command failed with exit code {result.returncode}")
     except Exception as e:
         click.echo(f"❌ Failed to check VM status: {e}")
         return
@@ -99,9 +100,7 @@ def sync_current_state(display=None):
 
     config_manager = get_config()
     config = config_manager.get()
-    remote = config["remote"]
     workspace = config["paths"]["workspace"]
-    conn_manager = get_connection_manager(config)
 
     try:
         if subprocess.run(["git", "rev-parse", "--git-dir"], capture_output=True).returncode != 0:
@@ -159,6 +158,7 @@ def sync_current_state(display=None):
             if display:
                 display.add_output("📤 Transferring bundle to remote host...")
 
+            remote = config["remote"]
             scp_result = subprocess.run(
                 [
                     "scp",
@@ -181,7 +181,7 @@ def sync_current_state(display=None):
                 display.add_output("🏗️ Initializing remote workspace...")
 
             init_cmd = f"mkdir -p {workspace} && cd {workspace} && (git status >/dev/null 2>&1 || (git init && git config user.email guardian@localhost && git config user.name Guardian))"
-            conn_manager.execute_command(init_cmd)
+            remote_execute(config, init_cmd)
 
             if display:
                 display.add_output("🔄 Fetching and syncing to local HEAD...")
@@ -191,7 +191,8 @@ def sync_current_state(display=None):
                 git checkout -f {local_head} 2>/dev/null || git reset --hard {local_head} 2>/dev/null || true &&
                 git clean -fd"""
 
-            stdout, stderr = conn_manager.execute_command(sync_cmd)
+            result = remote_execute(config, sync_cmd)
+            stdout, stderr = result.stdout, result.stderr
 
             if display:
                 display.add_output("🔀 Applying local changes...")
@@ -200,7 +201,8 @@ def sync_current_state(display=None):
                 git fetch /tmp/sync.bundle &&
                 git reset --hard FETCH_HEAD &&
                 rm /tmp/sync.bundle"""
-            stdout, stderr = conn_manager.execute_command(apply_cmd)
+            result = remote_execute(config, apply_cmd)
+            stdout, stderr = result.stdout, result.stderr
 
             if stderr and "error" in stderr.lower():
                 if display:
@@ -237,7 +239,6 @@ def is_vm_running_and_ready():
         return False
 
     config = config_manager.get()
-    conn_manager = get_connection_manager(config)
     workspace = config["paths"]["workspace"]
 
     try:
@@ -249,8 +250,8 @@ def is_vm_running_and_ready():
             kill -0 $PID 2>/dev/null || exit 1
             ssh -o ConnectTimeout=3 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null guardian@172.16.0.2 "echo ready" 2>/dev/null
         """
-        stdout, stderr = conn_manager.execute_command(check_cmd)
-        return "ready" in stdout
+        result = remote_execute(config, check_cmd.strip())
+        return "ready" in result.stdout
     except:
         return False
 
@@ -269,21 +270,20 @@ def ensure_test_vm(display=None):
         return False
 
     config = config_manager.get()
-    conn_manager = get_connection_manager(config)
     workspace = config["paths"]["workspace"]
 
     # Build VM image if needed
     build_cmd = f"""
         cd {workspace} &&
         echo "🔨 Building TDX test VM..." &&
-        /nix/var/nix/profiles/default/bin/nix-build nix/test-vm.nix -o test-vm 2>&1 | sed 's/^/[dim]/' | sed 's/$/[\/dim]/' &&
+        /nix/var/nix/profiles/default/bin/nix-build nix/test-vm.nix -o test-vm 2>&1 | sed 's|^|[dim]|' | sed 's|$|[/dim]|' &&
         echo "✅ VM built: $(readlink test-vm)"
         """
 
     if display:
         display.set_current_step("build", "Building TDX test VM")
     try:
-        for line in conn_manager.execute_command_streaming(build_cmd):
+        for line in remote_execute(config, build_cmd.strip(), streaming=True):
             if line is None:  # Heartbeat signal
                 if display:
                     display.send_heartbeat()
@@ -356,7 +356,7 @@ def ensure_test_vm(display=None):
         display.set_current_step("setup", "Setting up and starting TDX test VM")
     try:
         # Execute setup command (file preparation)
-        for line in conn_manager.execute_command_streaming(setup_cmd):
+        for line in remote_execute(config, setup_cmd.strip(), streaming=True):
             if line is None:  # Heartbeat signal
                 if display:
                     display.send_heartbeat()
@@ -390,7 +390,7 @@ def ensure_test_vm(display=None):
         done
         """
 
-        for line in conn_manager.execute_command_streaming(ssh_ready_cmd):
+        for line in remote_execute(config, ssh_ready_cmd.strip(), streaming=True):
             if line is None:  # Heartbeat signal
                 if display:
                     display.send_heartbeat()
@@ -414,21 +414,21 @@ def firecracker_api_call_ssh(conn_manager, socket_path, endpoint, data, vm_dir):
     cmd = f"""curl -s -X PUT "http://localhost/{endpoint}" --unix-socket {socket_path} -H "Content-Type: application/json" -d '{json_data}' """
 
     # Log the API call
-    conn_manager.execute_command(f'cd {vm_dir} && echo "$(date): API call: {endpoint}" >> vm.log')
+    remote_execute(config, f'cd {vm_dir} && echo "$(date): API call: {endpoint}" >> vm.log')
 
     # Execute the API call
-    stdout, stderr = conn_manager.execute_command(cmd)
+    result = remote_execute(config, cmd)
 
     # Log result
-    if stderr:
-        conn_manager.execute_command(
-            f'cd {vm_dir} && echo "$(date): ❌ API call failed: {endpoint} - {stderr}" >> vm.log'
+    if result.stderr:
+        remote_execute(config, 
+            f'cd {vm_dir} && echo "$(date): ❌ API call failed: {endpoint} - {result.stderr}" >> vm.log'
         )
-        raise Exception(f"API call failed: {endpoint} - {stderr}")
+        raise Exception(f"API call failed: {endpoint} - {result.stderr}")
     else:
-        conn_manager.execute_command(f'cd {vm_dir} && echo "$(date): ✅ API call success: {endpoint}" >> vm.log')
+        remote_execute(config, f'cd {vm_dir} && echo "$(date): ✅ API call success: {endpoint}" >> vm.log')
 
-    return stdout
+    return result.stdout
 
 
 def start_firecracker_vm_remote(conn_manager, workspace_dir, display=None):
@@ -440,9 +440,9 @@ def start_firecracker_vm_remote(conn_manager, workspace_dir, display=None):
 
     try:
         # 1. Initialize log and verify files
-        conn_manager.execute_command(f'cd {vm_dir} && echo "$(date): Starting Firecracker VM..." > vm.log')
-        stdout, stderr = conn_manager.execute_command(f"cd {vm_dir} && ls -la vmlinux rootfs.img")
-        if stderr or "vmlinux" not in stdout or "rootfs.img" not in stdout:
+        remote_execute(config, f'cd {vm_dir} && echo "$(date): Starting Firecracker VM..." > vm.log')
+        result = remote_execute(config, f"cd {vm_dir} && ls -la vmlinux rootfs.img")
+        if result.stderr or "vmlinux" not in result.stdout or "rootfs.img" not in result.stdout:
             raise Exception("Required VM files missing")
 
         if display:
@@ -450,31 +450,31 @@ def start_firecracker_vm_remote(conn_manager, workspace_dir, display=None):
 
         # 2. Start Firecracker process
         socket_path = f"/tmp/firecracker-{os.getpid()}.socket"
-        conn_manager.execute_command(
+        remote_execute(config, 
             f'cd {vm_dir} && echo "$(date): Starting Firecracker with socket {socket_path}" >> vm.log'
         )
-        conn_manager.execute_command(f"cd {vm_dir} && firecracker --api-sock {socket_path} >> vm.log 2>&1 &")
+        remote_execute(config, f"cd {vm_dir} && firecracker --api-sock {socket_path} >> vm.log 2>&1 &")
 
         if display:
             display.add_output("🔥 Firecracker process started")
 
         # 3. Get Firecracker PID and wait for socket
         time.sleep(2)
-        stdout, _ = conn_manager.execute_command("pgrep firecracker")
-        if not stdout.strip():
+        result = remote_execute(config, "pgrep firecracker")
+        if not result.stdout.strip():
             raise Exception("Firecracker process not found")
-        firecracker_pid = stdout.strip().split("\n")[0]
+        firecracker_pid = result.stdout.strip().split("\n")[0]
 
         # Wait for socket
         if display:
             display.add_output("⏳ Waiting for API socket...")
         for i in range(50):
-            stdout, _ = conn_manager.execute_command(f'test -S {socket_path} && echo "ready"')
-            if "ready" in stdout:
+            result = remote_execute(config, f'test -S {socket_path} && echo "ready"')
+            if "ready" in result.stdout:
                 break
             time.sleep(0.1)
         else:
-            conn_manager.execute_command(f"kill {firecracker_pid} 2>/dev/null || true")
+            remote_execute(config, f"kill {firecracker_pid} 2>/dev/null || true")
             raise Exception("Socket timeout")
 
         if display:
@@ -516,8 +516,8 @@ def start_firecracker_vm_remote(conn_manager, workspace_dir, display=None):
         firecracker_api_call_ssh(conn_manager, socket_path, "actions", {"action_type": "InstanceStart"}, vm_dir)
 
         # 5. Save PID and log success
-        conn_manager.execute_command(f"cd {vm_dir} && echo {firecracker_pid} > vm.pid")
-        conn_manager.execute_command(
+        remote_execute(config, f"cd {vm_dir} && echo {firecracker_pid} > vm.pid")
+        remote_execute(config, 
             f'cd {vm_dir} && echo "$(date): ✅ Firecracker VM started (PID: {firecracker_pid})" >> vm.log'
         )
 
@@ -533,7 +533,7 @@ def start_firecracker_vm_remote(conn_manager, workspace_dir, display=None):
             display.add_output(f"❌ Failed to start Firecracker: {e}", important=True)
         # Log the error
         try:
-            conn_manager.execute_command(f'cd {vm_dir} && echo "$(date): ❌ Error: {e}" >> vm.log')
+            remote_execute(config, f'cd {vm_dir} && echo "$(date): ❌ Error: {e}" >> vm.log')
         except:
             pass  # Don't fail if logging fails
         return False
@@ -546,7 +546,6 @@ def sync_code_to_vm(display=None):
         return False
 
     config = config_manager.get()
-    conn_manager = get_connection_manager(config)
     workspace = config["paths"]["workspace"]
 
     sync_cmd = f"""
@@ -563,10 +562,10 @@ def sync_code_to_vm(display=None):
     if display:
         display.set_current_step("sync_vm", "Syncing code to test VM")
     try:
-        stdout, stderr = conn_manager.execute_command(sync_cmd)
-        if stderr and "error" in stderr.lower():
+        result = remote_execute(config, sync_cmd.strip())
+        if result.stderr and "error" in result.stderr.lower():
             if display:
-                display.add_output(f"❌ Failed to sync to test VM: {stderr}", important=True)
+                display.add_output(f"❌ Failed to sync to test VM: {result.stderr}", important=True)
                 display.clear_current_step()
             return False
         if display:
@@ -622,13 +621,13 @@ def logs(vm_id, follow):
         return
 
     config = config_manager.get()
-    conn_manager = get_connection_manager(config)
+    # Connection manager replaced with direct remote_execute calls
     workspace = config["paths"]["workspace"]
 
     if follow:
         cmd = f"cd {workspace}/test-vm-instance && tail -f vm.log 2>/dev/null || echo 'No logs found'"
         try:
-            for line in conn_manager.execute_command_streaming(cmd):
+            for line in remote_execute(config, cmd.strip(), streaming=True):
                 if line is not None:  # Skip heartbeat signals for simple echo
                     click.echo(line)
         except KeyboardInterrupt:
@@ -638,7 +637,7 @@ def logs(vm_id, follow):
     else:
         cmd = f"cd {workspace}/test-vm-instance && cat vm.log 2>/dev/null || echo 'No logs found'"
         try:
-            stdout, stderr = conn_manager.execute_command(cmd)
+            result = remote_execute(config, cmd)
             click.echo(stdout)
         except Exception as e:
             click.echo(f"❌ Failed to show logs: {e}")
@@ -653,7 +652,7 @@ def status():
         return
 
     config = config_manager.get()
-    conn_manager = get_connection_manager(config)
+    # Connection manager replaced with direct remote_execute calls
     workspace = config["paths"]["workspace"]
 
     cmd = f"""
@@ -684,7 +683,7 @@ def status():
     """
 
     try:
-        stdout, stderr = conn_manager.execute_command(cmd)
+        result = remote_execute(config, cmd)
         click.echo(stdout)
     except Exception as e:
         click.echo(f"❌ Failed to check status: {e}")
@@ -699,7 +698,7 @@ def kill():
         return
 
     config = config_manager.get()
-    conn_manager = get_connection_manager(config)
+    # Connection manager replaced with direct remote_execute calls
     workspace = config["paths"]["workspace"]
 
     cmd = f"""
@@ -748,7 +747,7 @@ def kill():
     """
 
     try:
-        stdout, stderr = conn_manager.execute_command(cmd)
+        result = remote_execute(config, cmd)
         click.echo(stdout)
     except Exception as e:
         click.echo(f"❌ Failed to kill VM: {e}")
@@ -761,7 +760,7 @@ def cleanup_vm_resources(display=None):
         return False
 
     config = config_manager.get()
-    conn_manager = get_connection_manager(config)
+    # Connection manager replaced with direct remote_execute calls
     workspace = config["paths"]["workspace"]
 
     cmd = f"""
@@ -821,13 +820,13 @@ def cleanup_vm_resources(display=None):
 
     try:
         if display:
-            for line in conn_manager.execute_command_streaming(cmd):
+            for line in remote_execute(config, cmd.strip(), streaming=True):
                 if line is None:  # Heartbeat signal
                     display.send_heartbeat()
                 else:
                     display.add_output(line)
         else:
-            stdout, stderr = conn_manager.execute_command(cmd)
+            result = remote_execute(config, cmd)
             click.echo(stdout)
         return True
     except Exception as e:
