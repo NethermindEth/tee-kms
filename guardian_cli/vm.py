@@ -6,8 +6,7 @@ import tempfile
 import os
 import time
 import json
-from .config import get_config
-from .utils import remote_execute
+from .utils import remote_execute, load_config
 from .textual_display import launch_tui
 from .network import verify_network_ready, setup_host_networking
 
@@ -27,10 +26,9 @@ def list():
     """List all running Firecracker VMs"""
     from .utils import format_table
     
-    config = get_config().get()
+    config = load_config()
     workspace = config["paths"]["workspace"]
 
-    # Optimized VM status check
     check_cmd = f"""
     cd {workspace}
     if [ -d test-vm-instance ] && [ -f test-vm-instance/vm.pid ]; then
@@ -91,7 +89,7 @@ def sync_current_state(display=None):
     import tempfile
     import os
 
-    config = get_config().get()
+    config = load_config()
     workspace = config["paths"]["workspace"]
 
     try:
@@ -226,7 +224,7 @@ def sync_current_state(display=None):
 
 def is_vm_running_and_ready():
     """Quick check if VM is running and SSH ready"""
-    config = get_config().get()
+    config = load_config()
     workspace = config["paths"]["workspace"]
 
     try:
@@ -251,7 +249,7 @@ def sync_code_to_host(display=None):
 
 def ensure_test_vm(display=None):
     """Ensure test VM is built and running (idempotent)"""
-    config = get_config().get()
+    config = load_config()
     workspace = config["paths"]["workspace"]
 
     # Build VM image if needed
@@ -390,42 +388,32 @@ def ensure_test_vm(display=None):
         return False
 
 
-def firecracker_api_call_ssh(config, socket_path, endpoint, data, vm_dir):
-    """Helper to make Firecracker API calls via SSH"""
+def call_firecracker_api(config, socket_path, endpoint, data, vm_dir):
     json_data = json.dumps(data)
     cmd = f"""curl -s -X PUT "http://localhost/{endpoint}" --unix-socket {socket_path} -H "Content-Type: application/json" -d '{json_data}' """
-
-    # Log the API call
     remote_execute(config, f'cd {vm_dir} && echo "$(date): API call: {endpoint}" >> vm.log')
-
-    # Execute the API call
     result = remote_execute(config, cmd)
-
-    # Log result
     if result.stderr:
-        remote_execute(config, 
-            f'cd {vm_dir} && echo "$(date): ❌ API call failed: {endpoint} - {result.stderr}" >> vm.log'
-        )
+        remote_execute(config, f'cd {vm_dir} && echo "$(date): ❌ API call failed: {endpoint} - {result.stderr}" >> vm.log')
         raise Exception(f"API call failed: {endpoint} - {result.stderr}")
     else:
         remote_execute(config, f'cd {vm_dir} && echo "$(date): ✅ API call success: {endpoint}" >> vm.log')
-
     return result.stdout
 
 
 def start_firecracker_vm_remote(workspace_dir, display=None):
     """Start Firecracker VM with direct SSH command execution"""
     vm_dir = f"{workspace_dir}/test-vm-instance"
-    config = get_config().get()
+    config = load_config()
 
     if display:
         display.add_output("🔥 Starting Firecracker VM...")
 
     try:
-        # 1. Initialize log
+
         remote_execute(config, f'cd {vm_dir} && echo "$(date): Starting Firecracker VM..." > vm.log')
 
-        # 2. Start Firecracker process
+
         socket_path = f"/tmp/firecracker-{os.getpid()}.socket"
         remote_execute(config, 
             f'cd {vm_dir} && echo "$(date): Starting Firecracker with socket {socket_path}" >> vm.log'
@@ -435,7 +423,7 @@ def start_firecracker_vm_remote(workspace_dir, display=None):
         if display:
             display.add_output("🔥 Firecracker process started")
 
-        # 3. Get Firecracker PID and wait for socket
+
         time.sleep(2)
         result = remote_execute(config, "pgrep firecracker")
         if not result.stdout.strip():
@@ -462,10 +450,10 @@ def start_firecracker_vm_remote(workspace_dir, display=None):
         if display:
             display.add_output("✅ API socket ready")
 
-        # 4. Configure VM via API calls (using helper)
+
         if display:
             display.add_output("⚙️ Configuring boot source...")
-        firecracker_api_call_ssh(
+        call_firecracker_api(
             config,
             socket_path,
             "boot-source",
@@ -479,13 +467,13 @@ def start_firecracker_vm_remote(workspace_dir, display=None):
 
         if display:
             display.add_output("⚙️ Configuring machine...")
-        firecracker_api_call_ssh(
+        call_firecracker_api(
             config, socket_path, "machine-config", {"vcpu_count": 2, "mem_size_mib": 2048}, vm_dir
         )
 
         if display:
             display.add_output("⚙️ Configuring network...")
-        firecracker_api_call_ssh(
+        call_firecracker_api(
             config,
             socket_path,
             "network-interfaces/eth0",
@@ -498,12 +486,12 @@ def start_firecracker_vm_remote(workspace_dir, display=None):
         
         # Small delay before InstanceStart to ensure configuration is set (Firecracker recommendation)
         time.sleep(0.015)
-        firecracker_api_call_ssh(config, socket_path, "actions", {"action_type": "InstanceStart"}, vm_dir)
+        call_firecracker_api(config, socket_path, "actions", {"action_type": "InstanceStart"}, vm_dir)
         
         # Brief delay after InstanceStart before proceeding (Firecracker recommendation)
         time.sleep(0.1)
 
-        # 5. Save PID and log success
+
         remote_execute(config, f"cd {vm_dir} && echo {firecracker_pid} > vm.pid")
         remote_execute(config, 
             f'cd {vm_dir} && echo "$(date): ✅ Firecracker VM started (PID: {firecracker_pid})" >> vm.log'
@@ -529,7 +517,7 @@ def start_firecracker_vm_remote(workspace_dir, display=None):
 
 def sync_code_to_vm(display=None):
     """Sync code from host workspace to running VM"""
-    config = get_config().get()
+    config = load_config()
     workspace = config["paths"]["workspace"]
 
     sync_cmd = f"""
@@ -599,7 +587,7 @@ def sync_and_ensure_test_vm(logger=None):
 @click.option("--follow", "-f", is_flag=True, help="Follow log output")
 def logs(vm_id, follow):
     """Show VM logs"""
-    config = get_config().get()
+    config = load_config()
     workspace = config["paths"]["workspace"]
 
     if follow:
@@ -624,7 +612,7 @@ def logs(vm_id, follow):
 @vm.command()
 def status():
     """Show detailed VM status"""
-    config = get_config().get()
+    config = load_config()
     workspace = config["paths"]["workspace"]
 
     cmd = f"""
@@ -664,14 +652,14 @@ def status():
 @vm.command()
 def kill():
     """Force kill VM and cleanup orphaned processes"""
-    config = get_config().get()
+    config = load_config()
     workspace = config["paths"]["workspace"]
 
     cmd = f"""
-    echo "🔪 Enhanced VM kill..."
+    echo "🔪 VM kill..."
     cd {workspace} 2>/dev/null || {{ echo "❌ Workspace not found"; exit 1; }}
     
-    # 1. Kill specific VM instance
+
     if [ -d test-vm-instance ] && [ -f test-vm-instance/vm.pid ]; then
         PID=$(cat test-vm-instance/vm.pid)
         if kill -0 $PID 2>/dev/null; then
@@ -691,7 +679,7 @@ def kill():
         echo "⚫ No VM PID file found"
     fi
     
-    # 2. Kill orphaned firecracker processes
+
     echo "🧹 Cleaning up orphaned Firecracker processes..."
     ALL_FC_PIDS=$(pgrep -f firecracker 2>/dev/null || true)
     
@@ -720,15 +708,15 @@ def kill():
 
 
 def cleanup_vm_resources(display=None):
-    """Enhanced cleanup of VM resources, processes, and sockets (reusable function)"""
-    config = get_config().get()
+    """cleanup of VM resources, processes, and sockets (reusable function)"""
+    config = load_config()
     workspace = config["paths"]["workspace"]
 
     cmd = f"""
-    echo "🧹 Enhanced VM cleanup..."
+    echo "🧹 VM cleanup..."
     cd {workspace} 2>/dev/null || {{ echo "❌ Workspace not found"; exit 1; }}
     
-    # 1. Kill active VMs first (graceful)
+
     if [ -d test-vm-instance ] && [ -f test-vm-instance/vm.pid ]; then
         PID=$(cat test-vm-instance/vm.pid)
         if kill -0 $PID 2>/dev/null; then
@@ -740,28 +728,28 @@ def cleanup_vm_resources(display=None):
         rm -f test-vm-instance/vm.pid
     fi
     
-    # 2. Kill ALL firecracker processes (including orphaned ones)
+
     echo "🔥 Killing all Firecracker processes..."
     pkill -f firecracker 2>/dev/null || true
     sleep 2
     
-    # 3. Force kill any remaining firecracker processes
+
     pgrep -f firecracker | xargs -r kill -9 2>/dev/null || true
     
-    # 4. Clean up Firecracker API sockets (orphaned sockets)
+
     echo "🧹 Cleaning up Firecracker sockets..."
     rm -f /tmp/firecracker-*.socket
     
-    # 5. Release TAP interface completely
+
     echo "🌐 Releasing TAP interface..."
     sudo ip link delete tap0 2>/dev/null || true
     
-    # 6. Clean up VM files
+
     echo "📁 Cleaning up VM files..."
     rm -rf test-vm-instance/
     rm -f test-vm
     
-    # 7. Verify cleanup
+
     REMAINING=$(pgrep -f firecracker 2>/dev/null | wc -l)
     if [ "$REMAINING" -eq 0 ]; then
         echo "✅ All Firecracker processes cleaned up"
@@ -776,7 +764,7 @@ def cleanup_vm_resources(display=None):
         echo "⚠️  $SOCKETS Firecracker sockets remain"
     fi
     
-    echo "✅ Enhanced cleanup complete"
+    echo "✅ cleanup complete"
     """
 
     try:
@@ -801,5 +789,5 @@ def cleanup_vm_resources(display=None):
 
 @vm.command()
 def cleanup():
-    """Enhanced cleanup of VM resources, processes, and sockets"""
+    """cleanup of VM resources, processes, and sockets"""
     cleanup_vm_resources()

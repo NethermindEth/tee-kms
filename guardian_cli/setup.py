@@ -1,21 +1,17 @@
-"""Interactive setup wizard for Guardian CLI"""
-
 import click
 from pathlib import Path
 import subprocess
-from .config import GuardianConfig, get_config
+from .utils import load_config, save_config
 
 
 class GuardianSetup:
     def __init__(self):
-        self.config_manager = get_config()
+        pass
 
     def run_setup(self):
-        """Interactive setup wizard"""
         click.echo("🛡️  Guardian TDX Development Setup")
         click.echo("=" * 40)
 
-        # Get SSH key
         click.echo("\n🔑 SSH Key Selection")
         ssh_dir = Path.home() / ".ssh"
         key_files = [str(f) for f in ssh_dir.glob("*") if f.is_file() and not f.name.endswith(".pub")]
@@ -36,13 +32,11 @@ class GuardianSetup:
             choice = click.prompt("Select key", type=int, default=1)
             ssh_key = key_files[choice - 1]
 
-        # Get server details
         click.echo("\n🖥️  Server Configuration")
         host = click.prompt("Server IP/hostname")
         username = click.prompt("Username", default="ubuntu")
         workspace = click.prompt("Workspace path", default="/home/ubuntu/guardian-workspace")
 
-        # Test connection and setup everything
         click.echo("\n🔧 Connecting and setting up...")
         try:
             # ruff: noqa: E402
@@ -52,7 +46,6 @@ class GuardianSetup:
             client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
             client.connect(hostname=host, username=username, key_filename=ssh_key, timeout=10)
 
-            # Setup workspace and install deps
             setup_cmd = f"""
             mkdir -p {workspace}/{{tests,logs,vms,images,vm-configs}} &&
             python3 -m pip install --user pytest pytest-asyncio aiohttp requests
@@ -68,7 +61,6 @@ class GuardianSetup:
             click.echo("✅ Setup complete")
             client.close()
 
-            # Save config
             config = {
                 "remote": {"host": host, "username": username, "port": 22, "ssh_key": ssh_key},
                 "paths": {
@@ -80,14 +72,13 @@ class GuardianSetup:
                 "connection": {"pool_size": 3, "keepalive_interval": 30, "timeout": 300},
             }
 
-            self.config_manager.save(config)
+            save_config(config)
 
             click.echo("✅ Guardian setup complete!")
             click.echo(f"🔗 Remote host: {config['remote']['host']}")
             click.echo(f"👤 Username: {config['remote']['username']}")
             click.echo(f"📁 Workspace: {config['paths']['workspace']}")
 
-            # Network setup info
             click.echo("\n🌐 Network Configuration:")
             click.echo("Network setup will be handled automatically on the remote host when needed.")
             click.echo("No local network configuration required.")

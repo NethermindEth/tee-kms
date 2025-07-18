@@ -1,12 +1,9 @@
-"""
-SSH utilities using OpenSSH ControlMaster for high performance
-"""
-
 import subprocess
 import os
 import time
+import yaml
 from pathlib import Path
-from typing import Optional, Generator, Union
+from typing import Generator, Union, Dict
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -20,8 +17,6 @@ class SSHResult:
 
 
 class TeeLogger:
-    """Simple logger that writes to log file"""
-
     def __init__(self, log_file_path=None):
         self.log_file_path = log_file_path
         self.log_file = None
@@ -38,11 +33,9 @@ class TeeLogger:
                 self.log_file = None
 
     def write(self, text):
-        """Write text to log file"""
         if self.log_file:
             try:
                 timestamp = datetime.now().strftime("%H:%M:%S")
-                # Clean up rich markup
                 clean_text = text.replace("[red]", "").replace("[/red]", "").replace("ERROR: ERROR:", "ERROR:")
                 self.log_file.write(f"[{timestamp}] {clean_text}\n")
                 self.log_file.flush()
@@ -50,7 +43,6 @@ class TeeLogger:
                 pass
 
     def close(self):
-        """Close log file"""
         if self.log_file:
             try:
                 self.log_file.close()
@@ -65,15 +57,6 @@ def remote_execute(
     streaming: bool = False,
     timeout: int = 300
 ) -> Union[SSHResult, Generator[str, None, int]]:
-    """
-    Execute command on remote host using SSH ControlMaster.
-    
-    Args:
-        config: Guardian config dict with 'remote' section
-        command: Command to execute
-        streaming: If True, yields output lines and returns exit code
-                  If False, returns SSHResult with all output
-    """
     start_time = time.time()
     remote = config["remote"]
     
@@ -114,7 +97,6 @@ def remote_execute(
 
 
 def _run_command(ssh_args, timeout, start_time):
-    """Run command and return complete result"""
     result = subprocess.run(ssh_args, capture_output=True, text=True, timeout=timeout)
     return SSHResult(
         returncode=result.returncode,
@@ -125,7 +107,6 @@ def _run_command(ssh_args, timeout, start_time):
 
 
 def _stream_command(ssh_args, timeout):
-    """Stream command output line by line"""
     process = subprocess.Popen(
         ssh_args,
         stdout=subprocess.PIPE,
@@ -134,12 +115,10 @@ def _stream_command(ssh_args, timeout):
         bufsize=1
     )
     
-    # Stream output
     for line in iter(process.stdout.readline, ''):
         if line:
             yield line.rstrip()
     
-    # Return exit code
     return process.wait(timeout=timeout)
 
 
@@ -172,3 +151,21 @@ def format_table(rows, headers=None):
         formatted_rows.append("\t".join(formatted_cells))
     
     return "\n".join(formatted_rows)
+
+
+# Simple config management
+CONFIG_PATH = Path.home() / ".guardian" / "config.yaml"
+
+def load_config() -> Dict:
+    if not CONFIG_PATH.exists():
+        return {}
+    try:
+        with open(CONFIG_PATH, "r") as f:
+            return yaml.safe_load(f) or {}
+    except:
+        return {}
+
+def save_config(config: Dict):
+    CONFIG_PATH.parent.mkdir(exist_ok=True)
+    with open(CONFIG_PATH, "w") as f:
+        yaml.dump(config, f, default_flow_style=False)

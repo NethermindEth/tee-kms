@@ -1,13 +1,6 @@
-"""Network management commands for Guardian CLI"""
-
 import click
-import subprocess
-import time
-import os
-from .config import get_config
-from .utils import remote_execute
+from .utils import remote_execute, load_config
 
-# Network constants (following Firecracker docs)
 TAP_NAME = "tap0"
 TAP_IP = "172.16.0.1"
 GUEST_IP = "172.16.0.2"
@@ -44,10 +37,13 @@ def show():
     """Show network configuration"""
     from .utils import format_table
     
-    config = get_config().get()
+    config = load_config()
 
-    # Check TAP device status  
-    tap_status = (lambda: "✅ UP" if (lambda r: r.returncode == 0 and "state UP" in r.stdout)(remote_execute(config, f"ip addr show {TAP_NAME}")) else "❌ Down")() or "❌ Not found"
+    try:
+        result = remote_execute(config, f"ip addr show {TAP_NAME}")
+        tap_status = "✅ UP" if result.returncode == 0 and "state UP" in result.stdout else "❌ Down"
+    except:
+        tap_status = "❌ Not found"
 
     table_rows = [
         ["TAP Interface", TAP_NAME, f"{TAP_IP}{SUBNET_MASK}"],
@@ -61,34 +57,30 @@ def show():
 
 @network.command()
 def cleanup():
-    """Enhanced network configuration cleanup"""
-    config = get_config().get()
+    """Network configuration cleanup"""
+    config = load_config()
 
-    click.echo("🌐 Enhanced network cleanup...")
+    click.echo("🌐 Network cleanup...")
 
     cleanup_script = f"""
-    # 1. Kill any processes using the TAP interface
     echo "🔥 Killing processes using TAP interface..."
     lsof /dev/net/tun 2>/dev/null | grep firecracker | awk '{{print $2}}' | xargs -r kill -9 2>/dev/null || true
     
-    # 2. Remove firewall rules
     echo "🛡️  Removing firewall rules..."
     sudo nft delete table firecracker 2>/dev/null || true
     
-    # 3. Delete TAP interface (complete release)
     echo "🌐 Deleting TAP interface..."
     sudo ip link delete {TAP_NAME} 2>/dev/null || true
     
-    # 4. Clean up any remaining Firecracker sockets
     echo "🧹 Cleaning up Firecracker sockets..."
     rm -f /tmp/firecracker-*.socket
     
-    echo "✅ Enhanced network cleanup complete"
+    echo "✅ Network cleanup complete"
     """
 
     try:
         result = remote_execute(config, cleanup_script)
-        if "Enhanced network cleanup complete" in result.stdout:
+        if "Network cleanup complete" in result.stdout:
             click.echo("✅ Network cleanup completed")
         else:
             click.echo("⚠️  Network cleanup may have had issues")
@@ -102,7 +94,7 @@ def cleanup():
 def diagnose():
     from .utils import format_table
     
-    config = get_config().get()
+    config = load_config()
 
     diagnostics = [
         ("systemd-detect-virt", "Virtualization"),
@@ -158,30 +150,22 @@ def diagnose():
 
 
 def setup_host_networking():
-    """Setup Firecracker networking"""
-    config = get_config().get()
+    config = load_config()
     
-
     click.echo("🌐 Setting up networking...")
 
-    # Simple setup script
     setup_script = f"""
-    # Load TUN module
     sudo modprobe tun
     
-    # Create TAP device
     sudo ip link delete {TAP_NAME} 2>/dev/null || true
     sudo ip tuntap add {TAP_NAME} mode tap
     sudo ip addr add {TAP_IP}{SUBNET_MASK} dev {TAP_NAME}
     sudo ip link set {TAP_NAME} up
     
-    # Enable forwarding
     sudo sysctl -w net.ipv4.ip_forward=1
     
-    # Get main interface
     MAIN_IF=$(ip route get 8.8.8.8 | grep -oP 'dev \\K\\S+')
     
-    # Setup nftables
     sudo nft delete table firecracker 2>/dev/null || true
     sudo nft add table firecracker
     sudo nft 'add chain firecracker postrouting {{ type nat hook postrouting priority srcnat; policy accept; }}'
@@ -207,10 +191,8 @@ def setup_host_networking():
 
 
 def verify_network_ready():
-    """Check if network is ready"""
-    config = get_config().get()
+    config = load_config()
     
-
     try:
         result = remote_execute(config, f"ip addr show {TAP_NAME}")
         stdout, stderr = result.stdout, result.stderr

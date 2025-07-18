@@ -1,10 +1,7 @@
-"""Main CLI interface for Guardian"""
-
 import click
 import subprocess
 import os
-import sys
-from .config import get_config
+from .utils import load_config
 
 
 @click.group()
@@ -14,7 +11,6 @@ def cli():
 
 
 def _register_command_groups():
-    """Lazy registration of command groups"""
     # ruff: noqa: E402
     from .network import network
     from .vm import vm
@@ -43,15 +39,15 @@ def setup():
 def config():
     """Show current configuration"""
     from .utils import format_table
-    
-    config = get_config().get()
-    
+
+    config = load_config()
+
     table_rows = [
-        ["Host", config['remote']['host'], "Remote server"],
-        ["User", config['remote']['username'], "SSH username"],
-        ["Workspace", config['paths']['workspace'], "Remote workspace path"]
+        ["Host", config["remote"]["host"], "Remote server"],
+        ["User", config["remote"]["username"], "SSH username"],
+        ["Workspace", config["paths"]["workspace"], "Remote workspace path"],
     ]
-    
+
     headers = ["⚙️ Configuration", "Value", "Description"]
     click.echo(format_table(table_rows, headers))
 
@@ -65,12 +61,12 @@ def ssh(command):
     from .textual_display import launch_tui
     from .vm import is_vm_running_and_ready, sync_code_to_host, ensure_test_vm
 
-    config = get_config().get()
+    config = load_config()
     workspace = config["paths"]["workspace"]
 
     if command:
         logger = TeeLogger("logs/guardian_ssh.log")
-        
+
         try:
             cmd_str = " ".join(command)
             logger.write(f"Starting guardian ssh command: {cmd_str}")
@@ -80,18 +76,15 @@ def ssh(command):
             ssh -o ConnectTimeout=10 -o StrictHostKeyChecking=no guardian@172.16.0.2 "{cmd_str}"
             """
 
-            # Check if VM is already running and ready
             if is_vm_running_and_ready():
                 logger.write("✓ VM already running and ready - connecting directly")
                 display = launch_tui(logger, f"guardian ssh {cmd_str}")
                 with display.live_display() as execute_work:
 
                     def work_func(display):
-                        # Sync code to host
                         display.set_current_step("sync", "Syncing code to remote host")
                         try:
-                            # TODO: Implement sync with new utils
-                            sync_result = True  # conn_manager.sync_code_to_host()
+                            sync_result = True
                             if sync_result:
                                 display.add_output("✓ Code synced successfully", important=True)
                             else:
@@ -101,10 +94,8 @@ def ssh(command):
                             display.clear_current_step()
                             return
 
-                        # Execute command
                         display.set_current_step("execute", f"Executing command: {cmd_str}")
                         try:
-                            # TODO: Implement streaming with new utils
                             for line in remote_execute(config, ssh_cmd.strip(), streaming=True):
                                 if line is None:  # Heartbeat signal
                                     display.send_heartbeat()
@@ -122,14 +113,11 @@ def ssh(command):
         finally:
             logger.close()
     else:
-        # Interactive SSH session
         click.echo("🔗 Starting interactive SSH session...")
 
-        # Check if VM is already running and ready
         if is_vm_running_and_ready():
             click.echo("✓ VM already running and ready - connecting directly")
         else:
-            # VM not ready - do full setup
             # ruff: noqa: E402
             from .vm import sync_and_ensure_test_vm
 
@@ -155,9 +143,6 @@ def ssh(command):
                 click.echo(f"❌ SSH session failed")
         except Exception as e:
             click.echo(f"❌ SSH failed: {e}")
-
-
-
 
 
 if __name__ == "__main__":

@@ -1,8 +1,3 @@
-"""
-Textual-based Guardian CLI display with concurrent execution.
-Complete rewrite with thread-safe message queue architecture.
-"""
-
 import threading
 import queue
 import time
@@ -11,7 +6,7 @@ import sys
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
-from typing import Optional, List, Callable
+from typing import Optional, Callable
 
 
 class MessageType(Enum):
@@ -39,11 +34,9 @@ class ThreadSafeDisplay:
 
     def add_output(self, line: str, important: bool = False):
         """Thread-safe output addition with automatic logging"""
-        # Log the line if logger is available
         if self.logger:
             self.logger.write(line)
 
-        # Send to TUI display
         self.message_queue.put(Message(MessageType.OUTPUT_LINE, {"line": line, "important": important}))
 
     def set_current_step(self, step_name: Optional[str], step_description: Optional[str] = None):
@@ -71,7 +64,6 @@ class GuardianApp:
         # ruff: noqa: E402
         from textual.app import App
 
-        # Create the actual App class dynamically
         class _GuardianApp(App):
             CSS = """
             Screen {

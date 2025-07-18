@@ -1,8 +1,6 @@
-"""Test execution commands for Guardian CLI"""
-
 import click
 import os
-from .config import get_config
+from .utils import load_config
 from .utils import remote_execute, TeeLogger
 from .textual_display import launch_tui
 from .vm import sync_current_state, ensure_test_vm, sync_code_to_vm, cleanup_vm_resources
@@ -18,7 +16,7 @@ def test():
 @test.command()
 def unit():
     """Run Rust unit tests in TDX test VM"""
-    config = get_config().get()
+    config = load_config()
     workspace = config["paths"]["workspace"]
 
     logger = TeeLogger("logs/guardian_test_unit.log")
@@ -27,14 +25,12 @@ def unit():
         display = launch_tui(logger, "guardian test unit")
 
         def work_function(display):
-            # 1. Clean up previous instances using reusable VM cleanup function
             display.set_current_step("cleanup", "Cleaning up previous VM instances")
             if not cleanup_vm_resources(display):
                 display.add_output("⚠️ Cleanup had issues, continuing...", important=True)
             else:
                 display.add_output("✅ Previous instances cleaned up", important=True)
 
-            # 2. Setup fresh network using existing network setup function
             display.set_current_step("network", "Setting up fresh network configuration")
             display.add_output("🌐 Setting up networking...")
             if not setup_host_networking():
@@ -42,24 +38,20 @@ def unit():
                 return False
             display.add_output("✅ Network configured", important=True)
 
-            # 3. Sync code to remote host
             display.set_current_step("sync", "Syncing code to remote host")
             if not sync_current_state(display):
                 display.add_output("❌ Failed to sync code", important=True)
                 return False
             display.add_output("✓ Code synced successfully", important=True)
 
-            # 4. Ensure test VM is running
             if not ensure_test_vm(display):
                 display.add_output("❌ Failed to setup test VM", important=True)
                 return False
 
-            # 5. Sync code to VM
             if not sync_code_to_vm(display):
                 display.add_output("❌ Failed to sync code to VM", important=True)
                 return False
 
-            # 6. Run Rust unit tests in TDX VM
             display.set_current_step("unit_tests", "Running Rust unit tests in TDX VM")
             test_cmd = f"""
             cd {workspace}/test-vm-instance &&
@@ -75,7 +67,7 @@ def unit():
 
             try:
                 for line in remote_execute(config, test_cmd.strip(), streaming=True):
-                    if line is None:  # Heartbeat signal
+                    if line is None:
                         display.send_heartbeat()
                     else:
                         display.add_output(line)
@@ -89,7 +81,6 @@ def unit():
                 display.clear_current_step()
                 return False
 
-        # Execute the work using the concurrent pattern
         result = None
         with display.live_display() as execute_work:
             result = execute_work(work_function)
@@ -104,7 +95,7 @@ def unit():
 @test.command()
 def integration():
     """Run Python integration tests against production cluster"""
-    config = get_config().get()
+    config = load_config()
     workspace = config["paths"]["workspace"]
 
     logger = TeeLogger("logs/guardian_test_integration.log")
@@ -113,7 +104,6 @@ def integration():
         display = launch_tui(logger, "guardian test integration")
 
         def work_function(display):
-            # Sync code to remote
             display.set_current_step("sync", "Syncing code to remote host")
 
             if not sync_current_state(display):
@@ -123,7 +113,6 @@ def integration():
 
             display.add_output("✓ Code synced successfully", important=True)
 
-            # Start production cluster and run integration tests
             cmd = f"""
             cd {workspace} &&
             echo "🚀 Starting production cluster..." &&
@@ -137,7 +126,7 @@ def integration():
             display.set_current_step("integration_tests", "Running Python integration tests")
             try:
                 for line in remote_execute(config, cmd.strip(), streaming=True):
-                    if line is None:  # Heartbeat signal
+                    if line is None:
                         display.send_heartbeat()
                     else:
                         display.add_output(line)
