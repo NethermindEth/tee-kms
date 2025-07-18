@@ -106,37 +106,28 @@ def sync_current_state(display=None):
         has_changes = bool(
             subprocess.run(["git", "status", "--porcelain"], capture_output=True, text=True).stdout.strip()
         )
-        local_head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
-
-        if not has_changes:
-            if display:
-                display.add_output("✅ No local changes, syncing HEAD commit only")
 
         with tempfile.TemporaryDirectory() as temp_dir:
             bundle_path = os.path.join(temp_dir, "sync.bundle")
 
             if has_changes:
                 if display:
-                    display.add_output("📦 Staging local changes...")
-                returncode, output = _run_subprocess_streaming(["git", "add", "."], display)
-                if returncode != 0:
+                    display.add_output("📦 Creating stash...")
+                result = subprocess.run(["git", "stash", "push", "-u", "-m", "sync"], capture_output=True, text=True)
+                if result.returncode != 0:
                     return False
 
                 if display:
-                    display.add_output("💾 Creating temporary commit...")
-                returncode, output = _run_subprocess_streaming(["git", "commit", "-m", "temp sync"], display)
-                if returncode != 0:
-                    return False
+                    display.add_output("📦 Creating git bundle...")
+                result = subprocess.run(["git", "bundle", "create", bundle_path, "HEAD", "refs/stash"], capture_output=True, text=True)
 
-            if display:
-                display.add_output("📦 Creating git bundle...")
-
-            result = subprocess.run(["git", "bundle", "create", bundle_path, "HEAD"], capture_output=True, text=True)
-
-            if has_changes:
                 if display:
-                    display.add_output("🔄 Resetting temporary commit...")
-                returncode, output = _run_subprocess_streaming(["git", "reset", "HEAD~1"], display)
+                    display.add_output("🔄 Restoring working tree...")
+                subprocess.run(["git", "stash", "pop"], capture_output=True)
+            else:
+                if display:
+                    display.add_output("📦 Creating git bundle...")
+                result = subprocess.run(["git", "bundle", "create", bundle_path, "HEAD"], capture_output=True, text=True)
 
             if result.returncode != 0:
                 if display:
@@ -173,32 +164,28 @@ def sync_current_state(display=None):
             init_cmd = f"mkdir -p {workspace} && cd {workspace} && (git status >/dev/null 2>&1 || (git init && git config user.email guardian@localhost && git config user.name Guardian))"
             remote_execute(config, init_cmd)
 
-            if display:
-                display.add_output("🔄 Fetching and syncing to local HEAD...")
-
-            sync_cmd = f"""cd {workspace} && 
-                git fetch origin --force 2>/dev/null || true &&
-                git checkout -f {local_head} 2>/dev/null || git reset --hard {local_head} 2>/dev/null || true &&
-                git clean -fd"""
-
-            result = remote_execute(config, sync_cmd)
-            stdout, stderr = result.stdout, result.stderr
-
-            if display:
-                display.add_output("🔀 Applying local changes...")
-
-            apply_cmd = f"""cd {workspace} && 
-                git fetch /tmp/sync.bundle &&
-                git reset --hard FETCH_HEAD &&
-                rm /tmp/sync.bundle"""
-            result = remote_execute(config, apply_cmd)
-            stdout, stderr = result.stdout, result.stderr
-
-            if stderr and "error" in stderr.lower():
+            if has_changes:
                 if display:
-                    display.add_output(f"❌ Apply failed: {stderr}", important=True)
+                    display.add_output("🔀 Applying changes...")
+                apply_cmd = f"""cd {workspace} &&
+                    git fetch /tmp/sync.bundle HEAD:temp refs/stash:refs/stash &&
+                    git reset --hard temp &&
+                    git diff refs/stash^1 refs/stash | git apply --whitespace=fix &&
+                    rm /tmp/sync.bundle"""
+            else:
+                if display:
+                    display.add_output("🔀 Applying changes...")
+                apply_cmd = f"""cd {workspace} &&
+                    git fetch /tmp/sync.bundle &&
+                    git reset --hard FETCH_HEAD &&
+                    rm /tmp/sync.bundle"""
+
+            result = remote_execute(config, apply_cmd)
+            if result.stderr and "error" in result.stderr.lower():
+                if display:
+                    display.add_output(f"❌ Apply failed: {result.stderr}", important=True)
                 else:
-                    click.echo(f"❌ Apply failed: {stderr}")
+                    click.echo(f"❌ Apply failed: {result.stderr}")
                 return False
 
             if display:
@@ -234,7 +221,7 @@ def is_vm_running_and_ready():
             [ -f vm.pid ] || exit 1
             PID=$(cat vm.pid)
             kill -0 $PID 2>/dev/null || exit 1
-            ssh -o ConnectTimeout=2 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null guardian@172.16.0.2 "echo ready" 2>/dev/null
+            ssh -o ConnectTimeout=2 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@172.16.0.2 "echo ready" 2>/dev/null
         """
         result = remote_execute(config, check_cmd.strip())
         return "ready" in result.stdout
@@ -355,7 +342,7 @@ def ensure_test_vm(display=None):
         ssh_ready_cmd = f"""
         cd {workspace}/test-vm-instance &&
         for i in {{1..10}}; do
-            if ssh -o ConnectTimeout=2 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null guardian@172.16.0.2 "echo 'ready'" 2>/dev/null; then
+            if ssh -o ConnectTimeout=2 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@172.16.0.2 "echo 'ready'" 2>/dev/null; then
                 echo "✅ VM ready (attempt $i)"
                 break
             fi
@@ -390,123 +377,98 @@ def ensure_test_vm(display=None):
 
 def call_firecracker_api(config, socket_path, endpoint, data, vm_dir):
     json_data = json.dumps(data)
-    cmd = f"""curl -s -X PUT "http://localhost/{endpoint}" --unix-socket {socket_path} -H "Content-Type: application/json" -d '{json_data}' """
+    cmd = f"""timeout 10 curl -s -X PUT "http://localhost/{endpoint}" --unix-socket {socket_path} -H "Content-Type: application/json" -d '{json_data}' """
     remote_execute(config, f'cd {vm_dir} && echo "$(date): API call: {endpoint}" >> vm.log')
-    result = remote_execute(config, cmd)
-    if result.stderr:
-        remote_execute(config, f'cd {vm_dir} && echo "$(date): ❌ API call failed: {endpoint} - {result.stderr}" >> vm.log')
-        raise Exception(f"API call failed: {endpoint} - {result.stderr}")
+    result = remote_execute(config, cmd, timeout=15)
+    if result.returncode != 0 or result.stderr:
+        error_msg = result.stderr or f"Command failed with exit code {result.returncode}"
+        remote_execute(config, f'cd {vm_dir} && echo "$(date): ❌ API call failed: {endpoint} - {error_msg}" >> vm.log')
+        raise Exception(f"API call failed: {endpoint} - {error_msg}")
     else:
         remote_execute(config, f'cd {vm_dir} && echo "$(date): ✅ API call success: {endpoint}" >> vm.log')
     return result.stdout
 
 
-def start_firecracker_vm_remote(workspace_dir, display=None):
+def start_firecracker_vm_remote(workspace_dir, display):
     """Start Firecracker VM with direct SSH command execution"""
     vm_dir = f"{workspace_dir}/test-vm-instance"
     config = load_config()
 
-    if display:
-        display.add_output("🔥 Starting Firecracker VM...")
+    display.add_output("🔥 Starting Firecracker VM...")
 
     try:
-
         remote_execute(config, f'cd {vm_dir} && echo "$(date): Starting Firecracker VM..." > vm.log')
+        remote_execute(config, 'rm -f /tmp/firecracker-*.socket')
+        
+        timestamp_result = remote_execute(config, 'date +%s%N | cut -b1-13')
+        timestamp = timestamp_result.stdout.strip()
+        socket_path = f"/tmp/firecracker-{timestamp}.socket"
+        
+        remote_execute(config, f'cd {vm_dir} && (firecracker --api-sock {socket_path} >> vm.log 2>&1 &) && sleep 0.1', timeout=5)
+        time.sleep(0.5)
+        
+        pid_result = remote_execute(config, f'pgrep -f "firecracker --api-sock {socket_path}"')
+        firecracker_pid = pid_result.stdout.strip()
+        
+        if not firecracker_pid:
+            raise Exception("Failed to start Firecracker process")
+        
+        remote_execute(config, f'cd {vm_dir} && echo "$(date): Started Firecracker PID {firecracker_pid} with socket {socket_path}" >> vm.log')
 
-
-        socket_path = f"/tmp/firecracker-{os.getpid()}.socket"
-        remote_execute(config, 
-            f'cd {vm_dir} && echo "$(date): Starting Firecracker with socket {socket_path}" >> vm.log'
-        )
-        remote_execute(config, f"cd {vm_dir} && firecracker --api-sock {socket_path} >> vm.log 2>&1 &")
-
-        if display:
-            display.add_output("🔥 Firecracker process started")
-
-
-        time.sleep(2)
-        result = remote_execute(config, "pgrep firecracker")
-        if not result.stdout.strip():
-            raise Exception("Firecracker process not found")
-        firecracker_pid = result.stdout.strip().split("\n")[0]
-
-        # Wait for socket (using Firecracker's recommended approach: 5 retries, 200ms intervals)
-        if display:
-            display.add_output("⏳ Waiting for API socket...")
-        for i in range(5):
+        display.add_output("⏳ Waiting for API socket...")
+        
+        for i in range(50):
             try:
-                # Use stat to check socket existence (Firecracker's official method)
-                result = remote_execute(config, f'stat {socket_path} >/dev/null 2>&1 && echo "ready"')
+                result = remote_execute(config, f'timeout 2 curl -s --unix-socket {socket_path} http://localhost/ >/dev/null 2>&1 && echo "ready"')
                 if "ready" in result.stdout:
                     break
             except:
                 pass
-            if i < 4:  # Don't sleep on the last attempt
-                time.sleep(0.2)  # 200ms as per Firecracker docs
+            if i < 49:
+                time.sleep(0.1)
         else:
             remote_execute(config, f"kill {firecracker_pid} 2>/dev/null || true")
-            raise Exception("API socket timeout after 1 second (expected ~80ms startup)")
+            raise Exception("API socket timeout")
 
-        if display:
-            display.add_output("✅ API socket ready")
-
-
-        if display:
-            display.add_output("⚙️ Configuring boot source...")
-        call_firecracker_api(
-            config,
-            socket_path,
-            "boot-source",
-            {
-                "kernel_image_path": f"{vm_dir}/vmlinux",
-                "initrd_path": f"{vm_dir}/rootfs.img",
-                "boot_args": "console=ttyS0 reboot=k panic=1 pci=off rdinit=/init ip=172.16.0.2::172.16.0.1:255.255.255.252::eth0:off",
-            },
-            vm_dir,
-        )
-
-        if display:
-            display.add_output("⚙️ Configuring machine...")
-        call_firecracker_api(
-            config, socket_path, "machine-config", {"vcpu_count": 2, "mem_size_mib": 2048}, vm_dir
-        )
-
-        if display:
-            display.add_output("⚙️ Configuring network...")
-        call_firecracker_api(
-            config,
-            socket_path,
-            "network-interfaces/eth0",
-            {"iface_id": "eth0", "guest_mac": "06:00:AC:10:00:02", "host_dev_name": "tap0"},
-            vm_dir,
-        )
-
-        if display:
-            display.add_output("🚀 Starting VM instance...")
+        display.add_output("⚙️ Configuring boot source...")
         
-        # Small delay before InstanceStart to ensure configuration is set (Firecracker recommendation)
+        call_firecracker_api(config, socket_path, "boot-source", {
+            "kernel_image_path": f"{vm_dir}/vmlinux",
+            "initrd_path": f"{vm_dir}/rootfs.img",
+            "boot_args": "console=ttyS0 reboot=k panic=1 pci=off rdinit=/init ip=172.16.0.2::172.16.0.1:255.255.255.252::eth0:off",
+        }, vm_dir)
+        
+        display.add_output("⚙️ Configuring machine (2GB/2vCPU)...")
+        
+        call_firecracker_api(config, socket_path, "machine-config", {"vcpu_count": 2, "mem_size_mib": 2048}, vm_dir)
+        
+        display.add_output("⚙️ Configuring network interface...")
+        
+        call_firecracker_api(config, socket_path, "network-interfaces/eth0", {
+            "iface_id": "eth0", "guest_mac": "06:00:AC:10:00:02", "host_dev_name": "tap0"
+        }, vm_dir)
+
+        display.add_output("🚀 Starting VM...")
+        
         time.sleep(0.015)
         call_firecracker_api(config, socket_path, "actions", {"action_type": "InstanceStart"}, vm_dir)
         
         # Brief delay after InstanceStart before proceeding (Firecracker recommendation)
         time.sleep(0.1)
 
-
         remote_execute(config, f"cd {vm_dir} && echo {firecracker_pid} > vm.pid")
         remote_execute(config, 
             f'cd {vm_dir} && echo "$(date): ✅ Firecracker VM started (PID: {firecracker_pid})" >> vm.log'
         )
 
-        if display:
-            display.add_output(f"✅ Firecracker VM started (PID: {firecracker_pid})")
-            display.add_output("🌐 Guest IP: 172.16.0.2")
-            display.add_output("🔑 SSH: guardian@172.16.0.2")
+        display.add_output(f"✅ Firecracker VM started (PID: {firecracker_pid})")
+        display.add_output("🌐 Guest IP: 172.16.0.2")
+        display.add_output("🔑 SSH: root@172.16.0.2")
 
         return True
 
     except Exception as e:
-        if display:
-            display.add_output(f"❌ Failed to start Firecracker: {e}", important=True)
+        display.add_output(f"❌ Failed to start Firecracker: {e}", important=True)
         # Log the error
         try:
             remote_execute(config, f'cd {vm_dir} && echo "$(date): ❌ Error: {e}" >> vm.log')
@@ -528,7 +490,7 @@ def sync_code_to_vm(display=None):
             --exclude test-vm/ \
             --exclude test-vm-instance/ \
             -e "ssh -o StrictHostKeyChecking=no" \
-            {workspace}/ guardian@172.16.0.2:/workspace/
+            {workspace}/ root@172.16.0.2:/workspace/
         """
 
     if display:
@@ -629,7 +591,7 @@ def status():
             echo "Memory: ${{MEM}}KB"
             
             # Test SSH connectivity
-            if ssh -o ConnectTimeout=2 -o StrictHostKeyChecking=no guardian@172.16.0.2 "echo ready" 2>/dev/null; then
+            if ssh -o ConnectTimeout=2 -o StrictHostKeyChecking=no root@172.16.0.2 "echo ready" 2>/dev/null; then
                 echo "SSH: ✅ Ready"
             else
                 echo "SSH: ❌ Not ready"
@@ -791,3 +753,61 @@ def cleanup_vm_resources(display=None):
 def cleanup():
     """cleanup of VM resources, processes, and sockets"""
     cleanup_vm_resources()
+
+
+@vm.command()
+def diagnose():
+    """Diagnostic for Firecracker issues"""
+    config = load_config()
+    workspace = config["paths"]["workspace"]
+    
+    click.echo("🔍 FIRECRACKER DIAGNOSTIC")
+    
+    # Process status
+    try:
+        result = remote_execute(config, """
+        pgrep -f firecracker >/dev/null && echo "✅ Firecracker running" || echo "❌ No Firecracker processes"
+        for pid in $(pgrep -f firecracker 2>/dev/null); do
+            echo "PID $pid: $(ps -o pid,rss,etime,cmd -p $pid --no-headers)"
+        done
+        """)
+        click.echo(result.stdout)
+    except Exception as e:
+        click.echo(f"❌ Process check failed: {e}")
+    
+    # Socket connectivity
+    try:
+        result = remote_execute(config, """
+        for socket in /tmp/firecracker-*.socket; do
+            if [ -S "$socket" ]; then
+                if timeout 2 curl -s --unix-socket "$socket" http://localhost/ >/dev/null 2>&1; then
+                    echo "✅ $socket - WORKING"
+                else
+                    echo "❌ $socket - FAILED"
+                fi
+            fi
+        done
+        """)
+        click.echo(result.stdout)
+    except Exception as e:
+        click.echo(f"❌ Socket test failed: {e}")
+    
+    # VM status
+    try:
+        result = remote_execute(config, f"""
+        cd {workspace}/test-vm-instance 2>/dev/null || {{ echo "❌ No VM instance"; exit 0; }}
+        [ -f vm.pid ] && echo "✅ PID file exists" || echo "❌ No PID file"
+        [ -f vm.log ] && echo "Last log: $(tail -1 vm.log)" || echo "❌ No log file"
+        """)
+        click.echo(result.stdout)
+    except Exception as e:
+        click.echo(f"❌ VM check failed: {e}")
+    
+    # Network
+    try:
+        result = remote_execute(config, """
+        ip link show tap0 >/dev/null 2>&1 && echo "✅ tap0 interface exists" || echo "❌ No tap0 interface"
+        """)
+        click.echo(result.stdout)
+    except Exception as e:
+        click.echo(f"❌ Network check failed: {e}")

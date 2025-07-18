@@ -73,7 +73,7 @@ def ssh(command):
 
             ssh_cmd = f"""
             cd {workspace}/test-vm-instance &&
-            ssh -o ConnectTimeout=10 -o StrictHostKeyChecking=no guardian@172.16.0.2 "{cmd_str}"
+            ssh -o ConnectTimeout=10 -o StrictHostKeyChecking=no root@172.16.0.2 "{cmd_str}"
             """
 
             if is_vm_running_and_ready():
@@ -126,7 +126,7 @@ def ssh(command):
                 click.echo("❌ Failed to setup test VM")
                 return
 
-        ssh_cmd = f"ssh -o StrictHostKeyChecking=no guardian@172.16.0.2"
+        ssh_cmd = f"ssh -o StrictHostKeyChecking=no root@172.16.0.2"
 
         try:
             result = subprocess.run(

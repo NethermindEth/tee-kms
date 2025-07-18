@@ -56,7 +56,7 @@ def unit():
             test_cmd = f"""
             cd {workspace}/test-vm-instance &&
             echo "🦀 Running Rust unit tests in TDX VM..." &&
-            ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null guardian@172.16.0.2 "
+            ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@172.16.0.2 "
                 cd /workspace &&
                 echo '🔨 Building tests...' &&
                 cargo build --tests &&
