@@ -1,13 +1,9 @@
 """VM management commands for Guardian CLI"""
 
 import click
-import subprocess
-import tempfile
-import os
 import time
 import json
 from .utils import remote_execute, load_config
-from .textual_display import launch_tui
 from .network import verify_network_ready, setup_host_networking
 
 # Test VM constants
@@ -65,157 +61,6 @@ def list():
         return
 
 
-def _run_subprocess_streaming(cmd, display=None):
-    """Run subprocess with streaming output to display"""
-    import subprocess
-
-    process = subprocess.Popen(
-        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, universal_newlines=True
-    )
-
-    output_lines = []
-    for line in iter(process.stdout.readline, ""):
-        line = line.rstrip()
-        if line:
-            output_lines.append(line)
-            if display:
-                display.add_output(line)
-
-    process.wait()
-    return process.returncode, "\n".join(output_lines)
-
-
-def sync_current_state(display=None):
-    """Sync current git state to remote host"""
-    import subprocess
-    import tempfile
-    import os
-
-    config = load_config()
-    workspace = config["paths"]["workspace"]
-
-    try:
-        if subprocess.run(["git", "rev-parse", "--git-dir"], capture_output=True).returncode != 0:
-            if display:
-                display.add_output("❌ Not in a git repository", important=True)
-            else:
-                click.echo("❌ Not in a git repository")
-            return False
-
-        if display:
-            display.add_output("📊 Checking for local changes...")
-
-        has_changes = bool(
-            subprocess.run(["git", "status", "--porcelain"], capture_output=True, text=True).stdout.strip()
-        )
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            bundle_path = os.path.join(temp_dir, "sync.bundle")
-
-            if has_changes:
-                if display:
-                    display.add_output("📦 Creating stash...")
-                result = subprocess.run(["git", "stash", "push", "-u", "-m", "sync"], capture_output=True, text=True)
-                if result.returncode != 0:
-                    return False
-
-                if display:
-                    display.add_output("📦 Creating git bundle...")
-                result = subprocess.run(
-                    ["git", "bundle", "create", bundle_path, "HEAD", "refs/stash"], capture_output=True, text=True
-                )
-
-                if display:
-                    display.add_output("🔄 Restoring working tree...")
-                subprocess.run(["git", "stash", "pop"], capture_output=True)
-            else:
-                if display:
-                    display.add_output("📦 Creating git bundle...")
-                result = subprocess.run(
-                    ["git", "bundle", "create", bundle_path, "HEAD"], capture_output=True, text=True
-                )
-
-            if result.returncode != 0:
-                if display:
-                    display.add_output(f"❌ Bundle creation failed: {result.stderr}", important=True)
-                else:
-                    click.echo(f"❌ Bundle creation failed: {result.stderr}")
-                return False
-
-            if display:
-                display.add_output("📤 Transferring bundle to remote host...")
-
-            remote = config["remote"]
-            scp_result = subprocess.run(
-                [
-                    "scp",
-                    "-i",
-                    remote["ssh_key"],
-                    bundle_path,
-                    f"{remote['username']}@{remote['host']}:/tmp/sync.bundle",
-                ],
-                capture_output=True,
-            )
-
-            if scp_result.returncode != 0:
-                if display:
-                    display.add_output("❌ Transfer failed", important=True)
-                else:
-                    click.echo("❌ Transfer failed")
-                return False
-
-            if display:
-                display.add_output("🏗️ Initializing remote workspace...")
-
-            init_cmd = f"mkdir -p {workspace} && cd {workspace} && (git status >/dev/null 2>&1 || (git init && git config user.email guardian@localhost && git config user.name Guardian))"
-            remote_execute(config, init_cmd)
-
-            if has_changes:
-                if display:
-                    display.add_output("🔀 Applying changes...")
-                apply_cmd = f"""cd {workspace} &&
-                    git fetch --force /tmp/sync.bundle HEAD:temp refs/stash:refs/stash &&
-                    git reset --hard temp &&
-                    git diff refs/stash^1 refs/stash | git apply --whitespace=fix &&
-                    rm /tmp/sync.bundle"""
-            else:
-                if display:
-                    display.add_output("🔀 Applying changes...")
-                apply_cmd = f"""cd {workspace} &&
-                    git fetch --force /tmp/sync.bundle &&
-                    git reset --hard FETCH_HEAD &&
-                    rm /tmp/sync.bundle"""
-
-            result = remote_execute(config, apply_cmd)
-            if result.returncode != 0:
-                error_msg = result.stderr or result.stdout or "Unknown error"
-                if display:
-                    display.add_output(f"❌ Apply failed: {error_msg}", important=True)
-                else:
-                    click.echo(f"❌ Apply failed: {error_msg}")
-                return False
-
-            if display:
-                display.add_output("✅ Sync completed successfully")
-
-            return True
-
-    except subprocess.CalledProcessError as e:
-        error_msg = f"❌ Git operation failed: {e}"
-        if display:
-            display.add_output(error_msg, important=True)
-        else:
-            click.echo(error_msg)
-        return False
-    except Exception as e:
-        error_msg = f"❌ Sync failed: {e}"
-        if display:
-            display.add_output(error_msg, important=True)
-        else:
-            click.echo(error_msg)
-        return False
-
-
 def is_vm_running_and_ready():
     """Quick check if VM is running and SSH ready"""
     config = load_config()
@@ -236,22 +81,17 @@ def is_vm_running_and_ready():
         return False
 
 
-def sync_code_to_host(display=None):
-    """Sync current git state to remote host"""
-    return sync_current_state(display)
-
-
 def ensure_test_vm(display=None):
     """Ensure test VM is built and running (idempotent)"""
     config = load_config()
     workspace = config["paths"]["workspace"]
 
-    # Build VM image if needed
+    # Build VM artifacts (all 3 in one build)
     build_cmd = f"""
         cd {workspace} &&
-        echo "🔨 Building TDX test VM..." &&
+        echo "🔨 Building TDX test VM with all artifacts..." &&
         /nix/var/nix/profiles/default/bin/nix-build nix/test-vm.nix -o test-vm 2>&1 | sed 's|^|[dim]|' | sed 's|$|[/dim]|' &&
-        echo "✅ VM built: $(readlink test-vm)"
+        echo "✅ VM artifacts built: $(readlink test-vm)"
         """
 
     if display:
@@ -301,26 +141,17 @@ def ensure_test_vm(display=None):
         mkdir -p test-vm-instance &&
         cd test-vm-instance &&
         
-        # Copy fresh VM files from Nix store
+        # Copy all VM artifacts from single Nix build
         echo "📁 Setting up VM files from Nix store..."
-        rm -f vmlinux rootfs.img 2>/dev/null || true &&
+        rm -f vmlinux rootfs.img rust-toolchain.img 2>/dev/null || true &&
         
-        if [ -f ../test-vm/vmlinux ]; then
-            cp -L ../test-vm/vmlinux . && echo "✅ Copied vmlinux"
-        else
-            echo "❌ vmlinux not found in ../test-vm/"
-            exit 1
-        fi &&
-        
-        if [ -f ../test-vm/rootfs.img ]; then
-            cp -L ../test-vm/rootfs.img . && echo "✅ Copied rootfs.img"
-        else
-            echo "❌ rootfs.img not found in ../test-vm/"
-            exit 1
-        fi &&
+        # Copy all 3 artifacts from the unified build
+        cp -L ../test-vm/vmlinux . && echo "✅ Copied vmlinux" &&
+        cp -L ../test-vm/rootfs.img . && echo "✅ Copied rootfs.img" &&
+        cp -L ../test-vm/rust-toolchain.img . && echo "✅ Copied rust-toolchain.img" &&
         
         # Set permissions
-        chmod 644 vmlinux rootfs.img &&
+        chmod 644 vmlinux rootfs.img rust-toolchain.img &&
         
         # Kill existing VM if running
         if [ -f vm.pid ] && kill -0 $(cat vm.pid) 2>/dev/null; then
@@ -533,9 +364,11 @@ def create_code_volume(workspace, display):
     SIZE=$(du -sm . --exclude=target --exclude=.git --exclude=test-vm --exclude=test-vm-instance | cut -f1) &&
     dd if=/dev/zero of=code.ext4 bs=1M count=$((SIZE + 100)) &&
     mkfs.ext4 -F code.ext4 &&
-    mkdir -p /tmp/mount && sudo mount code.ext4 /tmp/mount &&
-    sudo cp -r . /tmp/mount/ --exclude=.git --exclude=code.ext4 --exclude=test-vm --exclude=test-vm-instance &&
-    sudo umount /tmp/mount && rmdir /tmp/mount
+    MOUNT_DIR=$(mktemp -d) &&
+    sudo mount code.ext4 "$MOUNT_DIR" &&
+    sudo cp -r crates $MOUNT_DIR/ &&
+    sudo cp Cargo.toml $MOUNT_DIR/ &&
+    sudo umount "$MOUNT_DIR"
     """
 
     try:
@@ -616,44 +449,6 @@ def mount_in_vm(workspace, display):
     except Exception as e:
         display.add_output(f"❌ Failed to mount in VM: {e}", important=True)
         return False
-
-
-def sync_code_to_vm(display=None):
-    """Legacy function - now handled by volume mounting"""
-    if display:
-        display.add_output("✅ Code available via mounted volume", important=True)
-    return True
-
-
-def sync_and_ensure_test_vm(logger=None):
-    """Legacy function - use modular functions instead"""
-    display = launch_tui(logger, "guardian vm launch")
-
-    def work_function(display):
-        """Work function that runs in worker thread"""
-        # Sync current state to remote
-        display.set_current_step("sync", "Syncing code to remote host")
-        if not sync_code_to_host(display):
-            display.add_output("❌ Failed to sync code", important=True)
-            display.clear_current_step()
-            return False
-        display.add_output("✓ Code synced successfully", important=True)
-
-        # Ensure VM is running
-        if not ensure_test_vm(display):
-            return False
-
-        # Sync code to VM
-        if not sync_code_to_vm(display):
-            return False
-
-        return True
-
-    # Execute the work using the new concurrent pattern
-    result = None
-    with display.live_display() as execute_work:
-        result = execute_work(work_function)
-    return result if result is not None else False
 
 
 @vm.command()

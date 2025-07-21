@@ -1,6 +1,8 @@
 { pkgs ? import <nixpkgs> { config.allowBroken = true; } }:
 
 let
+  rustToolchain = import ./rust-toolchain.nix { inherit pkgs; };
+  
   # Kernel version
   kernelVersion = "6.15.4";
   kernelSrc = pkgs.fetchurl {
@@ -701,7 +703,6 @@ EOF
     echo "✅ Minimal static filesystem with SSH: $(numfmt --to=iec $(wc -c < $out))"
   '';
 
-# Final assembly - 2 artifacts (kernel + rootfs only)
 in pkgs.stdenv.mkDerivation {
   pname = "tdx-vm-artifacts";
   version = "1.0.0";
@@ -709,21 +710,24 @@ in pkgs.stdenv.mkDerivation {
   buildCommand = ''
     mkdir -p $out
     
-    # Copy 2 core artifacts
+    # Copy 3 core artifacts
     cp ${minimalKernel}/vmlinux $out/vmlinux
     cp ${minimalFilesystem} $out/rootfs.img
+    cp ${rustToolchain} $out/rust-toolchain.img
     
     echo ""
     echo "🎉 TDX VM ARTIFACTS 🎉"
     echo ""
     echo "📦 vmlinux: $(numfmt --to=iec $(wc -c < $out/vmlinux))"
     echo "📦 rootfs.img: $(numfmt --to=iec $(wc -c < $out/rootfs.img))"
-    echo "📦 Total: $(numfmt --to=iec $(($(wc -c < $out/vmlinux) + $(wc -c < $out/rootfs.img))))"
+    echo "📦 rust-toolchain.img: $(numfmt --to=iec $(wc -c < $out/rust-toolchain.img))"
+    echo "📦 Total: $(numfmt --to=iec $(($(wc -c < $out/vmlinux) + $(wc -c < $out/rootfs.img) + $(wc -c < $out/rust-toolchain.img))))"
     echo ""
     echo "✅ Static kernel (vmlinux)"
     echo "✅ Pure static userspace (rootfs.img)"
+    echo "✅ Rust toolchain filesystem (rust-toolchain.img)"
     echo ""
-    echo "🚀 Boot with: vmlinux + rootfs.img"
+    echo "🚀 Boot with: vmlinux + rootfs.img + rust-toolchain.img"
     echo "🔌 SSH: root@<ip> (empty password - just press Enter)"
   '';
   

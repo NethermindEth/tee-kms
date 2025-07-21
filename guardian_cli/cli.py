@@ -59,7 +59,7 @@ def ssh(command):
     # ruff: noqa: E402
     from .utils import remote_execute, TeeLogger
     from .textual_display import launch_tui
-    from .vm import is_vm_running_and_ready, sync_code_to_host, ensure_test_vm
+    from .vm import is_vm_running_and_ready
 
     config = load_config()
     workspace = config["paths"]["workspace"]
@@ -128,6 +128,7 @@ def ssh(command):
 
         try:
             from .utils import remote_interactive_ssh
+
             result = remote_interactive_ssh(config)
             if result.returncode != 0:
                 click.echo(f"❌ SSH session failed")

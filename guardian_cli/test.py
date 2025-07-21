@@ -1,9 +1,7 @@
 import click
-import os
-from .utils import load_config
-from .utils import remote_execute, TeeLogger
+from .utils import remote_execute, TeeLogger, load_config, sync_current_state
 from .textual_display import launch_tui
-from .vm import sync_current_state, ensure_test_vm, sync_code_to_vm, cleanup_vm_resources
+from .vm import ensure_test_vm, cleanup_vm_resources
 from .network import setup_host_networking
 
 
@@ -55,19 +53,14 @@ def unit():
             cd {workspace}/test-vm-instance &&
             echo "🦀 Running Rust unit tests in TDX VM..." &&
             ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@172.16.0.2 "
-                export PATH='/opt/rust/bin:/bin:/sbin:/usr/bin:/usr/sbin' &&
-                export LD_LIBRARY_PATH='/opt/rust/lib:/opt/rust/lib64' &&
-                export CARGO_HOME='/tmp/cargo-home' &&
-                export RUSTUP_HOME='/tmp/rustup-home' &&
-                export CARGO_TARGET_DIR='/tmp/target' &&
-                cd /workspace &&
-                echo '🔧 Verifying Rust toolchain...' &&
-                rustc --version &&
-                cargo --version &&
-                echo '🔨 Building tests...' &&
-                cargo build --tests &&
-                echo '🧪 Running unit tests...' &&
-                cargo test --lib --bins
+cd /workspace &&
+echo '🔧 Verifying Rust toolchain...' &&
+PATH='/opt/rust/bin:\$PATH' LD_LIBRARY_PATH='/opt/rust/lib:/opt/rust/lib64:\$LD_LIBRARY_PATH' rustc --version &&
+PATH='/opt/rust/bin:\$PATH' LD_LIBRARY_PATH='/opt/rust/lib:/opt/rust/lib64:\$LD_LIBRARY_PATH' cargo --version &&
+echo '🔨 Building tests...' &&
+PATH='/opt/rust/bin:\$PATH' LD_LIBRARY_PATH='/opt/rust/lib:/opt/rust/lib64:\$LD_LIBRARY_PATH' cargo build --tests &&
+echo '🧪 Running unit tests...' &&
+PATH='/opt/rust/bin:\$PATH' LD_LIBRARY_PATH='/opt/rust/lib:/opt/rust/lib64:\$LD_LIBRARY_PATH' cargo test --lib --bins
             "
             """
 
@@ -136,10 +129,8 @@ def integration():
                         display.add_output(line)
                 display.clear_current_step()
                 display.add_output("✓ Integration tests completed successfully", important=True)
-                display.add_output(f"📝 Full log saved to: {log_file_path}", important=True)
             except Exception as e:
                 display.add_output(f"❌ Integration tests failed: {e}", important=True)
-                display.add_output(f"📝 Full log saved to: {log_file_path}", important=True)
                 display.clear_current_step()
 
         with display.live_display() as execute_work:
