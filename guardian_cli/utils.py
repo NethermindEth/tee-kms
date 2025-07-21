@@ -122,6 +122,45 @@ def _stream_command(ssh_args, timeout):
     return process.wait(timeout=timeout)
 
 
+def remote_interactive_ssh(config: dict, target_command: str = None):
+    """Interactive SSH - direct connection to VM through ProxyCommand"""
+    remote = config["remote"]
+    host = remote["host"]
+    user = remote["username"]
+    port = remote.get("port", 22)
+    ssh_key = remote["ssh_key"]
+    
+    # Build SSH command with ProxyCommand to tunnel through remote host
+    ssh_args = [
+        'ssh',
+        '-o', 'StrictHostKeyChecking=no',
+        '-o', 'UserKnownHostsFile=/dev/null',
+        '-o', 'ConnectTimeout=10',
+        '-o', 'PubkeyAuthentication=no',  # VM disables pubkey auth
+        '-o', 'PasswordAuthentication=yes',  # VM uses password auth
+        '-o', 'PreferredAuthentications=password',  # Force password auth
+    ]
+    
+    # Request TTY for interactive sessions
+    if not target_command:
+        ssh_args.extend(['-t'])
+    
+    # Add ProxyCommand to tunnel through remote host
+    proxy_cmd = f"ssh -i {ssh_key} -o StrictHostKeyChecking=accept-new -W %h:%p {user}@{host}"
+    if port != 22:
+        proxy_cmd = f"ssh -i {ssh_key} -p {port} -o StrictHostKeyChecking=accept-new -W %h:%p {user}@{host}"
+    
+    ssh_args.extend(['-o', f'ProxyCommand={proxy_cmd}'])
+    
+    if target_command:
+        ssh_args.extend(['root@172.16.0.2', target_command])
+    else:
+        # Direct interactive session to VM
+        ssh_args.append('root@172.16.0.2')
+    
+    return subprocess.run(ssh_args)
+
+
 def format_table(rows, headers=None):
     if not rows:
         return ""

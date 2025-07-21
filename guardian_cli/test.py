@@ -20,7 +20,7 @@ def unit():
     workspace = config["paths"]["workspace"]
 
     logger = TeeLogger("logs/guardian_test_unit.log")
-    
+
     try:
         display = launch_tui(logger, "guardian test unit")
 
@@ -48,16 +48,22 @@ def unit():
                 display.add_output("❌ Failed to setup test VM", important=True)
                 return False
 
-            if not sync_code_to_vm(display):
-                display.add_output("❌ Failed to sync code to VM", important=True)
-                return False
+            display.add_output("✅ Code available at /workspace in VM", important=True)
 
             display.set_current_step("unit_tests", "Running Rust unit tests in TDX VM")
             test_cmd = f"""
             cd {workspace}/test-vm-instance &&
             echo "🦀 Running Rust unit tests in TDX VM..." &&
             ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@172.16.0.2 "
+                export PATH='/opt/rust/bin:/bin:/sbin:/usr/bin:/usr/sbin' &&
+                export LD_LIBRARY_PATH='/opt/rust/lib:/opt/rust/lib64' &&
+                export CARGO_HOME='/tmp/cargo-home' &&
+                export RUSTUP_HOME='/tmp/rustup-home' &&
+                export CARGO_TARGET_DIR='/tmp/target' &&
                 cd /workspace &&
+                echo '🔧 Verifying Rust toolchain...' &&
+                rustc --version &&
+                cargo --version &&
                 echo '🔨 Building tests...' &&
                 cargo build --tests &&
                 echo '🧪 Running unit tests...' &&
@@ -73,11 +79,9 @@ def unit():
                         display.add_output(line)
                 display.clear_current_step()
                 display.add_output("✅ Unit tests completed successfully", important=True)
-                display.add_output(f"📝 Full log saved to: {log_file_path}", important=True)
                 return True
             except Exception as e:
                 display.add_output(f"❌ Unit tests failed: {e}", important=True)
-                display.add_output(f"📝 Full log saved to: {log_file_path}", important=True)
                 display.clear_current_step()
                 return False
 
@@ -87,7 +91,7 @@ def unit():
 
         if not result:
             click.echo("❌ Failed to setup test VM. Cannot run unit tests.")
-    
+
     finally:
         logger.close()
 
@@ -99,7 +103,7 @@ def integration():
     workspace = config["paths"]["workspace"]
 
     logger = TeeLogger("logs/guardian_test_integration.log")
-    
+
     try:
         display = launch_tui(logger, "guardian test integration")
 
@@ -140,6 +144,6 @@ def integration():
 
         with display.live_display() as execute_work:
             execute_work(work_function)
-    
+
     finally:
         logger.close()

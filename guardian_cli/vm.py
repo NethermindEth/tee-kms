@@ -25,7 +25,7 @@ def vm():
 def list():
     """List all running Firecracker VMs"""
     from .utils import format_table
-    
+
     config = load_config()
     workspace = config["paths"]["workspace"]
 
@@ -50,10 +50,12 @@ def list():
     try:
         result = remote_execute(config, check_cmd)
         if result.stdout.strip():
-            table_rows = [line.split('|')[:3] if '|' in line else [line, "", ""] for line in result.stdout.strip().split('\n')]
+            table_rows = [
+                line.split("|")[:3] if "|" in line else [line, "", ""] for line in result.stdout.strip().split("\n")
+            ]
             headers = ["🖥️ VM Name", "Status", "Details"]
             click.echo(format_table(table_rows, headers))
-        
+
         if result.stderr and "pgrep" not in result.stderr and "ps" not in result.stderr:
             click.echo(f"⚠️  {result.stderr}")
         if result.returncode != 0:
@@ -119,7 +121,9 @@ def sync_current_state(display=None):
 
                 if display:
                     display.add_output("📦 Creating git bundle...")
-                result = subprocess.run(["git", "bundle", "create", bundle_path, "HEAD", "refs/stash"], capture_output=True, text=True)
+                result = subprocess.run(
+                    ["git", "bundle", "create", bundle_path, "HEAD", "refs/stash"], capture_output=True, text=True
+                )
 
                 if display:
                     display.add_output("🔄 Restoring working tree...")
@@ -127,7 +131,9 @@ def sync_current_state(display=None):
             else:
                 if display:
                     display.add_output("📦 Creating git bundle...")
-                result = subprocess.run(["git", "bundle", "create", bundle_path, "HEAD"], capture_output=True, text=True)
+                result = subprocess.run(
+                    ["git", "bundle", "create", bundle_path, "HEAD"], capture_output=True, text=True
+                )
 
             if result.returncode != 0:
                 if display:
@@ -168,7 +174,7 @@ def sync_current_state(display=None):
                 if display:
                     display.add_output("🔀 Applying changes...")
                 apply_cmd = f"""cd {workspace} &&
-                    git fetch /tmp/sync.bundle HEAD:temp refs/stash:refs/stash &&
+                    git fetch --force /tmp/sync.bundle HEAD:temp refs/stash:refs/stash &&
                     git reset --hard temp &&
                     git diff refs/stash^1 refs/stash | git apply --whitespace=fix &&
                     rm /tmp/sync.bundle"""
@@ -176,16 +182,17 @@ def sync_current_state(display=None):
                 if display:
                     display.add_output("🔀 Applying changes...")
                 apply_cmd = f"""cd {workspace} &&
-                    git fetch /tmp/sync.bundle &&
+                    git fetch --force /tmp/sync.bundle &&
                     git reset --hard FETCH_HEAD &&
                     rm /tmp/sync.bundle"""
 
             result = remote_execute(config, apply_cmd)
-            if result.stderr and "error" in result.stderr.lower():
+            if result.returncode != 0:
+                error_msg = result.stderr or result.stdout or "Unknown error"
                 if display:
-                    display.add_output(f"❌ Apply failed: {result.stderr}", important=True)
+                    display.add_output(f"❌ Apply failed: {error_msg}", important=True)
                 else:
-                    click.echo(f"❌ Apply failed: {result.stderr}")
+                    click.echo(f"❌ Apply failed: {error_msg}")
                 return False
 
             if display:
@@ -262,6 +269,14 @@ def ensure_test_vm(display=None):
     except Exception as e:
         if display:
             display.add_output(f"❌ Failed to build test VM: {e}", important=True)
+            display.clear_current_step()
+        return False
+
+    # Create code volume
+    if display:
+        display.set_current_step("volume", "Creating code volume")
+    if not create_code_volume(workspace, display):
+        if display:
             display.clear_current_step()
         return False
 
@@ -398,28 +413,36 @@ def start_firecracker_vm_remote(workspace_dir, display):
 
     try:
         remote_execute(config, f'cd {vm_dir} && echo "$(date): Starting Firecracker VM..." > vm.log')
-        remote_execute(config, 'rm -f /tmp/firecracker-*.socket')
-        
-        timestamp_result = remote_execute(config, 'date +%s%N | cut -b1-13')
+        remote_execute(config, "rm -f /tmp/firecracker-*.socket")
+
+        timestamp_result = remote_execute(config, "date +%s%N | cut -b1-13")
         timestamp = timestamp_result.stdout.strip()
         socket_path = f"/tmp/firecracker-{timestamp}.socket"
-        
-        remote_execute(config, f'cd {vm_dir} && (firecracker --api-sock {socket_path} >> vm.log 2>&1 &) && sleep 0.1', timeout=5)
+
+        remote_execute(
+            config, f"cd {vm_dir} && (firecracker --api-sock {socket_path} >> vm.log 2>&1 &) && sleep 0.1", timeout=5
+        )
         time.sleep(0.5)
-        
+
         pid_result = remote_execute(config, f'pgrep -f "firecracker --api-sock {socket_path}"')
         firecracker_pid = pid_result.stdout.strip()
-        
+
         if not firecracker_pid:
             raise Exception("Failed to start Firecracker process")
-        
-        remote_execute(config, f'cd {vm_dir} && echo "$(date): Started Firecracker PID {firecracker_pid} with socket {socket_path}" >> vm.log')
+
+        remote_execute(
+            config,
+            f'cd {vm_dir} && echo "$(date): Started Firecracker PID {firecracker_pid} with socket {socket_path}" >> vm.log',
+        )
 
         display.add_output("⏳ Waiting for API socket...")
-        
+
         for i in range(50):
             try:
-                result = remote_execute(config, f'timeout 2 curl -s --unix-socket {socket_path} http://localhost/ >/dev/null 2>&1 && echo "ready"')
+                result = remote_execute(
+                    config,
+                    f'timeout 2 curl -s --unix-socket {socket_path} http://localhost/ >/dev/null 2>&1 && echo "ready"',
+                )
                 if "ready" in result.stdout:
                     break
             except:
@@ -431,39 +454,62 @@ def start_firecracker_vm_remote(workspace_dir, display):
             raise Exception("API socket timeout")
 
         display.add_output("⚙️ Configuring boot source...")
-        
-        call_firecracker_api(config, socket_path, "boot-source", {
-            "kernel_image_path": f"{vm_dir}/vmlinux",
-            "initrd_path": f"{vm_dir}/rootfs.img",
-            "boot_args": "console=ttyS0 reboot=k panic=1 pci=off rdinit=/init ip=172.16.0.2::172.16.0.1:255.255.255.252::eth0:off",
-        }, vm_dir)
-        
+
+        call_firecracker_api(
+            config,
+            socket_path,
+            "boot-source",
+            {
+                "kernel_image_path": f"{vm_dir}/vmlinux",
+                "initrd_path": f"{vm_dir}/rootfs.img",
+                "boot_args": "console=ttyS0 reboot=k panic=1 pci=off rdinit=/init ip=172.16.0.2::172.16.0.1:255.255.255.252::eth0:off",
+            },
+            vm_dir,
+        )
+
         display.add_output("⚙️ Configuring machine (2GB/2vCPU)...")
-        
+
         call_firecracker_api(config, socket_path, "machine-config", {"vcpu_count": 2, "mem_size_mib": 2048}, vm_dir)
-        
+
         display.add_output("⚙️ Configuring network interface...")
-        
-        call_firecracker_api(config, socket_path, "network-interfaces/eth0", {
-            "iface_id": "eth0", "guest_mac": "06:00:AC:10:00:02", "host_dev_name": "tap0"
-        }, vm_dir)
+
+        call_firecracker_api(
+            config,
+            socket_path,
+            "network-interfaces/eth0",
+            {"iface_id": "eth0", "guest_mac": "06:00:AC:10:00:02", "host_dev_name": "tap0"},
+            vm_dir,
+        )
+
+        display.add_output("💾 Mounting code drive...")
+        mount_code_drive(socket_path, workspace_dir, vm_dir)
+        display.add_output("✅ Code drive mounted as /dev/vdb")
+
+        display.add_output("🦀 Mounting Rust toolchain drive...")
+        mount_rust_toolchain(socket_path, workspace_dir, vm_dir)
+        display.add_output("✅ Rust toolchain mounted as /dev/vdc")
 
         display.add_output("🚀 Starting VM...")
-        
+
         time.sleep(0.015)
         call_firecracker_api(config, socket_path, "actions", {"action_type": "InstanceStart"}, vm_dir)
-        
+
         # Brief delay after InstanceStart before proceeding (Firecracker recommendation)
         time.sleep(0.1)
 
         remote_execute(config, f"cd {vm_dir} && echo {firecracker_pid} > vm.pid")
-        remote_execute(config, 
-            f'cd {vm_dir} && echo "$(date): ✅ Firecracker VM started (PID: {firecracker_pid})" >> vm.log'
+        remote_execute(
+            config, f'cd {vm_dir} && echo "$(date): ✅ Firecracker VM started (PID: {firecracker_pid})" >> vm.log'
         )
 
         display.add_output(f"✅ Firecracker VM started (PID: {firecracker_pid})")
         display.add_output("🌐 Guest IP: 172.16.0.2")
         display.add_output("🔑 SSH: root@172.16.0.2")
+
+        # Mount code volume inside VM after it boots
+        display.add_output("📁 Mounting code volume in VM...")
+        if not mount_in_vm(workspace_dir, display):
+            return False
 
         return True
 
@@ -477,40 +523,106 @@ def start_firecracker_vm_remote(workspace_dir, display):
         return False
 
 
-def sync_code_to_vm(display=None):
-    """Sync code from host workspace to running VM"""
+def create_code_volume(workspace, display):
+    """Bundle code into ext4 volume - super simple"""
     config = load_config()
-    workspace = config["paths"]["workspace"]
 
-    sync_cmd = f"""
-        cd {workspace}/test-vm-instance &&
-        rsync -avz --delete \
-            --exclude target/ \
-            --exclude .git/ \
-            --exclude test-vm/ \
-            --exclude test-vm-instance/ \
-            -e "ssh -o StrictHostKeyChecking=no" \
-            {workspace}/ root@172.16.0.2:/workspace/
-        """
+    cmd = f"""
+    cd {workspace} &&
+    rm -f code.ext4 &&
+    SIZE=$(du -sm . --exclude=target --exclude=.git --exclude=test-vm --exclude=test-vm-instance | cut -f1) &&
+    dd if=/dev/zero of=code.ext4 bs=1M count=$((SIZE + 100)) &&
+    mkfs.ext4 -F code.ext4 &&
+    mkdir -p /tmp/mount && sudo mount code.ext4 /tmp/mount &&
+    sudo cp -r . /tmp/mount/ --exclude=.git --exclude=code.ext4 --exclude=test-vm --exclude=test-vm-instance &&
+    sudo umount /tmp/mount && rmdir /tmp/mount
+    """
 
-    if display:
-        display.set_current_step("sync_vm", "Syncing code to test VM")
     try:
-        result = remote_execute(config, sync_cmd.strip())
-        if result.stderr and "error" in result.stderr.lower():
-            if display:
-                display.add_output(f"❌ Failed to sync to test VM: {result.stderr}", important=True)
-                display.clear_current_step()
-            return False
-        if display:
-            display.add_output("✅ Code synced to test VM", important=True)
-            display.clear_current_step()
+        for line in remote_execute(config, cmd.strip(), streaming=True):
+            if line is None:
+                display.send_heartbeat()
+            else:
+                display.add_output(line)
+        display.add_output("✅ Code volume created")
         return True
     except Exception as e:
-        if display:
-            display.add_output(f"❌ Test VM sync failed: {e}", important=True)
-            display.clear_current_step()
+        display.add_output(f"❌ Failed to create code volume: {e}", important=True)
         return False
+
+
+def mount_code_drive(socket_path, workspace, vm_dir):
+    """Mount ext4 as drive in Firecracker VM"""
+    config = load_config()
+
+    call_firecracker_api(
+        config,
+        socket_path,
+        "drives/code",
+        {
+            "drive_id": "code",
+            "path_on_host": f"{workspace}/code.ext4",
+            "is_root_device": False,
+            "is_read_only": False,
+            "io_engine": "Sync",
+        },
+        vm_dir,
+    )
+
+    return True
+
+
+def mount_rust_toolchain(socket_path, workspace, vm_dir):
+    """Mount rust-toolchain.img as drive in Firecracker VM"""
+    config = load_config()
+
+    call_firecracker_api(
+        config,
+        socket_path,
+        "drives/rust",
+        {
+            "drive_id": "rust",
+            "path_on_host": f"{workspace}/test-vm/rust-toolchain.img",
+            "is_root_device": False,
+            "is_read_only": True,  # Read-only mount
+            "io_engine": "Sync",
+        },
+        vm_dir,
+    )
+
+    return True
+
+
+def mount_in_vm(workspace, display):
+    """Mount both code and Rust toolchain drives inside the VM"""
+    config = load_config()
+
+    cmd = f"""
+    cd {workspace}/test-vm-instance &&
+    ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@172.16.0.2 "
+        mkdir -p /workspace /opt/rust &&
+        mount /dev/vdb /workspace &&
+        mount -o ro /dev/vdc /opt/rust &&
+        echo 'Code mounted at /workspace' &&
+        echo 'Rust toolchain mounted at /opt/rust'
+    "
+    """
+
+    try:
+        remote_execute(config, cmd.strip())
+        display.add_output("✅ Code mounted at /workspace")
+        display.add_output("✅ Rust toolchain mounted at /opt/rust")
+        return True
+    except Exception as e:
+        display.add_output(f"❌ Failed to mount in VM: {e}", important=True)
+        return False
+
+
+def sync_code_to_vm(display=None):
+    """Legacy function - now handled by volume mounting"""
+    if display:
+        display.add_output("✅ Code available via mounted volume", important=True)
+    return True
 
 
 def sync_and_ensure_test_vm(logger=None):
@@ -760,24 +872,29 @@ def diagnose():
     """Diagnostic for Firecracker issues"""
     config = load_config()
     workspace = config["paths"]["workspace"]
-    
+
     click.echo("🔍 FIRECRACKER DIAGNOSTIC")
-    
+
     # Process status
     try:
-        result = remote_execute(config, """
+        result = remote_execute(
+            config,
+            """
         pgrep -f firecracker >/dev/null && echo "✅ Firecracker running" || echo "❌ No Firecracker processes"
         for pid in $(pgrep -f firecracker 2>/dev/null); do
             echo "PID $pid: $(ps -o pid,rss,etime,cmd -p $pid --no-headers)"
         done
-        """)
+        """,
+        )
         click.echo(result.stdout)
     except Exception as e:
         click.echo(f"❌ Process check failed: {e}")
-    
+
     # Socket connectivity
     try:
-        result = remote_execute(config, """
+        result = remote_execute(
+            config,
+            """
         for socket in /tmp/firecracker-*.socket; do
             if [ -S "$socket" ]; then
                 if timeout 2 curl -s --unix-socket "$socket" http://localhost/ >/dev/null 2>&1; then
@@ -787,27 +904,34 @@ def diagnose():
                 fi
             fi
         done
-        """)
+        """,
+        )
         click.echo(result.stdout)
     except Exception as e:
         click.echo(f"❌ Socket test failed: {e}")
-    
+
     # VM status
     try:
-        result = remote_execute(config, f"""
+        result = remote_execute(
+            config,
+            f"""
         cd {workspace}/test-vm-instance 2>/dev/null || {{ echo "❌ No VM instance"; exit 0; }}
         [ -f vm.pid ] && echo "✅ PID file exists" || echo "❌ No PID file"
         [ -f vm.log ] && echo "Last log: $(tail -1 vm.log)" || echo "❌ No log file"
-        """)
+        """,
+        )
         click.echo(result.stdout)
     except Exception as e:
         click.echo(f"❌ VM check failed: {e}")
-    
+
     # Network
     try:
-        result = remote_execute(config, """
+        result = remote_execute(
+            config,
+            """
         ip link show tap0 >/dev/null 2>&1 && echo "✅ tap0 interface exists" || echo "❌ No tap0 interface"
-        """)
+        """,
+        )
         click.echo(result.stdout)
     except Exception as e:
         click.echo(f"❌ Network check failed: {e}")

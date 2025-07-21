@@ -126,19 +126,9 @@ def ssh(command):
                 click.echo("❌ Failed to setup test VM")
                 return
 
-        ssh_cmd = f"ssh -o StrictHostKeyChecking=no root@172.16.0.2"
-
         try:
-            result = subprocess.run(
-                [
-                    "ssh",
-                    "-t",
-                    "-i",
-                    config["remote"]["ssh_key"],
-                    f"{config['remote']['username']}@{config['remote']['host']}",
-                    ssh_cmd,
-                ]
-            )
+            from .utils import remote_interactive_ssh
+            result = remote_interactive_ssh(config)
             if result.returncode != 0:
                 click.echo(f"❌ SSH session failed")
         except Exception as e:

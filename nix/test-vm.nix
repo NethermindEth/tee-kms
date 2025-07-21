@@ -1,4 +1,4 @@
-{ pkgs ? import <nixpkgs> { } }:
+{ pkgs ? import <nixpkgs> { config.allowBroken = true; } }:
 
 let
   # Kernel version
@@ -580,11 +580,8 @@ EOF
             system("ls /sys/class/net/ || echo 'Cannot list interfaces'");
         }
         
-        printf("✅ TDX Static Userspace ready\n");
-        printf("📁 Workspace: /workspace\n");
-        printf("🔌 SSH: Port 22 (root, any public key accepted)\n");
-        printf("🐚 Dropping to BusyBox shell...\n");
-        
+         printf("🔌 SSH: Port 22 (root, any public key accepted)\n");
+         printf("🐚 Dropping to BusyBox shell...\n");        
         // Drop to BusyBox shell
         execl("/bin/sh", "sh", NULL);
         return 0;
@@ -641,6 +638,7 @@ EOF
     cp ${staticOpenSSH}/sbin/sshd-session rootfs/usr/libexec/sshd-session
     cp ${staticOpenSSH}/sbin/sshd-auth rootfs/usr/libexec/sshd-auth
     
+     echo "🚫 Keeping rootfs purely static - no dynamic dependencies"    
     chmod 755 rootfs/bin/busybox rootfs/init rootfs/bin/ssh-keygen rootfs/bin/ssh-agent rootfs/sbin/sshd rootfs/usr/libexec/sshd-session rootfs/usr/libexec/sshd-auth
     
     # Create BusyBox symlinks for common commands
@@ -659,6 +657,11 @@ EOF
     cat > rootfs/etc/group << 'EOF'
 root:x:0:
 nobody:x:65534:
+EOF
+
+    # Create profile to set PATH for all users
+    cat > rootfs/etc/profile << 'EOF'
+export PATH="/bin:/sbin:/usr/bin:/usr/sbin"
 EOF
     
     # Minimal sshd_config optimized for static build - Option 4: Auto-accept any key
@@ -690,7 +693,7 @@ EOF
     echo "📋 SSHD: $(file rootfs/sbin/sshd)"
     echo "📋 SSHD-session: $(file rootfs/usr/libexec/sshd-session)"
     echo "📋 SSHD-auth: $(file rootfs/usr/libexec/sshd-auth)"
-    
+    echo "📋 Static rootfs: No dynamic dependencies"    
     # Create CPIO archive
     cd rootfs
     find . | cpio -o -H newc | gzip -9n > $out
@@ -698,30 +701,27 @@ EOF
     echo "✅ Minimal static filesystem with SSH: $(numfmt --to=iec $(wc -c < $out))"
   '';
 
-# Final assembly
+# Final assembly - 2 artifacts (kernel + rootfs only)
 in pkgs.stdenv.mkDerivation {
-  pname = "minimal-tdx-static-userspace-ssh-working";
+  pname = "tdx-vm-artifacts";
   version = "1.0.0";
   
   buildCommand = ''
     mkdir -p $out
     
+    # Copy 2 core artifacts
     cp ${minimalKernel}/vmlinux $out/vmlinux
     cp ${minimalFilesystem} $out/rootfs.img
     
     echo ""
-    echo "🎉 MINIMAL TDX STATIC USERSPACE WITH SSH - WORKING! 🎉"
+    echo "🎉 TDX VM ARTIFACTS 🎉"
     echo ""
     echo "📦 vmlinux: $(numfmt --to=iec $(wc -c < $out/vmlinux))"
     echo "📦 rootfs.img: $(numfmt --to=iec $(wc -c < $out/rootfs.img))"
     echo "📦 Total: $(numfmt --to=iec $(($(wc -c < $out/vmlinux) + $(wc -c < $out/rootfs.img))))"
     echo ""
-    echo "✅ Truly static OpenSSH (no dynamic deps)"
-    echo "✅ lib64 vs lib path issues FIXED"  
-    echo "✅ Environment variable conflicts FIXED"
-    echo "✅ Using proven Fumiyas approach"
-    echo "✅ PKCS#11 issues eliminated"
-    echo "✅ Ready for production use"
+    echo "✅ Static kernel (vmlinux)"
+    echo "✅ Pure static userspace (rootfs.img)"
     echo ""
     echo "🚀 Boot with: vmlinux + rootfs.img"
     echo "🔌 SSH: root@<ip> (empty password - just press Enter)"
