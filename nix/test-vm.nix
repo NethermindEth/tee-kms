@@ -713,21 +713,21 @@ in pkgs.stdenv.mkDerivation {
     # Copy 3 core artifacts
     cp ${minimalKernel}/vmlinux $out/vmlinux
     cp ${minimalFilesystem} $out/rootfs.img
-    cp ${rustToolchain} $out/rust-toolchain.img
+    cp ${rustToolchain} $out/rust-toolchain.ext4
     
     echo ""
     echo "🎉 TDX VM ARTIFACTS 🎉"
     echo ""
     echo "📦 vmlinux: $(numfmt --to=iec $(wc -c < $out/vmlinux))"
     echo "📦 rootfs.img: $(numfmt --to=iec $(wc -c < $out/rootfs.img))"
-    echo "📦 rust-toolchain.img: $(numfmt --to=iec $(wc -c < $out/rust-toolchain.img))"
-    echo "📦 Total: $(numfmt --to=iec $(($(wc -c < $out/vmlinux) + $(wc -c < $out/rootfs.img) + $(wc -c < $out/rust-toolchain.img))))"
+    echo "📦 rust-toolchain.ext4: $(numfmt --to=iec $(wc -c < $out/rust-toolchain.ext4))"
+    echo "📦 Total: $(numfmt --to=iec $(($(wc -c < $out/vmlinux) + $(wc -c < $out/rootfs.img) + $(wc -c < $out/rust-toolchain.ext4))))"
     echo ""
     echo "✅ Static kernel (vmlinux)"
     echo "✅ Pure static userspace (rootfs.img)"
-    echo "✅ Rust toolchain filesystem (rust-toolchain.img)"
+    echo "✅ Rust toolchain filesystem (rust-toolchain.ext4)"
     echo ""
-    echo "🚀 Boot with: vmlinux + rootfs.img + rust-toolchain.img"
+    echo "🚀 Boot with: vmlinux + rootfs.img + rust-toolchain.ext4"
     echo "🔌 SSH: root@<ip> (empty password - just press Enter)"
   '';
   

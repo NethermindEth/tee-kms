@@ -8,9 +8,8 @@ let
     }
   '';
 
-in pkgs.runCommand "rust-toolchain.img" {
+in pkgs.runCommand "rust-toolchain" {
   buildInputs = with pkgs; [ 
-    genext2fs
     e2fsprogs
     gcc
     glibc
@@ -58,10 +57,7 @@ in pkgs.runCommand "rust-toolchain.img" {
   
   echo "🔨 Creating Rust toolchain filesystem image..."
   # Create ext4 filesystem directly from directory
-  genext2fs -d toolchain -b 153600 -i 38456 $out
-  
-  # Convert to ext4
-  tune2fs -O extents,uninit_bg,dir_index -j $out 2>/dev/null || true
+  mkfs.ext4 -d toolchain -F $out 153600
   
   echo "✅ Rust toolchain filesystem image created: $(du -h $out | cut -f1)"
 ''

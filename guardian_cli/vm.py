@@ -112,9 +112,9 @@ def ensure_test_vm(display=None):
             display.clear_current_step()
         return False
 
-    # Create code volume
+    # Create code image
     if display:
-        display.set_current_step("volume", "Creating code volume")
+        display.set_current_step("volume", "Creating code image")
     if not create_code_volume(workspace, display):
         if display:
             display.clear_current_step()
@@ -143,15 +143,15 @@ def ensure_test_vm(display=None):
         
         # Copy all VM artifacts from single Nix build
         echo "📁 Setting up VM files from Nix store..."
-        rm -f vmlinux rootfs.img rust-toolchain.img 2>/dev/null || true &&
+        rm -f vmlinux rootfs.img rust-toolchain.ext4 2>/dev/null || true &&
         
         # Copy all 3 artifacts from the unified build
         cp -L ../test-vm/vmlinux . && echo "✅ Copied vmlinux" &&
         cp -L ../test-vm/rootfs.img . && echo "✅ Copied rootfs.img" &&
-        cp -L ../test-vm/rust-toolchain.img . && echo "✅ Copied rust-toolchain.img" &&
+        cp -L ../test-vm/rust-toolchain.ext4 . && echo "✅ Copied rust-toolchain.ext4" &&
         
         # Set permissions
-        chmod 644 vmlinux rootfs.img rust-toolchain.img &&
+        chmod 644 vmlinux rootfs.img rust-toolchain.ext4 &&
         
         # Kill existing VM if running
         if [ -f vm.pid ] && kill -0 $(cat vm.pid) 2>/dev/null; then
@@ -313,11 +313,36 @@ def start_firecracker_vm_remote(workspace_dir, display):
         )
 
         display.add_output("💾 Mounting code drive...")
-        mount_code_drive(socket_path, workspace_dir, vm_dir)
+        call_firecracker_api(
+            config,
+            socket_path,
+            "drives/code",
+            {
+                "drive_id": "code",
+                "path_on_host": f"{vm_dir}/code.ext4",
+                "is_root_device": False,
+                "is_read_only": False,
+                "io_engine": "Sync",
+            },
+            vm_dir,
+        )
         display.add_output("✅ Code drive mounted as /dev/vdb")
 
         display.add_output("🦀 Mounting Rust toolchain drive...")
-        mount_rust_toolchain(socket_path, workspace_dir, vm_dir)
+        call_firecracker_api(
+            config,
+            socket_path,
+            "drives/rust",
+            {
+                "drive_id": "rust",
+                "path_on_host": f"{vm_dir}/rust-toolchain.ext4",
+                "is_root_device": False,
+                "is_read_only": True,  # Read-only mount
+                "io_engine": "Sync",
+            },
+            vm_dir,
+        )
+
         display.add_output("✅ Rust toolchain mounted as /dev/vdc")
 
         display.add_output("🚀 Starting VM...")
@@ -337,10 +362,8 @@ def start_firecracker_vm_remote(workspace_dir, display):
         display.add_output("🌐 Guest IP: 172.16.0.2")
         display.add_output("🔑 SSH: root@172.16.0.2")
 
-        # Mount code volume inside VM after it boots
-        display.add_output("📁 Mounting code volume in VM...")
-        if not mount_in_vm(workspace_dir, display):
-            return False
+        # Code volume will be auto-mounted by VM init script
+        display.add_output("📁 Code volume ready for VM auto-mount")
 
         return True
 
@@ -355,20 +378,14 @@ def start_firecracker_vm_remote(workspace_dir, display):
 
 
 def create_code_volume(workspace, display):
-    """Bundle code into ext4 volume - super simple"""
+    """Create code.ext4 using mke2fs directly from workspace"""
     config = load_config()
 
     cmd = f"""
     cd {workspace} &&
-    rm -f code.ext4 &&
-    SIZE=$(du -sm . --exclude=target --exclude=.git --exclude=test-vm --exclude=test-vm-instance | cut -f1) &&
-    dd if=/dev/zero of=code.ext4 bs=1M count=$((SIZE + 100)) &&
-    mkfs.ext4 -F code.ext4 &&
-    MOUNT_DIR=$(mktemp -d) &&
-    sudo mount code.ext4 "$MOUNT_DIR" &&
-    sudo cp -r crates $MOUNT_DIR/ &&
-    sudo cp Cargo.toml $MOUNT_DIR/ &&
-    sudo umount "$MOUNT_DIR"
+    mkdir -p test-vm-instance &&
+    rm -f test-vm-instance/code.ext4 &&
+    mke2fs -d . -t ext4 test-vm-instance/code.ext4 200M
     """
 
     try:
@@ -377,77 +394,10 @@ def create_code_volume(workspace, display):
                 display.send_heartbeat()
             else:
                 display.add_output(line)
-        display.add_output("✅ Code volume created")
+        display.add_output("✅ Code image created at test-vm-instance/code.ext4")
         return True
     except Exception as e:
-        display.add_output(f"❌ Failed to create code volume: {e}", important=True)
-        return False
-
-
-def mount_code_drive(socket_path, workspace, vm_dir):
-    """Mount ext4 as drive in Firecracker VM"""
-    config = load_config()
-
-    call_firecracker_api(
-        config,
-        socket_path,
-        "drives/code",
-        {
-            "drive_id": "code",
-            "path_on_host": f"{workspace}/code.ext4",
-            "is_root_device": False,
-            "is_read_only": False,
-            "io_engine": "Sync",
-        },
-        vm_dir,
-    )
-
-    return True
-
-
-def mount_rust_toolchain(socket_path, workspace, vm_dir):
-    """Mount rust-toolchain.img as drive in Firecracker VM"""
-    config = load_config()
-
-    call_firecracker_api(
-        config,
-        socket_path,
-        "drives/rust",
-        {
-            "drive_id": "rust",
-            "path_on_host": f"{workspace}/test-vm/rust-toolchain.img",
-            "is_root_device": False,
-            "is_read_only": True,  # Read-only mount
-            "io_engine": "Sync",
-        },
-        vm_dir,
-    )
-
-    return True
-
-
-def mount_in_vm(workspace, display):
-    """Mount both code and Rust toolchain drives inside the VM"""
-    config = load_config()
-
-    cmd = f"""
-    cd {workspace}/test-vm-instance &&
-    ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@172.16.0.2 "
-        mkdir -p /workspace /opt/rust &&
-        mount /dev/vdb /workspace &&
-        mount -o ro /dev/vdc /opt/rust &&
-        echo 'Code mounted at /workspace' &&
-        echo 'Rust toolchain mounted at /opt/rust'
-    "
-    """
-
-    try:
-        remote_execute(config, cmd.strip())
-        display.add_output("✅ Code mounted at /workspace")
-        display.add_output("✅ Rust toolchain mounted at /opt/rust")
-        return True
-    except Exception as e:
-        display.add_output(f"❌ Failed to mount in VM: {e}", important=True)
+        display.add_output(f"❌ Failed to create code image: {e}", important=True)
         return False
 
 
