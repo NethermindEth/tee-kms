@@ -72,6 +72,7 @@ let
     CONFIG_TMPFS=y
     CONFIG_BLK_DEV_INITRD=y
     CONFIG_RD_GZIP=y
+    CONFIG_EXT4_FS=y
 
     # TTY support (required for console)
     CONFIG_TTY=y
