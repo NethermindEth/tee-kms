@@ -533,9 +533,17 @@ EOF
         
         // Create required directories
         system("/bin/mkdir -p /workspace");
+        system("/bin/mkdir -p /opt/rust");
         system("/bin/mkdir -p /var/run");
         system("/bin/mkdir -p /var/empty");
         system("/bin/mkdir -p /etc/ssh");
+        
+        // Mount drives
+        printf("📁 Mounting code drive...\n");
+        mount("/dev/vda", "/workspace", "ext4", 0, NULL);
+        
+        printf("🦀 Mounting Rust toolchain...\n");
+        mount("/dev/vdb", "/opt/rust", "ext4", MS_RDONLY, NULL);
         
         // Generate ephemeral host keys
         printf("🔑 Generating ephemeral SSH host keys...\n");

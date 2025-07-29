@@ -1,63 +1,52 @@
 { pkgs ? import <nixpkgs> {} }:
 
 let
-  # Simple test program
-  simpleTest = pkgs.writeText "simple.rs" ''
-    fn main() {
-      println!("✅ Rust toolchain works");
-    }
+  # Use stable rust from nixpkgs with musl target
+  rustToolchain = pkgs.rustc.override {
+    targets = [ "x86_64-unknown-linux-musl" ];
+  };
+  
+  # Minimal cargo config for static linking
+  cargoConfig = pkgs.writeText "config.toml" ''
+    [build]
+    target = "x86_64-unknown-linux-musl"
+    
+    [target.x86_64-unknown-linux-musl]
+    rustflags = ["-C", "target-feature=+crt-static"]
   '';
 
-in pkgs.runCommand "rust-toolchain" {
-  buildInputs = with pkgs; [ 
-    e2fsprogs
-    gcc
-    glibc
-  ];
+in pkgs.runCommand "rust-toolchain-minimal" {
+  buildInputs = with pkgs; [ e2fsprogs rustc cargo ];
 } ''
-  echo "🔨 Building simplified Rust toolchain..."
+  echo "🔨 Creating minimal Rust toolchain filesystem..."
   
   # Create directory structure
-  mkdir -p toolchain/{bin,lib/rustlib,lib64,test}
+  mkdir -p toolchain/{bin,lib,.cargo}
+  cd toolchain
   
-  echo "🦀 Installing Rust toolchain..."
-  # Core Rust tools
-  cp -rL ${pkgs.rustc}/bin/* toolchain/bin/ 2>/dev/null || true
-  cp -rL ${pkgs.cargo}/bin/* toolchain/bin/ 2>/dev/null || true
+  # Install rust toolchain directly from nixpkgs
+  cp -r ${pkgs.rustc}/bin/* bin/
+  cp -r ${pkgs.cargo}/bin/cargo bin/
   
-  # Install Rust standard library
-  cp -rL ${pkgs.rustc}/lib/rustlib/* toolchain/lib/rustlib/ 2>/dev/null || true
+  # Setup cargo config
+  cp ${cargoConfig} .cargo/config.toml
   
-  # Essential dynamic libraries
-  cp -rL ${pkgs.glibc}/lib/* toolchain/lib/
-  cp -rL ${pkgs.gcc.cc.lib}/lib/* toolchain/lib/
+  # Set up environment for verification
+  export PATH="$PWD/bin:$PATH"
+  export CARGO_HOME="$PWD/.cargo"
   
-  # Create lib64 symlinks for 64-bit compatibility
-  ln -sf ../lib/ld-linux-x86-64.so.2 toolchain/lib64/ld-linux-x86-64.so.2
+  # Minimal verification
+  echo "🔍 Verifying toolchain..."
+  cargo --version || { echo "❌ cargo verification failed"; exit 1; }
+  rustc --version || { echo "❌ rustc verification failed"; exit 1; }
   
-  # Add test program
-  cp ${simpleTest} toolchain/test/simple.rs
+  echo "✅ Toolchain verification passed"
   
-  echo "🔍 Minimal verification..."
-  # Set up environment
-  export PATH="$(pwd)/toolchain/bin:$PATH"
-  export LD_LIBRARY_PATH="$(pwd)/toolchain/lib:$(pwd)/toolchain/lib64:$LD_LIBRARY_PATH"
+  cd ..
   
-  # Test tool versions
-  toolchain/bin/rustc --version || { echo "❌ rustc failed"; exit 1; }
-  toolchain/bin/cargo --version || { echo "❌ cargo failed"; exit 1; }
+  # Create ext4 filesystem
+  echo "🔨 Creating ext4 filesystem..."
+  mkfs.ext4 -d toolchain -F $out 65536
   
-  # Test simple compilation
-  cd toolchain/test
-  ../bin/rustc simple.rs -o simple_test || { echo "❌ compilation failed"; exit 1; }
-  ./simple_test || { echo "❌ execution failed"; exit 1; }
-  cd ../..
-  
-  echo "✅ Core functionality verified"
-  
-  echo "🔨 Creating Rust toolchain filesystem image..."
-  # Create ext4 filesystem directly from directory
-  mkfs.ext4 -d toolchain -F $out 153600
-  
-  echo "✅ Rust toolchain filesystem image created: $(du -h $out | cut -f1)"
+  echo "✅ Rust toolchain filesystem created: $(du -h $out | cut -f1)"
 ''

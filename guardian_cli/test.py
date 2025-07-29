@@ -55,12 +55,11 @@ def unit():
             ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@172.16.0.2 "
 cd /workspace &&
 echo '🔧 Verifying Rust toolchain...' &&
-PATH='/opt/rust/bin:\$PATH' LD_LIBRARY_PATH='/opt/rust/lib:/opt/rust/lib64:\$LD_LIBRARY_PATH' rustc --version &&
-PATH='/opt/rust/bin:\$PATH' LD_LIBRARY_PATH='/opt/rust/lib:/opt/rust/lib64:\$LD_LIBRARY_PATH' cargo --version &&
+PATH='/opt/rust/cargo/bin:\$PATH'  cargo --version &&
 echo '🔨 Building tests...' &&
-PATH='/opt/rust/bin:\$PATH' LD_LIBRARY_PATH='/opt/rust/lib:/opt/rust/lib64:\$LD_LIBRARY_PATH' cargo build --tests &&
+PATH='/opt/rust/cargo/bin:\$PATH'  cargo build --tests &&
 echo '🧪 Running unit tests...' &&
-PATH='/opt/rust/bin:\$PATH' LD_LIBRARY_PATH='/opt/rust/lib:/opt/rust/lib64:\$LD_LIBRARY_PATH' cargo test --lib --bins
+PATH='/opt/rust/cargo/bin:\$PATH'  cargo test --lib --bins
             "
             """
 

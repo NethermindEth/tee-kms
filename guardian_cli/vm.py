@@ -81,43 +81,38 @@ def is_vm_running_and_ready():
         return False
 
 
+def build_vm(vm_nix_file_path: str, display) -> bool:
+    config = load_config()
+    display.set_current_step("build", f"Building VM: {vm_nix_file_path}")
+    build_cmd = f"""
+        cd {config["paths"]["workspace"]} &&
+        /nix/var/nix/profiles/default/bin/nix-build {vm_nix_file_path} -o test-vm 2>&1 | sed 's|^|[dim]|' | sed 's|$|[/dim]|' &&
+    """
+    try:
+        for line in remote_execute(config, build_cmd.strip(), streaming=True):
+            if line is None:  # Heartbeat signal
+                display.send_heartbeat()
+            else:
+                display.add_output(line)
+        display.add_output("✅ VM built successfully")
+        display.clear_current_step()
+        return True
+    except Exception as e:
+        display.add_output(f"❌ Failed to build VM: {e}", important=True)
+        display.clear_current_step()
+        return False
+
+
 def ensure_test_vm(display=None):
     """Ensure test VM is built and running (idempotent)"""
     config = load_config()
     workspace = config["paths"]["workspace"]
 
-    # Build VM artifacts (all 3 in one build)
-    build_cmd = f"""
-        cd {workspace} &&
-        echo "🔨 Building TDX test VM with all artifacts..." &&
-        /nix/var/nix/profiles/default/bin/nix-build nix/test-vm.nix -o test-vm 2>&1 | sed 's|^|[dim]|' | sed 's|$|[/dim]|' &&
-        echo "✅ VM artifacts built: $(readlink test-vm)"
-        """
-
-    if display:
-        display.set_current_step("build", "Building TDX test VM")
-    try:
-        for line in remote_execute(config, build_cmd.strip(), streaming=True):
-            if line is None:  # Heartbeat signal
-                if display:
-                    display.send_heartbeat()
-            else:
-                if display:
-                    display.add_output(line)
-        if display:
-            display.add_output("✅ VM built successfully", important=True)
-    except Exception as e:
-        if display:
-            display.add_output(f"❌ Failed to build test VM: {e}", important=True)
-            display.clear_current_step()
+    if not build_vm("nix/test-vm.nix", display):
         return False
 
     # Create code image
-    if display:
-        display.set_current_step("volume", "Creating code image")
     if not create_code_volume(workspace, display):
-        if display:
-            display.clear_current_step()
         return False
 
     # Verify network is ready
@@ -392,6 +387,7 @@ def start_firecracker_vm_remote(workspace_dir, display):
 def create_code_volume(workspace, display):
     """Create code.ext4 using mke2fs directly from workspace"""
     config = load_config()
+    display.set_current_step("code-image", "Creating code image")
 
     cmd = f"""
     cd {workspace} &&
@@ -410,9 +406,11 @@ def create_code_volume(workspace, display):
             else:
                 display.add_output(line)
         display.add_output("✅ Code image created at test-vm-instance/code.ext4")
+        display.clear_current_step()
         return True
     except Exception as e:
         display.add_output(f"❌ Failed to create code image: {e}", important=True)
+        display.clear_current_step()
         return False
 
 
@@ -477,7 +475,7 @@ def status():
 
     # Firecracker API and drives
     show_firecracker_status(config, vm_dir)
-    
+
     # VM logs (last 20 lines, unfiltered)
     show_vm_logs(config, vm_dir)
 
@@ -485,7 +483,7 @@ def status():
 def show_firecracker_status(config, vm_dir):
     """Show Firecracker API status and configured drives"""
     click.echo("\n🔥 Firecracker API:")
-    
+
     # Find socket
     socket_cmd = f"ls /tmp/firecracker-*.socket 2>/dev/null | head -1"
     try:
@@ -498,28 +496,29 @@ def show_firecracker_status(config, vm_dir):
     except Exception as e:
         click.echo(f"  ❌ Failed to find socket: {e}")
         return
-    
+
     # Get VM config (includes all drives)
     vm_config = get_firecracker_api(config, socket_path, "vm/config", vm_dir)
     if not vm_config:
         click.echo("  ❌ API not responding")
         return
-    
+
     try:
         import json
+
         config_data = json.loads(vm_config)
         click.echo("  ✅ API responding")
-        
+
         # Show drives from VM config
-        drives = config_data.get('drives', [])
+        drives = config_data.get("drives", [])
         if drives:
             click.echo(f"\n💾 Configured Drives ({len(drives)}):")
             for drive in drives:
-                drive_id = drive.get('drive_id', 'unknown')
-                path = drive.get('path_on_host', 'unknown')
-                is_root = drive.get('is_root_device', False)
-                is_readonly = drive.get('is_read_only', False)
-                
+                drive_id = drive.get("drive_id", "unknown")
+                path = drive.get("path_on_host", "unknown")
+                is_root = drive.get("is_root_device", False)
+                is_readonly = drive.get("is_read_only", False)
+
                 # Get file size
                 size_cmd = f"[ -f '{path}' ] && numfmt --to=iec $(wc -c < '{path}') || echo 'missing'"
                 try:
@@ -527,39 +526,39 @@ def show_firecracker_status(config, vm_dir):
                     size = size_result.stdout.strip()
                 except:
                     size = "unknown"
-                
+
                 flags = []
                 if is_root:
                     flags.append("root")
                 if is_readonly:
                     flags.append("ro")
                 flag_str = f" ({', '.join(flags)})" if flags else ""
-                
+
                 status = "✅" if size != "missing" else "❌"
                 click.echo(f"  {status} {drive_id}: {size}{flag_str}")
                 click.echo(f"     {path}")
         else:
             click.echo("\n💾 No drives configured")
-        
+
         # Show network interfaces from VM config
-        network_interfaces = config_data.get('network-interfaces', [])
+        network_interfaces = config_data.get("network-interfaces", [])
         if network_interfaces:
             click.echo(f"\n🌐 Network Interfaces ({len(network_interfaces)}):")
             for iface in network_interfaces:
-                iface_id = iface.get('iface_id', 'unknown')
-                guest_mac = iface.get('guest_mac', 'unknown')
-                host_dev = iface.get('host_dev_name', 'unknown')
-                
+                iface_id = iface.get("iface_id", "unknown")
+                guest_mac = iface.get("guest_mac", "unknown")
+                host_dev = iface.get("host_dev_name", "unknown")
+
                 click.echo(f"  ✅ {iface_id}: {guest_mac} -> {host_dev}")
-                
+
                 # Show rate limiter if configured
-                rx_limiter = iface.get('rx_rate_limiter')
-                tx_limiter = iface.get('tx_rate_limiter')
+                rx_limiter = iface.get("rx_rate_limiter")
+                tx_limiter = iface.get("tx_rate_limiter")
                 if rx_limiter or tx_limiter:
                     click.echo(f"     Rate limits configured")
         else:
             click.echo("\n🌐 No network interfaces configured")
-            
+
     except Exception as e:
         click.echo(f"  ❌ Failed to parse VM config: {e}")
 
@@ -567,7 +566,7 @@ def show_firecracker_status(config, vm_dir):
 def show_vm_logs(config, vm_dir):
     """Show last 20 lines of VM logs (unfiltered)"""
     click.echo("\n📋 VM Logs (last 20 lines):")
-    
+
     log_cmd = f"""
     cd {vm_dir} 2>/dev/null || exit 1
     if [ -f vm.log ]; then
@@ -576,11 +575,11 @@ def show_vm_logs(config, vm_dir):
         echo "No vm.log file found"
     fi
     """
-    
+
     try:
         result = remote_execute(config, log_cmd)
         if result.stdout.strip():
-            for line in result.stdout.strip().split('\n'):
+            for line in result.stdout.strip().split("\n"):
                 click.echo(f"  {line}")
         else:
             click.echo("  (empty log)")
