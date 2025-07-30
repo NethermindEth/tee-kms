@@ -2,11 +2,11 @@
 
 pkgs.stdenv.mkDerivation rec {
     pname = "rust-standalone";
-    version = "1.75.0";
+    version = "1.88.0";
     
     src = pkgs.fetchurl {
       url = "https://static.rust-lang.org/dist/rust-${version}-x86_64-unknown-linux-gnu.tar.xz";
-      sha256 = "sha256-a/Fm3crVRaomqi0SoYZFTXaXEztSt/u9Jxzj7h7P7cY="; 
+      sha256 = "sha256-e1Q3wdGKF0+q4lOhjqwiwyKI3M/An/eNXumbdGfiG8o="; 
     };
     
     nativeBuildInputs = [ pkgs.e2fsprogs pkgs.glibc pkgs.patchelf pkgs.gcc.cc.lib pkgs.zlib pkgs.bash ];

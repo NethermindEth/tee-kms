@@ -1,7 +1,7 @@
 { pkgs ? import <nixpkgs> { config.allowBroken = true; } }:
 
 let
-  rustToolchain = import ./rust-toolchain.nix { inherit pkgs; };
+  compilerToolchain = import ./compiler-toolchain.nix { inherit pkgs; };
   
   # Kernel version
   kernelVersion = "6.15.4";
@@ -517,9 +517,11 @@ EOF
   initProgram = pkgs.writeText "init.c" ''
     #include <sys/mount.h>
     #include <sys/wait.h>
+    #include <sys/time.h>
     #include <unistd.h>
     #include <stdlib.h>
     #include <stdio.h>
+    #include <time.h>
 
     int main() {
         printf("🚀 Minimal TDX Static Userspace starting...\n");
@@ -538,6 +540,29 @@ EOF
         system("/bin/mkdir -p /var/run");
         system("/bin/mkdir -p /var/empty");
         system("/bin/mkdir -p /etc/ssh");
+        
+        // Configure DNS resolution
+        printf("🌐 Configuring DNS resolution...\n");
+        system("/bin/echo 'nameserver 8.8.8.8' > /etc/resolv.conf");
+        system("/bin/echo 'nameserver 1.1.1.1' >> /etc/resolv.conf");
+        
+        // Configure SSL certificates for HTTPS
+        printf("🔒 Configuring SSL certificates...\n");
+        system("/bin/echo 'export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt' >> /etc/profile");
+        system("/bin/echo 'export SSL_CERT_DIR=/etc/ssl/certs' >> /etc/profile");
+        system("/bin/echo 'export CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt' >> /etc/profile");
+        
+        // Set system time to current time (approximate)
+        printf("🕐 Setting system time...\n");
+        struct timeval tv;
+        // Set to a reasonable current time (July 2025)
+        tv.tv_sec = 1753920000; // Approximately July 30, 2025
+        tv.tv_usec = 0;
+        if (settimeofday(&tv, NULL) == 0) {
+            printf("✅ System time set successfully\n");
+        } else {
+            printf("⚠️ Failed to set system time, continuing...\n");
+        }
         
         // Mount drives
         printf("📁 Mounting code drive...\n");
@@ -637,7 +662,7 @@ EOF
   } ''
     echo "🏗️ Creating minimal static filesystem with SSH..."
     
-    mkdir -p rootfs/{bin,sbin,usr/libexec,proc,sys,dev,tmp,run,var,workspace,etc/ssh}
+    mkdir -p rootfs/{bin,sbin,usr/libexec,proc,sys,dev,tmp,run,var,workspace,etc/ssh,etc/ssl/certs}
     
     # Copy BusyBox binary
     cp ${myBusybox}/bin/busybox rootfs/bin/busybox
@@ -649,6 +674,10 @@ EOF
     cp ${staticOpenSSH}/sbin/sshd rootfs/sbin/sshd
     cp ${staticOpenSSH}/sbin/sshd-session rootfs/usr/libexec/sshd-session
     cp ${staticOpenSSH}/sbin/sshd-auth rootfs/usr/libexec/sshd-auth
+    
+    # Copy CA certificates for SSL verification
+    echo "🔒 Adding CA certificates for SSL verification..."
+    cp ${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt rootfs/etc/ssl/certs/ca-certificates.crt
     
      echo "🚫 Keeping rootfs purely static - no dynamic dependencies"    
     chmod 755 rootfs/bin/busybox rootfs/init rootfs/bin/ssh-keygen rootfs/bin/ssh-agent rootfs/sbin/sshd rootfs/usr/libexec/sshd-session rootfs/usr/libexec/sshd-auth
@@ -723,7 +752,7 @@ in pkgs.stdenv.mkDerivation {
     # Copy 3 core artifacts
     cp ${minimalKernel}/vmlinux $out/vmlinux
     cp ${minimalFilesystem} $out/rootfs.img
-    cp ${rustToolchain} $out/rust-toolchain.ext4
+    cp ${compilerToolchain} $out/rust-toolchain.ext4
     
     echo ""
     echo "🎉 TDX VM ARTIFACTS 🎉"
@@ -735,14 +764,14 @@ in pkgs.stdenv.mkDerivation {
     echo ""
     echo "✅ Static kernel (vmlinux)"
     echo "✅ Pure static userspace (rootfs.img)"
-    echo "✅ Rust toolchain filesystem (rust-toolchain.ext4)"
+    echo "✅ Compiler toolchain filesystem (rust-toolchain.ext4)"
     echo ""
-    echo "🚀 Boot with: vmlinux + rootfs.img + rust-toolchain.ext4"
+    echo "🚀 Boot with: vmlinux + rootfs.img + compiler-toolchain.ext4"
     echo "🔌 SSH: root@<ip> (empty password - just press Enter)"
   '';
   
   meta = with pkgs.lib; {
-    description = "Minimal TDX static userspace with working OpenSSH";
+    description = "Minimal TDX static userspace with working OpenSSH and compiler toolchain";
     platforms = platforms.linux;
     license = licenses.mit;
   };
