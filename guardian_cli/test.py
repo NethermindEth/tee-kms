@@ -54,12 +54,13 @@ def unit():
             echo "🦀 Running Rust unit tests in TDX VM..." &&
             ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@172.16.0.2 "
 cd /workspace &&
+export PATH=/opt/rust/bin:$PATH &&
 echo '🔧 Verifying Rust toolchain...' &&
-PATH='/opt/rust/cargo/bin:\$PATH'  cargo --version &&
+/opt/rust/bin/cargo --version &&
 echo '🔨 Building tests...' &&
-PATH='/opt/rust/cargo/bin:\$PATH'  cargo build --tests &&
+/opt/rust/bin/cargo build --tests &&
 echo '🧪 Running unit tests...' &&
-PATH='/opt/rust/cargo/bin:\$PATH'  cargo test --lib --bins
+/opt/rust/bin/cargo test --lib --bins
             "
             """
 

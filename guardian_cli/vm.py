@@ -86,7 +86,7 @@ def build_vm(vm_nix_file_path: str, display) -> bool:
     display.set_current_step("build", f"Building VM: {vm_nix_file_path}")
     build_cmd = f"""
         cd {config["paths"]["workspace"]} &&
-        /nix/var/nix/profiles/default/bin/nix-build {vm_nix_file_path} -o test-vm 2>&1 | sed 's|^|[dim]|' | sed 's|$|[/dim]|' &&
+        /nix/var/nix/profiles/default/bin/nix-build {vm_nix_file_path} -o test-vm 2>&1 | sed 's|^|[dim]|' | sed 's|$|[/dim]|'
     """
     try:
         for line in remote_execute(config, build_cmd.strip(), streaming=True):
