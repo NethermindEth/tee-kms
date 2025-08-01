@@ -1,7 +1,7 @@
 { pkgs ? import <nixpkgs> { config.allowBroken = true; } }:
 
 let
-  compilerToolchain = import ./compiler-toolchain.nix { inherit pkgs; };
+  cargoToolchain = import ./cargo-toolchain.nix { inherit pkgs; };
   
   # Kernel version
   kernelVersion = "6.15.4";
@@ -536,7 +536,8 @@ EOF
         
         // Create required directories
         system("/bin/mkdir -p /workspace");
-        system("/bin/mkdir -p /opt/rust");
+        system("/bin/mkdir -p /opt/runtime");
+        system("/bin/mkdir -p /tests");
         system("/bin/mkdir -p /var/run");
         system("/bin/mkdir -p /var/empty");
         system("/bin/mkdir -p /etc/ssh");
@@ -568,8 +569,8 @@ EOF
         printf("📁 Mounting code drive...\n");
         mount("/dev/vda", "/workspace", "ext4", 0, NULL);
         
-        printf("🦀 Mounting Rust toolchain...\n");
-        mount("/dev/vdb", "/opt/rust", "ext4", MS_RDONLY, NULL);
+        printf("🦀 Mounting runtime libraries...\n");
+        mount("/dev/vdb", "/opt/runtime", "ext4", MS_RDONLY, NULL);
         
         // Generate ephemeral host keys
         printf("🔑 Generating ephemeral SSH host keys...\n");
@@ -752,26 +753,26 @@ in pkgs.stdenv.mkDerivation {
     # Copy 3 core artifacts
     cp ${minimalKernel}/vmlinux $out/vmlinux
     cp ${minimalFilesystem} $out/rootfs.img
-    cp ${compilerToolchain} $out/rust-toolchain.ext4
+    cp ${cargoToolchain} $out/cargo-toolchain.ext4
     
     echo ""
     echo "🎉 TDX VM ARTIFACTS 🎉"
     echo ""
     echo "📦 vmlinux: $(numfmt --to=iec $(wc -c < $out/vmlinux))"
     echo "📦 rootfs.img: $(numfmt --to=iec $(wc -c < $out/rootfs.img))"
-    echo "📦 rust-toolchain.ext4: $(numfmt --to=iec $(wc -c < $out/rust-toolchain.ext4))"
-    echo "📦 Total: $(numfmt --to=iec $(($(wc -c < $out/vmlinux) + $(wc -c < $out/rootfs.img) + $(wc -c < $out/rust-toolchain.ext4))))"
+    echo "📦 cargo-toolchain.ext4: $(numfmt --to=iec $(wc -c < $out/cargo-toolchain.ext4))"
+    echo "📦 Total: $(numfmt --to=iec $(($(wc -c < $out/vmlinux) + $(wc -c < $out/rootfs.img) + $(wc -c < $out/cargo-toolchain.ext4))))"
     echo ""
     echo "✅ Static kernel (vmlinux)"
     echo "✅ Pure static userspace (rootfs.img)"
-    echo "✅ Compiler toolchain filesystem (rust-toolchain.ext4)"
+    echo "✅ Runtime-only filesystem (cargo-toolchain.ext4)"
     echo ""
-    echo "🚀 Boot with: vmlinux + rootfs.img + compiler-toolchain.ext4"
+    echo "🚀 Boot with: vmlinux + rootfs.img + cargo-toolchain.ext4"
     echo "🔌 SSH: root@<ip> (empty password - just press Enter)"
   '';
   
   meta = with pkgs.lib; {
-    description = "Minimal TDX static userspace with working OpenSSH and compiler toolchain";
+    description = "Minimal TDX static userspace with working OpenSSH and runtime libraries";
     platforms = platforms.linux;
     license = licenses.mit;
   };

@@ -138,15 +138,15 @@ def ensure_test_vm(display=None):
         
         # Copy all VM artifacts from single Nix build
         echo "📁 Setting up VM files from Nix store..."
-        rm -f vmlinux rootfs.img rust-toolchain.ext4 2>/dev/null || true &&
+        rm -f vmlinux rootfs.img cargo-toolchain.ext4 2>/dev/null || true &&
         
         # Copy all 3 artifacts from the unified build
         cp -L ../test-vm/vmlinux . && echo "✅ Copied vmlinux" &&
         cp -L ../test-vm/rootfs.img . && echo "✅ Copied rootfs.img" &&
-        cp -L ../test-vm/rust-toolchain.ext4 . && echo "✅ Copied rust-toolchain.ext4" &&
+        cp -L ../test-vm/cargo-toolchain.ext4 . && echo "✅ Copied cargo-toolchain.ext4" &&
         
         # Set permissions
-        chmod 644 vmlinux rootfs.img rust-toolchain.ext4 &&
+        chmod 644 vmlinux rootfs.img cargo-toolchain.ext4 &&
         
         # Kill existing VM if running
         if [ -f vm.pid ] && kill -0 $(cat vm.pid) 2>/dev/null; then
@@ -335,14 +335,14 @@ def start_firecracker_vm_remote(workspace_dir, display):
         )
         display.add_output("✅ Code drive mounted as /dev/vda")
 
-        display.add_output("🦀 Mounting Rust toolchain drive...")
+        display.add_output("🦀 Mounting runtime libraries drive...")
         call_firecracker_api(
             config,
             socket_path,
-            "drives/rust",
+            "drives/runtime",
             {
-                "drive_id": "rust",
-                "path_on_host": f"{vm_dir}/rust-toolchain.ext4",
+                "drive_id": "runtime",
+                "path_on_host": f"{vm_dir}/cargo-toolchain.ext4",
                 "is_root_device": False,
                 "is_read_only": True,  # Read-only mount
                 "io_engine": "Sync",
@@ -350,7 +350,29 @@ def start_firecracker_vm_remote(workspace_dir, display):
             vm_dir,
         )
 
-        display.add_output("✅ Rust toolchain mounted as /dev/vdb")
+        display.add_output("✅ Runtime libraries mounted as /dev/vdb")
+
+        # Mount test binaries drive if it exists
+        test_binaries_path = f"{vm_dir}/test-binaries.ext4"
+        check_test_binaries = remote_execute(config, f"test -f {test_binaries_path} && echo 'exists'")
+        if "exists" in check_test_binaries.stdout:
+            display.add_output("🧪 Mounting test binaries drive...")
+            call_firecracker_api(
+                config,
+                socket_path,
+                "drives/tests",
+                {
+                    "drive_id": "tests",
+                    "path_on_host": test_binaries_path,
+                    "is_root_device": False,
+                    "is_read_only": True,  # Read-only mount
+                    "io_engine": "Sync",
+                },
+                vm_dir,
+            )
+            display.add_output("✅ Test binaries mounted as /dev/vdc")
+        else:
+            display.add_output("⚠️ No test binaries drive found, skipping mount")
 
         display.add_output("🚀 Starting VM...")
 
