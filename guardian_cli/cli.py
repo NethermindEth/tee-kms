@@ -73,7 +73,7 @@ def ssh(command):
 
             ssh_cmd = f"""
             cd {workspace}/test-vm-instance &&
-            ssh -o ConnectTimeout=10 -o StrictHostKeyChecking=no root@172.16.0.2 "{cmd_str}"
+            ssh -o ConnectTimeout=10 -o StrictHostKeyChecking=no -p 2222 root@localhost "{cmd_str}"
             """
 
             if is_vm_running_and_ready():
@@ -86,11 +86,11 @@ def ssh(command):
                         try:
                             sync_result = True
                             if sync_result:
-                                display.add_output("✓ Code synced successfully", important=True)
+                                display.add_output("✓ Code synced successfully")
                             else:
-                                display.add_output("⚠️ Code sync skipped (no changes)", important=True)
+                                display.add_output("⚠️ Code sync skipped (no changes)")
                         except Exception as e:
-                            display.add_output(f"❌ Code sync failed: {e}", important=True)
+                            display.add_output(f"❌ Code sync failed: {e}")
                             display.clear_current_step()
                             return
 
@@ -102,11 +102,11 @@ def ssh(command):
                                 else:
                                     display.add_output(line)
                             display.clear_current_step()
-                            display.add_output("✓ Command completed successfully", important=True)
-                            display.add_output(f"📝 Full log saved to: {log_file_path}", important=True)
+                            display.add_output("✓ Command completed successfully")
+                            display.add_output(f"📝 Full log saved to: {log_file_path}")
                         except Exception as e:
-                            display.add_output(f"❌ Command failed: {e}", important=True)
-                            display.add_output(f"📝 Full log saved to: {log_file_path}", important=True)
+                            display.add_output(f"❌ Command failed: {e}")
+                            display.add_output(f"📝 Full log saved to: {log_file_path}")
                             display.clear_current_step()
 
                     execute_work(work_func)

@@ -143,7 +143,7 @@ class GuardianApp:
     def on_key(self, app, event):
         """Handle key presses"""
         if event.key == "ctrl+c":
-            self.add_output_line("❌ Operation cancelled by user", important=True)
+            self.add_output_line("❌ Operation cancelled by user")
             self.should_exit = True
             self.work_complete.set()
             app.exit()
@@ -179,13 +179,13 @@ class GuardianApp:
             self.complete_current_step()
 
         elif message.type == MessageType.ERROR:
-            self.add_output_line(f"❌ {message.data['error']}", important=True)
+            self.add_output_line(f"❌ {message.data['error']}")
 
         elif message.type == MessageType.WORK_COMPLETE:
-            self.add_output_line("✅ All tasks completed successfully", important=True)
+            self.add_output_line("✅ All tasks completed successfully")
 
         elif message.type == MessageType.WORK_FAILED:
-            self.add_output_line(f"❌ Work failed: {message.data['error']}", important=True)
+            self.add_output_line(f"❌ Work failed: {message.data['error']}")
 
         elif message.type == MessageType.HEARTBEAT:
             # Heartbeat messages don't need special handling, just ensure UI stays responsive
@@ -212,7 +212,7 @@ class GuardianApp:
         self._current_desc = step_description
 
         # Add to output log
-        self.add_output_line(f"→ Starting: {step_name}", important=True)
+        self.add_output_line(f"→ Starting: {step_name}")
 
     def complete_current_step(self):
         """Complete the current step"""
@@ -313,7 +313,7 @@ class GuardianDisplay:
 
         # Set up signal handling
         def signal_handler(signum, frame):
-            thread_safe_display.add_output("❌ Operation cancelled by user", important=True)
+            thread_safe_display.add_output("❌ Operation cancelled by user")
             self.work_complete.set()
             if self.app:
                 self.app.exit()

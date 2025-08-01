@@ -41,7 +41,7 @@ echo "Library path: $LD_LIBRARY_PATH"
 
 # Run all test binaries in the tests directory
 for test_binary in /tests/*; do
-    if [ -f "$test_binary" ] && [ -x "$test_binary" ]; then
+    if test -f "$test_binary" && test -x "$test_binary"; then
         echo "Running $(basename "$test_binary")..."
         "$RUNTIME_ROOT/lib64/ld-linux-x86-64.so.2" --library-path "$RUNTIME_ROOT/lib" "$test_binary" || echo "Test $(basename "$test_binary") failed"
     fi

@@ -174,7 +174,7 @@ def sync_current_state(display):
 
     try:
         if subprocess.run(["git", "rev-parse", "--git-dir"], capture_output=True).returncode != 0:
-            display.add_output("❌ Not in a git repository", important=True)
+            display.add_output("❌ Not in a git repository")
             return False
 
         display.add_output("📊 Checking for local changes...")
@@ -206,7 +206,7 @@ def sync_current_state(display):
                 )
 
             if result.returncode != 0:
-                display.add_output(f"❌ Bundle creation failed: {result.stderr}", important=True)
+                display.add_output(f"❌ Bundle creation failed: {result.stderr}")
                 return False
 
             display.add_output("📤 Transferring bundle to remote host...")
@@ -224,7 +224,7 @@ def sync_current_state(display):
             )
 
             if scp_result.returncode != 0:
-                display.add_output("❌ Transfer failed", important=True)
+                display.add_output("❌ Transfer failed")
                 return False
 
             display.add_output("🏗️ Initializing remote workspace...")
@@ -249,7 +249,7 @@ def sync_current_state(display):
             result = remote_execute(config, apply_cmd)
             if result.returncode != 0:
                 error_msg = result.stderr or result.stdout or "Unknown error"
-                display.add_output(f"❌ Apply failed: {error_msg}", important=True)
+                display.add_output(f"❌ Apply failed: {error_msg}")
                 return False
 
             display.add_output("✅ Sync completed successfully")
@@ -258,11 +258,11 @@ def sync_current_state(display):
 
     except subprocess.CalledProcessError as e:
         error_msg = f"❌ Git operation failed: {e}"
-        display.add_output(error_msg, important=True)
+        display.add_output(error_msg)
         return False
     except Exception as e:
         error_msg = f"❌ Sync failed: {e}"
-        display.add_output(error_msg, important=True)
+        display.add_output(error_msg)
         return False
 
 

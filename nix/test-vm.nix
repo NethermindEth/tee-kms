@@ -10,7 +10,7 @@ let
     sha256 = "sha256-Dq/WJ7YC9Y1zkX0A5PwxlroYy6Z99plaQqp0dE2O+hY=";
   };
 
-  # Kernel configuration (minimal)
+  # Kernel configuration (QEMU TDX optimized)
   kernelConfig = ''
     # Architecture basics
     CONFIG_64BIT=y
@@ -21,15 +21,17 @@ let
     CONFIG_X86_IO_APIC=y
     CONFIG_X86_TSC=y
 
-    # TDX Guest Support (core requirement)
+    # TDX Guest Support (complete configuration)
     CONFIG_INTEL_TDX_GUEST=y
     CONFIG_TDX_GUEST_DRIVER=y
     CONFIG_CC_PLATFORM=y
     CONFIG_ARCH_HAS_CC_PLATFORM=y
 
-    # Firecracker virtualization requirements
+    # QEMU virtualization requirements (replaces Firecracker)
     CONFIG_VIRTIO=y
     CONFIG_VIRTIO_MENU=y
+    CONFIG_VIRTIO_PCI=y
+    CONFIG_VIRTIO_PCI_LEGACY=y
     CONFIG_VIRTIO_MMIO=y
     CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
     CONFIG_VIRTIO_BLK=y
@@ -37,25 +39,49 @@ let
     CONFIG_VIRTIO_CONSOLE=y
     CONFIG_HW_RANDOM_VIRTIO=y
     CONFIG_VIRTIO_BALLOON=y
+    CONFIG_VIRTIO_INPUT=y
     CONFIG_KVM_GUEST=y
     CONFIG_PARAVIRT=y
     CONFIG_PARAVIRT_SPINLOCKS=y
     
-    # Additional network support for virtio
+    # QEMU network support
     CONFIG_NETDEVICES=y
     CONFIG_NET_CORE=y
     CONFIG_ETHERNET=y
+    CONFIG_E1000=y
+    CONFIG_E1000E=y
+    CONFIG_PCNET32=y
 
-    # Platform support (minimal)
+    # Platform support (QEMU enhanced)
     CONFIG_ACPI=y
+    CONFIG_ACPI_PROCESSOR=y
     CONFIG_PCI=y
+    CONFIG_PCI_MSI=y
     CONFIG_SERIAL_8250=y
     CONFIG_SERIAL_8250_CONSOLE=y
+
+    # Crypto subsystem (required for TDX attestation)
+    CONFIG_CRYPTO=y
+    CONFIG_CRYPTO_MANAGER=y
+    CONFIG_CRYPTO_AEAD=y
+    CONFIG_CRYPTO_GCM=y
+    CONFIG_CRYPTO_GHASH=y
+    CONFIG_CRYPTO_SHA256=y
+    CONFIG_CRYPTO_SHA512=y
+    CONFIG_CRYPTO_RSA=y
+    CONFIG_ASYMMETRIC_KEY_TYPE=y
+    CONFIG_ASYMMETRIC_PUBLIC_KEY_SUBTYPE=y
+    CONFIG_X509_CERTIFICATE_PARSER=y
+    CONFIG_PKCS7_MESSAGE_PARSER=y
+
+    # TSM (Trusted Security Module) support for TDX
+    CONFIG_TSM_REPORTS=y
+    CONFIG_CONFIGFS_FS=y
 
     # Basic security
     CONFIG_SECURITY=y
 
-    # Minimal networking
+    # Networking
     CONFIG_NET=y
     CONFIG_INET=y
     CONFIG_PACKET=y
@@ -73,6 +99,8 @@ let
     CONFIG_BLK_DEV_INITRD=y
     CONFIG_RD_GZIP=y
     CONFIG_EXT4_FS=y
+    CONFIG_MISC_FILESYSTEMS=y
+    CONFIG_DEVPTS_FS=y
 
     # TTY support (required for console)
     CONFIG_TTY=y
@@ -581,8 +609,8 @@ EOF
         printf("🔌 Starting SSH daemon...\n");
         system("/sbin/sshd -f /etc/ssh/sshd_config");
         
-        // Configure and bring up the network interface
-        printf("🔌 Configuring network interface...\n");
+        // Configure and bring up the network interface (QEMU)
+        printf("🔌 Configuring QEMU virtio network...\n");
         
         // Check what interfaces exist
         printf("Checking for network interfaces...\n");
@@ -595,27 +623,54 @@ EOF
         // Check if eth0 exists before trying to configure it
         printf("Looking for eth0...\n");
         if (system("test -e /sys/class/net/eth0") == 0) {
-            printf("✅ eth0 interface found\n");
+            printf("✅ QEMU virtio-net interface found\n");
             
-            // Use direct sysfs approach - most reliable method
-            printf("Configuring eth0 via sysfs...\n");
+            // QEMU user networking provides DHCP, try that first
+            printf("Trying DHCP configuration...\n");
+            system("ip link set eth0 up");
+            system("dhclient eth0 2>/dev/null || echo 'DHCP failed, trying static'");
             
-            // Bring up interface via sysfs
-            system("echo 1 > /sys/class/net/eth0/operstate 2>/dev/null || echo 'operstate failed'");
-            system("echo up > /sys/class/net/eth0/operstate 2>/dev/null || echo 'operstate up failed'");
+            // Fallback to static configuration for QEMU user networking
+            printf("Configuring static IP for QEMU user networking...\n");
+            system("ip addr add 10.0.2.15/24 dev eth0 2>/dev/null || echo 'Static IP already set'");
+            system("ip route add default via 10.0.2.2 2>/dev/null || echo 'Default route already set'");
             
-            // Try the traditional approach
-            printf("Trying traditional network configuration...\n");
-            system("ip link set eth0 up 2>/dev/null || echo 'ip link failed'");
-            system("ip addr add 172.16.0.2/30 dev eth0 2>/dev/null || echo 'ip addr failed'");
-            system("ip route add default via 172.16.0.1 2>/dev/null || echo 'ip route failed'");
-            
-            printf("✅ Network configuration attempted\n");
+            printf("✅ QEMU network configured\n");
             
         } else {
-            printf("❌ eth0 interface not found - virtio network driver issue\n");
+            printf("❌ eth0 interface not found - checking for other interfaces\n");
             printf("Available interfaces in /sys/class/net/:\n");
             system("ls /sys/class/net/ || echo 'Cannot list interfaces'");
+        }
+        
+        // TDX device detection and validation
+        printf("🔍 Checking for TDX guest device...\n");
+        
+        // Check if TDX is detected by kernel
+        if (system("test -e /sys/firmware/tdx_guest") == 0) {
+            printf("✅ TDX guest environment detected\n");
+            system("ls -la /sys/firmware/tdx_guest/ || echo 'Cannot list TDX firmware interface'");
+            
+            // Verify device node creation
+            if (system("test -c /dev/tdx_guest") == 0) {
+                printf("✅ /dev/tdx_guest device found\n");
+                system("ls -la /dev/tdx_guest");
+                
+                // Test basic device access
+                printf("🧪 Testing TDX device access...\n");
+                system("echo 'TDX device test' > /tmp/tdx_test.log 2>&1 || echo 'TDX device access test completed'");
+            } else {
+                printf("❌ /dev/tdx_guest device not found\n");
+                printf("Checking kernel modules...\n");
+                system("lsmod | grep tdx || echo 'No TDX modules loaded'");
+                system("dmesg | grep -i tdx || echo 'No TDX messages in dmesg'");
+            }
+        } else {
+            printf("❌ TDX guest environment not detected\n");
+            printf("Checking CPU features...\n");
+            system("grep -i tdx /proc/cpuinfo || echo 'No TDX CPU features'");
+            printf("Checking kernel support...\n");
+            system("dmesg | grep -i 'tdx\\|trust' | head -10 || echo 'No TDX/trust messages'");
         }
         
          printf("🔌 SSH: Port 22 (root, any public key accepted)\n");

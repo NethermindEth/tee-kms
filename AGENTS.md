@@ -3,7 +3,7 @@
 ## Build/Test Commands
 
 - `cargo build` - Build all workspace crates (run on remote host)
-- `guardian test unit` - Run Rust unit tests in TDX test VM (auto-sync, auto-launch)
+- `guardian test unit` - Run Rust unit tests in QEMU TDX VM (auto-sync, auto-launch)
 - `guardian test integration` - Run Python integration tests against production cluster
 - `guardian test chaos` - Run chaos tests against production cluster
 - Do not run cargo fmt commands (handled by pre-commit hooks)
@@ -11,16 +11,16 @@
 ## Development Commands
 
 - `guardian setup` - Interactive setup wizard (one-time configuration)
-- `guardian ssh` - SSH into test VM for debugging (auto-launch if needed)
-- `guardian ssh "command"` - Execute single command in test VM
+- `guardian ssh` - SSH into QEMU test VM for debugging (auto-launch if needed)
+- `guardian ssh "command"` - Execute single command in QEMU test VM
 - `guardian config` - Show current configuration
 
 ## Network Commands
 
-- `guardian network setup` - Setup host networking for TDX VMs (requires sudo)
-- `guardian network status` - Check network readiness for VM launch
-- `guardian network diagnose` - Run comprehensive network diagnostics
-- `guardian network cleanup` - Clean up network configuration
+- `guardian network setup` - Setup host networking for QEMU TDX VMs (no setup required)
+- `guardian network status` - Check network readiness for QEMU VM launch
+- `guardian network diagnose` - Run comprehensive QEMU network diagnostics
+- `guardian network cleanup` - Clean up QEMU network configuration
 
 ## Testing Strategy
 
@@ -28,7 +28,7 @@
 
 - **Location**: `crates/*/src/` (inline with source code)
 - **Purpose**: Unit tests for algorithms, data validation, TDX functionality
-- **Execution**: Always run in TDX test VM via `guardian test unit`
+- **Execution**: Always run in QEMU TDX test VM via `guardian test unit`
 - **Principles**:
   - Test real TDX hardware capabilities
   - Validate TDX quotes/certificates with actual hardware
@@ -64,6 +64,14 @@ guardian_cli/
 ├── config.py           # Config management
 └── connection_manager.py # Simple SSH
 ```
+
+## QEMU TDX Requirements
+
+- **Intel TDX Hardware** - 5th gen Xeon processors with TDX support
+- **QEMU 7.0+** - With TDX guest support enabled
+- **KVM** - With TDX kernel module loaded
+- **Memory** - 4GB+ recommended for TDX VMs
+- **Network** - QEMU user networking (no TAP setup required)
 
 ## Development Rules
 

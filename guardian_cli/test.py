@@ -1,7 +1,7 @@
 import click
 from .utils import remote_execute, TeeLogger, load_config, sync_current_state
 from .textual_display import launch_tui
-from .vm import ensure_test_vm, cleanup_vm_resources, build_vm
+from .vm import ensure_test_vm, cleanup_vm_resources
 from .network import setup_host_networking
 
 
@@ -25,22 +25,22 @@ def unit():
         def work_function(display):
             display.set_current_step("cleanup", "Cleaning up previous VM instances")
             if not cleanup_vm_resources(display):
-                display.add_output("⚠️ Cleanup had issues, continuing...", important=True)
+                display.add_output("⚠️ Cleanup had issues, continuing...")
             else:
-                display.add_output("✅ Previous instances cleaned up", important=True)
+                display.add_output("✅ Previous instances cleaned up")
 
             display.set_current_step("network", "Setting up fresh network configuration")
             display.add_output("🌐 Setting up networking...")
             if not setup_host_networking():
-                display.add_output("❌ Network setup failed", important=True)
+                display.add_output("❌ Network setup failed")
                 return False
-            display.add_output("✅ Network configured", important=True)
+            display.add_output("✅ Network configured")
 
             display.set_current_step("sync", "Syncing code to remote host")
             if not sync_current_state(display):
-                display.add_output("❌ Failed to sync code", important=True)
+                display.add_output("❌ Failed to sync code")
                 return False
-            display.add_output("✓ Code synced successfully", important=True)
+            display.add_output("✓ Code synced successfully")
 
             # Compile tests on host (no-run)
             display.set_current_step("compile", "Compiling tests on host")
@@ -49,7 +49,6 @@ def unit():
             export PATH="$HOME/.cargo/bin:$PATH" &&
             echo "🔨 Compiling tests on host..." &&
             cargo build --tests --bins &&
-            echo "📦 Collecting test binaries..." &&
             mkdir -p test-vm-instance/test-binaries &&
             rm -rf test-vm-instance/test-binaries/* &&
             find target/debug/deps -name "*-*" -type f -executable | grep -E "(test|spec)" | while read binary; do
@@ -69,28 +68,28 @@ def unit():
                         display.send_heartbeat()
                     else:
                         display.add_output(line)
-                display.add_output("✅ Tests compiled on host", important=True)
+                display.add_output("✅ Tests compiled on host")
             except Exception as e:
-                display.add_output(f"❌ Test compilation failed: {e}", important=True)
+                display.add_output(f"❌ Test compilation failed: {e}")
                 display.clear_current_step()
                 return False
 
             # Create test binaries image
             if not create_test_binaries_volume(workspace, display):
-                display.add_output("❌ Failed to create test binaries volume", important=True)
+                display.add_output("❌ Failed to create test binaries volume")
                 return False
 
             if not ensure_test_vm(display):
-                display.add_output("❌ Failed to setup test VM", important=True)
+                display.add_output("❌ Failed to setup test VM")
                 return False
 
-            display.add_output("✅ Test binaries available in VM", important=True)
+            display.add_output("✅ Test binaries available in VM")
 
             display.set_current_step("unit_tests", "Running pre-compiled tests in TDX VM")
             test_cmd = f"""
             cd {workspace}/test-vm-instance &&
-            echo "🧪 Running pre-compiled tests in TDX VM..." &&
-            ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@172.16.0.2 "
+            echo "🧪 Running pre-compiled tests in QEMU TDX VM..." &&
+            ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p 2222 root@localhost "
 echo '🔧 Mounting test binaries...' &&
 mkdir -p /tests &&
 mount /dev/vdc /tests &&
@@ -108,10 +107,10 @@ echo '🧪 Running test binaries...' &&
                     else:
                         display.add_output(line)
                 display.clear_current_step()
-                display.add_output("✅ Unit tests completed successfully", important=True)
+                display.add_output("✅ Unit tests completed successfully")
                 return True
             except Exception as e:
-                display.add_output(f"❌ Unit tests failed: {e}", important=True)
+                display.add_output(f"❌ Unit tests failed: {e}")
                 display.clear_current_step()
                 return False
 
@@ -141,11 +140,11 @@ def integration():
             display.set_current_step("sync", "Syncing code to remote host")
 
             if not sync_current_state(display):
-                display.add_output("❌ Failed to sync code", important=True)
+                display.add_output("❌ Failed to sync code")
                 display.clear_current_step()
                 return
 
-            display.add_output("✓ Code synced successfully", important=True)
+            display.add_output("✓ Code synced successfully")
 
             cmd = f"""
             cd {workspace} &&
@@ -165,9 +164,9 @@ def integration():
                     else:
                         display.add_output(line)
                 display.clear_current_step()
-                display.add_output("✓ Integration tests completed successfully", important=True)
+                display.add_output("✓ Integration tests completed successfully")
             except Exception as e:
-                display.add_output(f"❌ Integration tests failed: {e}", important=True)
+                display.add_output(f"❌ Integration tests failed: {e}")
                 display.clear_current_step()
 
         with display.live_display() as execute_work:
@@ -175,9 +174,6 @@ def integration():
 
     finally:
         logger.close()
-
-
-
 
 
 def create_test_binaries_volume(workspace, display):
@@ -189,8 +185,31 @@ def create_test_binaries_volume(workspace, display):
     cd {workspace} &&
     mkdir -p test-vm-instance/test-binaries-mount &&
     cp -r test-vm-instance/test-binaries/* test-vm-instance/test-binaries-mount/ 2>/dev/null || echo "No test binaries to copy" &&
+    
+    # Calculate dynamic size based on actual content
+    if [ -d test-vm-instance/test-binaries-mount ] && [ "$(ls -A test-vm-instance/test-binaries-mount)" ]; then
+        echo "📏 Calculating required filesystem size..."
+        TOTAL_BYTES=$(du -sb test-vm-instance/test-binaries-mount/ | cut -f1)
+        echo "Content size: $(numfmt --to=iec $TOTAL_BYTES)"
+        
+        # Add 100% padding for filesystem overhead, metadata, and safety margin
+        PADDED_BYTES=$((TOTAL_BYTES * 2))
+        
+        # Convert to MB and ensure minimum of 10MB
+        SIZE_MB=$((PADDED_BYTES / 1024 / 1024 + 1))
+        if [ $SIZE_MB -lt 10 ]; then
+            SIZE_MB=10
+        fi
+        
+        echo "Filesystem size: ${{SIZE_MB}}MB ($(numfmt --to=iec $((SIZE_MB * 1024 * 1024))))"
+    else
+        echo "No test binaries found, using minimum size"
+        SIZE_MB=10
+    fi &&
+    
     rm -f test-vm-instance/test-binaries.ext4 &&
-    mke2fs -d test-vm-instance/test-binaries-mount/ -t ext4 test-vm-instance/test-binaries.ext4 50M
+    echo "🔨 Creating ext4 filesystem with ${{SIZE_MB}}MB..." &&
+    mke2fs -d test-vm-instance/test-binaries-mount/ -t ext4 test-vm-instance/test-binaries.ext4 ${{SIZE_MB}}M
     """
 
     try:
@@ -203,6 +222,6 @@ def create_test_binaries_volume(workspace, display):
         display.clear_current_step()
         return True
     except Exception as e:
-        display.add_output(f"❌ Failed to create test binaries image: {e}", important=True)
+        display.add_output(f"❌ Failed to create test binaries image: {e}")
         display.clear_current_step()
         return False

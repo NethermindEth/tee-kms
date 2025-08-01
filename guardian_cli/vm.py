@@ -6,9 +6,10 @@ import json
 from .utils import remote_execute, load_config
 from .network import verify_network_ready, setup_host_networking
 
-# Test VM constants
+# Test VM constants (QEMU)
 TEST_VM_NAME = "test-vm"
-TEST_VM_IP = "192.168.100.50"
+TEST_VM_IP = "10.0.2.15"  # QEMU user networking default guest IP
+QEMU_SSH_PORT = 2222      # Host port forwarded to guest SSH
 
 
 @click.group()
@@ -19,7 +20,7 @@ def vm():
 
 @vm.command()
 def list():
-    """List all running Firecracker VMs"""
+    """List all running QEMU VMs"""
     from .utils import format_table
 
     config = load_config()
@@ -31,8 +32,7 @@ def list():
         PID=$(cat test-vm-instance/vm.pid 2>/dev/null)
         if [ -n "$PID" ] && kill -0 $PID 2>/dev/null; then
             UPTIME=$(ps -o etime= -p $PID 2>/dev/null | tr -d ' ')
-            TAP_IP=$(ip addr show tap0 2>/dev/null | grep 'inet ' | awk '{{print $2}}' | cut -d'/' -f1 || echo "N/A")
-            echo "test-vm-instance|🟢 Running|PID:$PID Up:$UPTIME 2GB/2vCPU tap0:$TAP_IP"
+            echo "test-vm-instance|🟢 Running|PID:$PID Up:$UPTIME 4GB/2vCPU SSH:localhost:{QEMU_SSH_PORT}"
         else
             echo "test-vm-instance|🔴 Dead|PID:$PID (stale)"
         fi
@@ -67,13 +67,13 @@ def is_vm_running_and_ready():
     workspace = config["paths"]["workspace"]
 
     try:
-        # Quick check: VM process running and SSH ready
+        # Quick check: VM process running and SSH ready (QEMU)
         check_cmd = f"""
             cd {workspace}/test-vm-instance 2>/dev/null || exit 1
             [ -f vm.pid ] || exit 1
             PID=$(cat vm.pid)
             kill -0 $PID 2>/dev/null || exit 1
-            ssh -o ConnectTimeout=2 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@172.16.0.2 "echo ready" 2>/dev/null
+            ssh -o ConnectTimeout=2 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p {QEMU_SSH_PORT} root@localhost "echo ready" 2>/dev/null
         """
         result = remote_execute(config, check_cmd.strip())
         return "ready" in result.stdout
@@ -98,7 +98,7 @@ def build_vm(vm_nix_file_path: str, display) -> bool:
         display.clear_current_step()
         return True
     except Exception as e:
-        display.add_output(f"❌ Failed to build VM: {e}", important=True)
+        display.add_output(f"❌ Failed to build VM: {e}")
         display.clear_current_step()
         return False
 
@@ -120,17 +120,17 @@ def ensure_test_vm(display=None):
         display.set_current_step("network", "Verifying network configuration")
     if not verify_network_ready():
         if display:
-            display.add_output("❌ Network not ready. Setting up networking...", important=True)
+            display.add_output("❌ Network not ready. Setting up networking...")
         if not setup_host_networking():
             if display:
-                display.add_output("❌ Network setup failed", important=True)
+                display.add_output("❌ Network setup failed")
                 display.clear_current_step()
             return False
     if display:
-        display.add_output("✅ Network configuration verified", important=True)
+        display.add_output("✅ Network configuration verified")
 
-    # Set up and start TDX test VM
-    setup_cmd = f"""
+        # Set up and start QEMU TDX test VM
+        setup_cmd = f"""
         cd {workspace} &&
         echo "📁 Using VM files from: $(readlink test-vm)"
         mkdir -p test-vm-instance &&
@@ -156,12 +156,12 @@ def ensure_test_vm(display=None):
             rm -f vm.pid
         fi &&
         
-        # VM files prepared - Firecracker will be started by Python code
-        echo "✅ VM files prepared for Firecracker startup"
+        # VM files prepared - QEMU will be started by Python code
+        echo "✅ VM files prepared for QEMU TDX startup"
         """
 
     if display:
-        display.set_current_step("setup", "Setting up and starting TDX test VM")
+        display.set_current_step("setup", "Setting up and starting QEMU TDX test VM")
     try:
         # Execute setup command (file preparation)
         for line in remote_execute(config, setup_cmd.strip(), streaming=True):
@@ -172,27 +172,27 @@ def ensure_test_vm(display=None):
                 if display:
                     display.add_output(line)
 
-        # Start Firecracker VM using direct API calls
-        if not start_firecracker_vm_remote(workspace, display):
+        # Start QEMU TDX VM
+        if not start_qemu_tdx_vm_remote(workspace, display):
             return False
 
-        # Wait for SSH to be ready (Firecracker VMs boot very fast, max 10 seconds)
+        # Wait for SSH to be ready (QEMU VMs take longer to boot, max 30 seconds)
         if display:
-            display.add_output("⏳ Waiting for VM to boot and SSH to be ready...")
+            display.add_output("⏳ Waiting for QEMU VM to boot and SSH to be ready...")
 
         ssh_ready_cmd = f"""
         cd {workspace}/test-vm-instance &&
-        for i in {{1..10}}; do
-            if ssh -o ConnectTimeout=2 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@172.16.0.2 "echo 'ready'" 2>/dev/null; then
+        for i in {{1..30}}; do
+            if ssh -o ConnectTimeout=2 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p {QEMU_SSH_PORT} root@localhost "echo 'ready'" 2>/dev/null; then
                 echo "✅ VM ready (attempt $i)"
                 break
             fi
-            if [ $i -eq 10 ]; then
-                echo "❌ VM failed to start after 10 seconds"
+            if [ $i -eq 30 ]; then
+                echo "❌ VM failed to start after 30 seconds"
                 exit 1
             fi
-            if [ $((i % 3)) -eq 0 ]; then
-                echo "Attempt $i/10: Still waiting..."
+            if [ $((i % 5)) -eq 0 ]; then
+                echo "Attempt $i/30: Still waiting..."
             fi
             sleep 1
         done
@@ -207,197 +207,104 @@ def ensure_test_vm(display=None):
                     display.add_output(line)
 
         if display:
-            display.add_output("✅ TDX test VM started successfully", important=True)
+            display.add_output("✅ QEMU TDX test VM started successfully")
         return True
     except Exception as e:
         if display:
-            display.add_output(f"❌ Failed to setup test VM: {e}", important=True)
+            display.add_output(f"❌ Failed to setup test VM: {e}")
             display.clear_current_step()
         return False
 
-
-def call_firecracker_api(config, socket_path, endpoint, data, vm_dir):
-    json_data = json.dumps(data)
-    cmd = f"""timeout 10 curl -s -X PUT "http://localhost/{endpoint}" --unix-socket {socket_path} -H "Content-Type: application/json" -d '{json_data}' """
-    remote_execute(config, f'cd {vm_dir} && echo "$(date): API call: {endpoint}" >> vm.log')
-    result = remote_execute(config, cmd, timeout=15)
-    if result.returncode != 0 or result.stderr:
-        error_msg = result.stderr or f"Command failed with exit code {result.returncode}"
-        remote_execute(config, f'cd {vm_dir} && echo "$(date): ❌ API call failed: {endpoint} - {error_msg}" >> vm.log')
-        raise Exception(f"API call failed: {endpoint} - {error_msg}")
-    else:
-        remote_execute(config, f'cd {vm_dir} && echo "$(date): ✅ API call success: {endpoint}" >> vm.log')
-    return result.stdout
-
-
-def get_firecracker_api(config, socket_path, endpoint, vm_dir):
-    """GET request to Firecracker API"""
-    cmd = f"""timeout 10 curl -s -X GET "http://localhost/{endpoint}" --unix-socket {socket_path} -H "Accept: application/json" """
-    try:
-        result = remote_execute(config, cmd, timeout=15)
-        if result.returncode != 0 or result.stderr:
-            return None
-        return result.stdout
-    except:
-        return None
-
-
-def start_firecracker_vm_remote(workspace_dir, display):
-    """Start Firecracker VM with direct SSH command execution"""
+def start_qemu_tdx_vm_remote(workspace_dir, display):
+    """Start QEMU TDX VM with direct command execution"""
     vm_dir = f"{workspace_dir}/test-vm-instance"
     config = load_config()
 
-    display.add_output("🔥 Starting Firecracker VM...")
+    display.add_output("🚀 Starting QEMU TDX VM...")
 
     try:
-        remote_execute(config, f'cd {vm_dir} && echo "$(date): Starting Firecracker VM..." > vm.log')
-        remote_execute(config, "rm -f /tmp/firecracker-*.socket")
+        remote_execute(config, f'cd {vm_dir} && echo "$(date): Starting QEMU TDX VM..." > vm.log')
+        
+        # Kill any existing QEMU processes
+        remote_execute(config, "pkill -f qemu-system-x86_64 2>/dev/null || true")
+        time.sleep(1)
 
-        timestamp_result = remote_execute(config, "date +%s%N | cut -b1-13")
-        timestamp = timestamp_result.stdout.strip()
-        socket_path = f"/tmp/firecracker-{timestamp}.socket"
+        display.add_output("⚙️ Configuring QEMU TDX parameters...")
 
-        remote_execute(
-            config, f"cd {vm_dir} && (firecracker --api-sock {socket_path} >> vm.log 2>&1 &) && sleep 0.1", timeout=5
-        )
-        time.sleep(0.5)
-
-        pid_result = remote_execute(config, f'pgrep -f "firecracker --api-sock {socket_path}"')
-        firecracker_pid = pid_result.stdout.strip()
-
-        if not firecracker_pid:
-            raise Exception("Failed to start Firecracker process")
-
-        remote_execute(
-            config,
-            f'cd {vm_dir} && echo "$(date): Started Firecracker PID {firecracker_pid} with socket {socket_path}" >> vm.log',
-        )
-
-        display.add_output("⏳ Waiting for API socket...")
-
-        for i in range(50):
-            try:
-                result = remote_execute(
-                    config,
-                    f'timeout 2 curl -s --unix-socket {socket_path} http://localhost/ >/dev/null 2>&1 && echo "ready"',
-                )
-                if "ready" in result.stdout:
-                    break
-            except:
-                pass
-            if i < 49:
-                time.sleep(0.1)
-        else:
-            remote_execute(config, f"kill {firecracker_pid} 2>/dev/null || true")
-            raise Exception("API socket timeout")
-
-        display.add_output("⚙️ Configuring boot source...")
-
-        call_firecracker_api(
-            config,
-            socket_path,
-            "boot-source",
-            {
-                "kernel_image_path": f"{vm_dir}/vmlinux",
-                "initrd_path": f"{vm_dir}/rootfs.img",
-                "boot_args": "console=ttyS0 reboot=k panic=1 pci=off rdinit=/init ip=172.16.0.2::172.16.0.1:255.255.255.252::eth0:off",
-            },
-            vm_dir,
-        )
-
-        display.add_output("⚙️ Configuring machine (2GB/2vCPU)...")
-
-        call_firecracker_api(config, socket_path, "machine-config", {"vcpu_count": 2, "mem_size_mib": 2048}, vm_dir)
-
-        display.add_output("⚙️ Configuring network interface...")
-
-        call_firecracker_api(
-            config,
-            socket_path,
-            "network-interfaces/eth0",
-            {"iface_id": "eth0", "guest_mac": "06:00:AC:10:00:02", "host_dev_name": "tap0"},
-            vm_dir,
-        )
-
-        display.add_output("💾 Mounting code drive...")
-        call_firecracker_api(
-            config,
-            socket_path,
-            "drives/code",
-            {
-                "drive_id": "code",
-                "path_on_host": f"{vm_dir}/code.ext4",
-                "is_root_device": False,
-                "is_read_only": False,
-                "io_engine": "Sync",
-            },
-            vm_dir,
-        )
-        display.add_output("✅ Code drive mounted as /dev/vda")
-
-        display.add_output("🦀 Mounting runtime libraries drive...")
-        call_firecracker_api(
-            config,
-            socket_path,
-            "drives/runtime",
-            {
-                "drive_id": "runtime",
-                "path_on_host": f"{vm_dir}/cargo-toolchain.ext4",
-                "is_root_device": False,
-                "is_read_only": True,  # Read-only mount
-                "io_engine": "Sync",
-            },
-            vm_dir,
-        )
-
-        display.add_output("✅ Runtime libraries mounted as /dev/vdb")
+        # Build QEMU command with TDX support (based on kata-containers research)
+        qemu_cmd = f"""
+        cd {vm_dir} &&
+        qemu-system-x86_64 \\
+            -machine q35,kernel_irqchip=split,confidential-guest-support=tdx0 \\
+            -object tdx-guest,id=tdx0 \\
+            -cpu host,+kvm_pv_unhalt,+kvm_pv_eoi,host-phys-bits=true \\
+            -enable-kvm \\
+            -m 4G \\
+            -smp 2 \\
+            -kernel vmlinux \\
+            -initrd rootfs.img \\
+            -append "console=ttyS0 root=/dev/ram0 rw quiet" \\
+            -drive file=code.ext4,format=raw,if=virtio \\
+            -drive file=cargo-toolchain.ext4,format=raw,if=virtio,readonly=on \\
+            -netdev user,id=net0,hostfwd=tcp::{QEMU_SSH_PORT}-:22 \\
+            -device virtio-net-pci,netdev=net0 \\
+            -serial stdio \\
+            -monitor unix:/tmp/qemu-monitor.sock,server,nowait \\
+            -daemonize \\
+            -pidfile vm.pid \\
+            >> vm.log 2>&1
+        """
 
         # Mount test binaries drive if it exists
         test_binaries_path = f"{vm_dir}/test-binaries.ext4"
         check_test_binaries = remote_execute(config, f"test -f {test_binaries_path} && echo 'exists'")
         if "exists" in check_test_binaries.stdout:
-            display.add_output("🧪 Mounting test binaries drive...")
-            call_firecracker_api(
-                config,
-                socket_path,
-                "drives/tests",
-                {
-                    "drive_id": "tests",
-                    "path_on_host": test_binaries_path,
-                    "is_root_device": False,
-                    "is_read_only": True,  # Read-only mount
-                    "io_engine": "Sync",
-                },
-                vm_dir,
+            display.add_output("🧪 Adding test binaries drive...")
+            qemu_cmd = qemu_cmd.replace(
+                "-netdev user",
+                f"-drive file=test-binaries.ext4,format=raw,if=virtio,readonly=on \\\\\\n            -netdev user"
             )
-            display.add_output("✅ Test binaries mounted as /dev/vdc")
+            display.add_output("✅ Test binaries will be mounted as /dev/vdc")
         else:
             display.add_output("⚠️ No test binaries drive found, skipping mount")
 
-        display.add_output("🚀 Starting VM...")
+        display.add_output("🚀 Launching QEMU with TDX support...")
+        
+        # Execute QEMU command
+        result = remote_execute(config, qemu_cmd.strip(), timeout=30)
+        
+        if result.returncode != 0:
+            error_msg = result.stderr or "QEMU failed to start"
+            remote_execute(config, f'cd {vm_dir} && echo "$(date): ❌ QEMU start failed: {error_msg}" >> vm.log')
+            raise Exception(f"QEMU failed to start: {error_msg}")
 
-        time.sleep(0.015)
-        call_firecracker_api(config, socket_path, "actions", {"action_type": "InstanceStart"}, vm_dir)
+        # Wait a moment for QEMU to fully start
+        time.sleep(2)
 
-        # Brief delay after InstanceStart before proceeding (Firecracker recommendation)
-        time.sleep(0.1)
+        # Verify QEMU process is running
+        pid_check = remote_execute(config, f"cd {vm_dir} && test -f vm.pid && cat vm.pid")
+        if pid_check.returncode != 0:
+            raise Exception("QEMU PID file not created")
+        
+        qemu_pid = pid_check.stdout.strip()
+        
+        # Verify process is actually running
+        proc_check = remote_execute(config, f"kill -0 {qemu_pid} 2>/dev/null && echo 'running'")
+        if "running" not in proc_check.stdout:
+            raise Exception(f"QEMU process {qemu_pid} not running")
 
-        remote_execute(config, f"cd {vm_dir} && echo {firecracker_pid} > vm.pid")
-        remote_execute(
-            config, f'cd {vm_dir} && echo "$(date): ✅ Firecracker VM started (PID: {firecracker_pid})" >> vm.log'
-        )
+        remote_execute(config, f'cd {vm_dir} && echo "$(date): ✅ QEMU TDX VM started (PID: {qemu_pid})" >> vm.log')
 
-        display.add_output(f"✅ Firecracker VM started (PID: {firecracker_pid})")
-        display.add_output("🌐 Guest IP: 172.16.0.2")
-        display.add_output("🔑 SSH: root@172.16.0.2")
-
-        # Code volume will be auto-mounted by VM init script
-        display.add_output("📁 Code volume ready for VM auto-mount")
+        display.add_output(f"✅ QEMU TDX VM started (PID: {qemu_pid})")
+        display.add_output(f"🌐 Guest IP: {TEST_VM_IP}")
+        display.add_output(f"🔑 SSH: root@localhost:{QEMU_SSH_PORT}")
+        display.add_output("💾 Code drive mounted as /dev/vda")
+        display.add_output("🦀 Runtime libraries mounted as /dev/vdb")
 
         return True
 
     except Exception as e:
-        display.add_output(f"❌ Failed to start Firecracker: {e}", important=True)
+        display.add_output(f"❌ Failed to start QEMU TDX VM: {e}")
         # Log the error
         try:
             remote_execute(config, f'cd {vm_dir} && echo "$(date): ❌ Error: {e}" >> vm.log')
@@ -431,7 +338,7 @@ def create_code_volume(workspace, display):
         display.clear_current_step()
         return True
     except Exception as e:
-        display.add_output(f"❌ Failed to create code image: {e}", important=True)
+        display.add_output(f"❌ Failed to create code image: {e}")
         display.clear_current_step()
         return False
 
@@ -495,94 +402,67 @@ def status():
         click.echo(f"❌ Failed to check basic status: {e}")
         return
 
-    # Firecracker API and drives
-    show_firecracker_status(config, vm_dir)
+    # QEMU status and drives
+    show_qemu_status(config, vm_dir)
 
     # VM logs (last 20 lines, unfiltered)
     show_vm_logs(config, vm_dir)
 
 
-def show_firecracker_status(config, vm_dir):
-    """Show Firecracker API status and configured drives"""
-    click.echo("\n🔥 Firecracker API:")
+def show_qemu_status(config, vm_dir):
+    """Show QEMU status and configured drives"""
+    click.echo("\n🚀 QEMU TDX VM:")
 
-    # Find socket
-    socket_cmd = f"ls /tmp/firecracker-*.socket 2>/dev/null | head -1"
+    # Check monitor socket
+    monitor_cmd = "test -S /tmp/qemu-monitor.sock && echo 'exists' || echo 'missing'"
     try:
-        result = remote_execute(config, socket_cmd)
-        socket_path = result.stdout.strip()
-        if not socket_path:
-            click.echo("  ❌ No Firecracker socket found")
-            return
-        click.echo(f"  Socket: {socket_path}")
+        result = remote_execute(config, monitor_cmd)
+        if "exists" in result.stdout:
+            click.echo("  ✅ Monitor socket available")
+        else:
+            click.echo("  ❌ Monitor socket not found")
     except Exception as e:
-        click.echo(f"  ❌ Failed to find socket: {e}")
-        return
+        click.echo(f"  ❌ Failed to check monitor: {e}")
 
-    # Get VM config (includes all drives)
-    vm_config = get_firecracker_api(config, socket_path, "vm/config", vm_dir)
-    if not vm_config:
-        click.echo("  ❌ API not responding")
-        return
+    # Show configured drives
+    click.echo("\n💾 Configured Drives:")
+    
+    drives = [
+        ("code", "code.ext4", "rw", "Code workspace"),
+        ("runtime", "cargo-toolchain.ext4", "ro", "Rust toolchain"),
+        ("tests", "test-binaries.ext4", "ro", "Test binaries")
+    ]
+    
+    for drive_id, filename, mode, description in drives:
+        path = f"{vm_dir}/{filename}"
+        size_cmd = f"[ -f '{path}' ] && numfmt --to=iec $(wc -c < '{path}') || echo 'missing'"
+        try:
+            size_result = remote_execute(config, size_cmd)
+            size = size_result.stdout.strip()
+        except:
+            size = "unknown"
+        
+        status = "✅" if size != "missing" else "❌"
+        click.echo(f"  {status} {drive_id}: {size} ({mode}) - {description}")
+        if size != "missing":
+            click.echo(f"     {path}")
 
+    # Show network configuration
+    click.echo(f"\n🌐 Network Configuration:")
+    click.echo(f"  ✅ Type: QEMU User Networking")
+    click.echo(f"  ✅ Guest IP: {TEST_VM_IP}")
+    click.echo(f"  ✅ SSH Access: localhost:{QEMU_SSH_PORT}")
+    
+    # Test SSH connectivity
+    ssh_test_cmd = f"timeout 2 ssh -o ConnectTimeout=1 -o StrictHostKeyChecking=no -p {QEMU_SSH_PORT} root@localhost 'echo connected' 2>/dev/null || echo 'failed'"
     try:
-        import json
-
-        config_data = json.loads(vm_config)
-        click.echo("  ✅ API responding")
-
-        # Show drives from VM config
-        drives = config_data.get("drives", [])
-        if drives:
-            click.echo(f"\n💾 Configured Drives ({len(drives)}):")
-            for drive in drives:
-                drive_id = drive.get("drive_id", "unknown")
-                path = drive.get("path_on_host", "unknown")
-                is_root = drive.get("is_root_device", False)
-                is_readonly = drive.get("is_read_only", False)
-
-                # Get file size
-                size_cmd = f"[ -f '{path}' ] && numfmt --to=iec $(wc -c < '{path}') || echo 'missing'"
-                try:
-                    size_result = remote_execute(config, size_cmd)
-                    size = size_result.stdout.strip()
-                except:
-                    size = "unknown"
-
-                flags = []
-                if is_root:
-                    flags.append("root")
-                if is_readonly:
-                    flags.append("ro")
-                flag_str = f" ({', '.join(flags)})" if flags else ""
-
-                status = "✅" if size != "missing" else "❌"
-                click.echo(f"  {status} {drive_id}: {size}{flag_str}")
-                click.echo(f"     {path}")
+        ssh_result = remote_execute(config, ssh_test_cmd)
+        if "connected" in ssh_result.stdout:
+            click.echo("  ✅ SSH: Responding")
         else:
-            click.echo("\n💾 No drives configured")
-
-        # Show network interfaces from VM config
-        network_interfaces = config_data.get("network-interfaces", [])
-        if network_interfaces:
-            click.echo(f"\n🌐 Network Interfaces ({len(network_interfaces)}):")
-            for iface in network_interfaces:
-                iface_id = iface.get("iface_id", "unknown")
-                guest_mac = iface.get("guest_mac", "unknown")
-                host_dev = iface.get("host_dev_name", "unknown")
-
-                click.echo(f"  ✅ {iface_id}: {guest_mac} -> {host_dev}")
-
-                # Show rate limiter if configured
-                rx_limiter = iface.get("rx_rate_limiter")
-                tx_limiter = iface.get("tx_rate_limiter")
-                if rx_limiter or tx_limiter:
-                    click.echo(f"     Rate limits configured")
-        else:
-            click.echo("\n🌐 No network interfaces configured")
-
-    except Exception as e:
-        click.echo(f"  ❌ Failed to parse VM config: {e}")
+            click.echo("  ❌ SSH: Not responding")
+    except:
+        click.echo("  ❌ SSH: Test failed")
 
 
 def show_vm_logs(config, vm_dir):
@@ -616,21 +496,21 @@ def kill():
     workspace = config["paths"]["workspace"]
 
     cmd = f"""
-    echo "🔪 VM kill..."
+    echo "🔪 QEMU VM kill..."
     cd {workspace} 2>/dev/null || {{ echo "❌ Workspace not found"; exit 1; }}
     
 
     if [ -d test-vm-instance ] && [ -f test-vm-instance/vm.pid ]; then
         PID=$(cat test-vm-instance/vm.pid)
         if kill -0 $PID 2>/dev/null; then
-            echo "🔪 Killing VM (PID $PID)..."
+            echo "🔪 Killing QEMU VM (PID $PID)..."
             kill -TERM $PID
             sleep 3
             if kill -0 $PID 2>/dev/null; then
                 kill -9 $PID
             fi
             rm -f test-vm-instance/vm.pid
-            echo "✅ VM killed"
+            echo "✅ QEMU VM killed"
         else
             echo "⚫ VM already dead (removing stale PID)"
             rm -f test-vm-instance/vm.pid
@@ -640,24 +520,21 @@ def kill():
     fi
     
 
-    echo "🧹 Cleaning up orphaned Firecracker processes..."
-    ALL_FC_PIDS=$(pgrep -f firecracker 2>/dev/null || true)
+    echo "🧹 Cleaning up orphaned QEMU processes..."
+    ALL_QEMU_PIDS=$(pgrep -f qemu-system-x86_64 2>/dev/null || true)
     
-    if [ -n "$ALL_FC_PIDS" ]; then
-        for pid in $ALL_FC_PIDS; do
-            # Check if this PID has an associated socket
-            SOCKET=$(ps -p $pid -o args --no-headers 2>/dev/null | grep -o '/tmp/firecracker-[0-9]*.socket' || true)
-            if [ -n "$SOCKET" ]; then
-                echo "🗑️  Killing orphaned Firecracker process (PID $pid)"
-                kill -9 $pid 2>/dev/null || true
-                # Clean up its socket
-                rm -f "$SOCKET" 2>/dev/null || true
-            fi
+    if [ -n "$ALL_QEMU_PIDS" ]; then
+        for pid in $ALL_QEMU_PIDS; do
+            echo "🗑️  Killing orphaned QEMU process (PID $pid)"
+            kill -9 $pid 2>/dev/null || true
         done
-        echo "✅ Orphaned processes cleaned up"
+        echo "✅ Orphaned QEMU processes cleaned up"
     else
-        echo "✅ No Firecracker processes found"
+        echo "✅ No QEMU processes found"
     fi
+    
+    echo "🧹 Cleaning up QEMU sockets..."
+    rm -f /tmp/qemu-monitor.sock
     """
 
     try:
@@ -673,14 +550,14 @@ def cleanup_vm_resources(display=None):
     workspace = config["paths"]["workspace"]
 
     cmd = f"""
-    echo "🧹 VM cleanup..."
+    echo "🧹 QEMU VM cleanup..."
     cd {workspace} 2>/dev/null || {{ echo "❌ Workspace not found"; exit 1; }}
     
 
     if [ -d test-vm-instance ] && [ -f test-vm-instance/vm.pid ]; then
         PID=$(cat test-vm-instance/vm.pid)
         if kill -0 $PID 2>/dev/null; then
-            echo "🔪 Stopping active VM (PID $PID)..."
+            echo "🔪 Stopping active QEMU VM (PID $PID)..."
             kill -TERM $PID
             sleep 3
             kill -9 $PID 2>/dev/null || true
@@ -689,20 +566,16 @@ def cleanup_vm_resources(display=None):
     fi
     
 
-    echo "🔥 Killing all Firecracker processes..."
-    pkill -f firecracker 2>/dev/null || true
+    echo "🔥 Killing all QEMU processes..."
+    pkill -f qemu-system-x86_64 2>/dev/null || true
     sleep 2
     
 
-    pgrep -f firecracker | xargs -r kill -9 2>/dev/null || true
+    pgrep -f qemu-system-x86_64 | xargs -r kill -9 2>/dev/null || true
     
 
-    echo "🧹 Cleaning up Firecracker sockets..."
-    rm -f /tmp/firecracker-*.socket
-    
-
-    echo "🌐 Releasing TAP interface..."
-    sudo ip link delete tap0 2>/dev/null || true
+    echo "🧹 Cleaning up QEMU sockets..."
+    rm -f /tmp/qemu-monitor.sock
     
 
     echo "📁 Cleaning up VM files..."
@@ -710,18 +583,18 @@ def cleanup_vm_resources(display=None):
     rm -f test-vm
     
 
-    REMAINING=$(pgrep -f firecracker 2>/dev/null | wc -l)
+    REMAINING=$(pgrep -f qemu-system-x86_64 2>/dev/null | wc -l)
     if [ "$REMAINING" -eq 0 ]; then
-        echo "✅ All Firecracker processes cleaned up"
+        echo "✅ All QEMU processes cleaned up"
     else
-        echo "⚠️  $REMAINING Firecracker processes still running"
+        echo "⚠️  $REMAINING QEMU processes still running"
     fi
     
-    SOCKETS=$(ls /tmp/firecracker-*.socket 2>/dev/null | wc -l)
+    SOCKETS=$(ls /tmp/qemu-monitor.sock 2>/dev/null | wc -l)
     if [ "$SOCKETS" -eq 0 ]; then
-        echo "✅ All Firecracker sockets cleaned up"
+        echo "✅ All QEMU sockets cleaned up"
     else
-        echo "⚠️  $SOCKETS Firecracker sockets remain"
+        echo "⚠️  $SOCKETS QEMU sockets remain"
     fi
     
     echo "✅ cleanup complete"
@@ -741,7 +614,7 @@ def cleanup_vm_resources(display=None):
     except Exception as e:
         error_msg = f"❌ Failed to cleanup: {e}"
         if display:
-            display.add_output(error_msg, important=True)
+            display.add_output(error_msg)
         else:
             click.echo(error_msg)
         return False
@@ -755,19 +628,19 @@ def cleanup():
 
 @vm.command()
 def diagnose():
-    """Diagnostic for Firecracker issues"""
+    """Diagnostic for QEMU TDX issues"""
     config = load_config()
     workspace = config["paths"]["workspace"]
 
-    click.echo("🔍 FIRECRACKER DIAGNOSTIC")
+    click.echo("🔍 QEMU TDX DIAGNOSTIC")
 
     # Process status
     try:
         result = remote_execute(
             config,
             """
-        pgrep -f firecracker >/dev/null && echo "✅ Firecracker running" || echo "❌ No Firecracker processes"
-        for pid in $(pgrep -f firecracker 2>/dev/null); do
+        pgrep -f qemu-system-x86_64 >/dev/null && echo "✅ QEMU running" || echo "❌ No QEMU processes"
+        for pid in $(pgrep -f qemu-system-x86_64 2>/dev/null); do
             echo "PID $pid: $(ps -o pid,rss,etime,cmd -p $pid --no-headers)"
         done
         """,
@@ -776,25 +649,23 @@ def diagnose():
     except Exception as e:
         click.echo(f"❌ Process check failed: {e}")
 
-    # Socket connectivity
+    # Monitor socket connectivity
     try:
         result = remote_execute(
             config,
             """
-        for socket in /tmp/firecracker-*.socket; do
-            if [ -S "$socket" ]; then
-                if timeout 2 curl -s --unix-socket "$socket" http://localhost/ >/dev/null 2>&1; then
-                    echo "✅ $socket - WORKING"
-                else
-                    echo "❌ $socket - FAILED"
-                fi
-            fi
-        done
+        if [ -S /tmp/qemu-monitor.sock ]; then
+            echo "✅ QEMU monitor socket exists"
+            # Test basic monitor command
+            echo "info status" | socat - UNIX-CONNECT:/tmp/qemu-monitor.sock 2>/dev/null | head -1 || echo "❌ Monitor not responding"
+        else
+            echo "❌ No QEMU monitor socket found"
+        fi
         """,
         )
         click.echo(result.stdout)
     except Exception as e:
-        click.echo(f"❌ Socket test failed: {e}")
+        click.echo(f"❌ Monitor test failed: {e}")
 
     # VM status
     try:
@@ -810,14 +681,32 @@ def diagnose():
     except Exception as e:
         click.echo(f"❌ VM check failed: {e}")
 
-    # Network
+    # Network and SSH
     try:
         result = remote_execute(
             config,
-            """
-        ip link show tap0 >/dev/null 2>&1 && echo "✅ tap0 interface exists" || echo "❌ No tap0 interface"
+            f"""
+        echo "🌐 Testing SSH connectivity..."
+        timeout 3 ssh -o ConnectTimeout=2 -o StrictHostKeyChecking=no -p {QEMU_SSH_PORT} root@localhost 'echo SSH_OK' 2>/dev/null && echo "✅ SSH responding" || echo "❌ SSH not responding"
+        
+        echo "🔍 Checking port forwarding..."
+        netstat -tlnp 2>/dev/null | grep :{QEMU_SSH_PORT} && echo "✅ Port {QEMU_SSH_PORT} listening" || echo "❌ Port {QEMU_SSH_PORT} not listening"
         """,
         )
         click.echo(result.stdout)
     except Exception as e:
         click.echo(f"❌ Network check failed: {e}")
+
+    # TDX support check
+    try:
+        result = remote_execute(
+            config,
+            """
+        echo "🔍 Checking TDX support..."
+        grep -i tdx /proc/cpuinfo >/dev/null && echo "✅ CPU has TDX features" || echo "❌ No TDX CPU features"
+        lsmod | grep -i tdx >/dev/null && echo "✅ TDX kernel modules loaded" || echo "❌ No TDX kernel modules"
+        """,
+        )
+        click.echo(result.stdout)
+    except Exception as e:
+        click.echo(f"❌ TDX check failed: {e}")
