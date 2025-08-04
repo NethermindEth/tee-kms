@@ -165,16 +165,17 @@ def start_qemu_tdx_vm_remote(workspace_dir, display):
     remote_execute(config, "pkill -f qemu-system-x86_64 2>/dev/null || true")
     time.sleep(1)
 
-    # Simple QEMU command with TDX support
+    # QEMU command with proper TDX configuration
     qemu_cmd = f"""
     cd {vm_dir} &&
     qemu-system-x86_64 \\
         -machine q35,kernel_irqchip=split,confidential-guest-support=tdx0 \\
         -object tdx-guest,id=tdx0 \\
-        -cpu host \\
+        -cpu host,-kvm-steal-time \\
         -enable-kvm \\
         -m 4G \\
         -smp 2 \\
+        -bios /usr/share/qemu/OVMF.fd \\
         -kernel vmlinux \\
         -initrd rootfs.img \\
         -append "console=ttyS0 root=/dev/ram0 rw quiet" \\
@@ -182,7 +183,6 @@ def start_qemu_tdx_vm_remote(workspace_dir, display):
         -virtfs local,path=rust-toolchain-bundle,mount_tag=rust,security_model=none,readonly=on \\
         -netdev user,id=net0,hostfwd=tcp::{QEMU_SSH_PORT}-:22 \\
         -device virtio-net-pci,netdev=net0 \\
-        -nographic \\
         -daemonize \\
         >> vm.log 2>&1
     """
@@ -297,6 +297,28 @@ def status():
             click.echo("❌ SSH: Not responding")
     except:
         click.echo("❌ SSH: Failed to test")
+
+    # Check TDX support
+    try:
+        click.echo("\n🔒 TDX Support:")
+        
+        # CPU TDX support
+        result = remote_execute(config, "grep -q tdx /proc/cpuinfo && echo 'yes' || echo 'no'")
+        cpu_tdx = "yes" in result.stdout
+        click.echo(f"{'✅' if cpu_tdx else '❌'} CPU: {'TDX supported' if cpu_tdx else 'No TDX support'}")
+        
+        # TDX kernel module
+        result = remote_execute(config, "lsmod | grep -q tdx && echo 'yes' || echo 'no'")
+        tdx_mod = "yes" in result.stdout
+        click.echo(f"{'✅' if tdx_mod else '❌'} Kernel: {'TDX module loaded' if tdx_mod else 'TDX module not loaded'}")
+        
+        # QEMU TDX support
+        result = remote_execute(config, "qemu-system-x86_64 -machine help 2>/dev/null | grep -q 'confidential-guest-support' && echo 'yes' || echo 'no'")
+        qemu_tdx = "yes" in result.stdout
+        click.echo(f"{'✅' if qemu_tdx else '❌'} QEMU: {'TDX support available' if qemu_tdx else 'No TDX support'}")
+        
+    except:
+        click.echo("❌ TDX check failed")
 
     # Show logs if available
     try:

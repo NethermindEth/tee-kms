@@ -149,6 +149,17 @@ def sync_current_state(display):
             display.add_output("❌ Not in a git repository")
             return False
 
+        # Get current branch name
+        current_branch_result = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True
+        )
+        if current_branch_result.returncode != 0:
+            display.add_output("❌ Failed to get current branch")
+            return False
+        
+        current_branch = current_branch_result.stdout.strip()
+        display.add_output(f"📊 Current branch: {current_branch}")
+
         display.add_output("📊 Checking for local changes...")
 
         has_changes = bool(
@@ -207,15 +218,19 @@ def sync_current_state(display):
             if has_changes:
                 display.add_output("🔀 Applying changes...")
                 apply_cmd = f"""cd {workspace} &&
-                    git fetch --force /tmp/sync.bundle HEAD:temp refs/stash:refs/stash &&
-                    git reset --hard temp &&
+                    git checkout -B temp-sync &&
+                    git fetch --force /tmp/sync.bundle HEAD:{current_branch} refs/stash:refs/stash &&
+                    git checkout -B {current_branch} {current_branch} &&
                     git diff refs/stash^1 refs/stash | git apply --whitespace=fix &&
+                    git branch -D temp-sync 2>/dev/null || true &&
                     rm /tmp/sync.bundle"""
             else:
                 display.add_output("🔀 Applying changes...")
                 apply_cmd = f"""cd {workspace} &&
-                    git fetch --force /tmp/sync.bundle &&
-                    git reset --hard FETCH_HEAD &&
+                    git checkout -B temp-sync &&
+                    git fetch --force /tmp/sync.bundle HEAD:{current_branch} &&
+                    git checkout -B {current_branch} {current_branch} &&
+                    git branch -D temp-sync 2>/dev/null || true &&
                     rm /tmp/sync.bundle"""
 
             result = remote_execute(config, apply_cmd)

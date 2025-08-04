@@ -27,7 +27,7 @@ let
     CONFIG_CC_PLATFORM=y
     CONFIG_ARCH_HAS_CC_PLATFORM=y
 
-    # QEMU virtualization requirements (replaces Firecracker)
+    # QEMU virtualization requirements
     CONFIG_VIRTIO=y
     CONFIG_VIRTIO_MENU=y
     CONFIG_VIRTIO_PCI=y
