@@ -42,61 +42,25 @@ def unit():
                 return False
             display.add_output("✓ Code synced successfully")
 
-            # Compile tests on host (no-run)
-            display.set_current_step("compile", "Compiling tests on host")
-            compile_cmd = f"""
-            cd {workspace} &&
-            export PATH="$HOME/.cargo/bin:$PATH" &&
-            echo "🔨 Compiling tests on host..." &&
-            cargo build --tests --bins &&
-            mkdir -p test-vm-instance/test-binaries &&
-            rm -rf test-vm-instance/test-binaries/* &&
-            find target/debug/deps -name "*-*" -type f -executable | grep -E "(test|spec)" | while read binary; do
-                echo "Found test binary: $(basename $binary)"
-                cp "$binary" test-vm-instance/test-binaries/
-            done &&
-            find target/debug -name "*test*" -type f -executable | while read binary; do
-                echo "Found test binary: $(basename $binary)"
-                cp "$binary" test-vm-instance/test-binaries/
-            done &&
-            echo "✅ Test binaries collected: $(ls test-vm-instance/test-binaries/ | wc -l) files"
-            """
 
-            try:
-                for line in remote_execute(config, compile_cmd.strip(), streaming=True):
-                    if line is None:
-                        display.send_heartbeat()
-                    else:
-                        display.add_output(line)
-                display.add_output("✅ Tests compiled on host")
-            except Exception as e:
-                display.add_output(f"❌ Test compilation failed: {e}")
-                display.clear_current_step()
-                return False
-
-            # Create test binaries image
-            if not create_test_binaries_volume(workspace, display):
-                display.add_output("❌ Failed to create test binaries volume")
-                return False
 
             if not ensure_test_vm(display):
                 display.add_output("❌ Failed to setup test VM")
                 return False
 
-            display.add_output("✅ Test binaries available in VM")
+            display.add_output("✅ TDX VM ready with Rust toolchain")
 
-            display.set_current_step("unit_tests", "Running pre-compiled tests in TDX VM")
+            display.set_current_step("unit_tests", "Running cargo test in TDX VM")
             test_cmd = f"""
             cd {workspace}/test-vm-instance &&
-            echo "🧪 Running pre-compiled tests in QEMU TDX VM..." &&
+            echo "🧪 Running cargo test in QEMU TDX VM..." &&
             ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p 2222 root@localhost "
-echo '🔧 Mounting test binaries...' &&
-mkdir -p /tests &&
-mount /dev/vdc /tests &&
-echo '📁 Test binaries mounted at /tests' &&
-ls -la /tests/ &&
-echo '🧪 Running test binaries...' &&
-/opt/runtime/bin/run-tests
+echo '🦀 Activating Rust toolchain...' &&
+source /opt/rust/activate &&
+echo '📁 Changing to workspace...' &&
+cd /workspace &&
+echo '🧪 Running cargo test...' &&
+cargo test
             "
             """
 
@@ -176,52 +140,4 @@ def integration():
         logger.close()
 
 
-def create_test_binaries_volume(workspace, display):
-    """Create test-binaries.ext4 using mke2fs directly from test binaries"""
-    config = load_config()
-    display.set_current_step("test-binaries-image", "Creating test binaries image")
 
-    cmd = f"""
-    cd {workspace} &&
-    mkdir -p test-vm-instance/test-binaries-mount &&
-    cp -r test-vm-instance/test-binaries/* test-vm-instance/test-binaries-mount/ 2>/dev/null || echo "No test binaries to copy" &&
-    
-    # Calculate dynamic size based on actual content
-    if [ -d test-vm-instance/test-binaries-mount ] && [ "$(ls -A test-vm-instance/test-binaries-mount)" ]; then
-        echo "📏 Calculating required filesystem size..."
-        TOTAL_BYTES=$(du -sb test-vm-instance/test-binaries-mount/ | cut -f1)
-        echo "Content size: $(numfmt --to=iec $TOTAL_BYTES)"
-        
-        # Add 100% padding for filesystem overhead, metadata, and safety margin
-        PADDED_BYTES=$((TOTAL_BYTES * 2))
-        
-        # Convert to MB and ensure minimum of 10MB
-        SIZE_MB=$((PADDED_BYTES / 1024 / 1024 + 1))
-        if [ $SIZE_MB -lt 10 ]; then
-            SIZE_MB=10
-        fi
-        
-        echo "Filesystem size: ${{SIZE_MB}}MB ($(numfmt --to=iec $((SIZE_MB * 1024 * 1024))))"
-    else
-        echo "No test binaries found, using minimum size"
-        SIZE_MB=10
-    fi &&
-    
-    rm -f test-vm-instance/test-binaries.ext4 &&
-    echo "🔨 Creating ext4 filesystem with ${{SIZE_MB}}MB..." &&
-    mke2fs -d test-vm-instance/test-binaries-mount/ -t ext4 test-vm-instance/test-binaries.ext4 ${{SIZE_MB}}M
-    """
-
-    try:
-        for line in remote_execute(config, cmd.strip(), streaming=True):
-            if line is None:
-                display.send_heartbeat()
-            else:
-                display.add_output(line)
-        display.add_output("✅ Test binaries image created at test-vm-instance/test-binaries.ext4")
-        display.clear_current_step()
-        return True
-    except Exception as e:
-        display.add_output(f"❌ Failed to create test binaries image: {e}")
-        display.clear_current_step()
-        return False

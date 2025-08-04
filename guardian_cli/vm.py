@@ -103,6 +103,9 @@ def build_vm(vm_nix_file_path: str, display) -> bool:
         return False
 
 
+
+
+
 def ensure_test_vm(display=None):
     """Ensure test VM is built and running (idempotent)"""
     config = load_config()
@@ -136,17 +139,20 @@ def ensure_test_vm(display=None):
         mkdir -p test-vm-instance &&
         cd test-vm-instance &&
         
-        # Copy all VM artifacts from single Nix build
+        # Copy VM artifacts from Nix build
         echo "📁 Setting up VM files from Nix store..."
-        rm -f vmlinux rootfs.img cargo-toolchain.ext4 2>/dev/null || true &&
+        rm -f vmlinux rootfs.img 2>/dev/null || true &&
         
-        # Copy all 3 artifacts from the unified build
+        # Copy VM artifacts from the build
         cp -L ../test-vm/vmlinux . && echo "✅ Copied vmlinux" &&
         cp -L ../test-vm/rootfs.img . && echo "✅ Copied rootfs.img" &&
-        cp -L ../test-vm/cargo-toolchain.ext4 . && echo "✅ Copied cargo-toolchain.ext4" &&
+        
+        # Copy Rust toolchain bundle
+        cp -L ../rust-toolchain-bundle . && echo "✅ Copied rust-toolchain-bundle" &&
         
         # Set permissions
-        chmod 644 vmlinux rootfs.img cargo-toolchain.ext4 &&
+        chmod 644 vmlinux rootfs.img &&
+        chmod -R 755 rust-toolchain-bundle &&
         
         # Kill existing VM if running
         if [ -f vm.pid ] && kill -0 $(cat vm.pid) 2>/dev/null; then
@@ -245,7 +251,7 @@ def start_qemu_tdx_vm_remote(workspace_dir, display):
             -initrd rootfs.img \\
             -append "console=ttyS0 root=/dev/ram0 rw quiet" \\
             -drive file=code.ext4,format=raw,if=virtio \\
-            -drive file=cargo-toolchain.ext4,format=raw,if=virtio,readonly=on \\
+            -virtfs local,path=rust-toolchain-bundle,mount_tag=rust,security_model=none,readonly=on \\
             -netdev user,id=net0,hostfwd=tcp::{QEMU_SSH_PORT}-:22 \\
             -device virtio-net-pci,netdev=net0 \\
             -serial stdio \\
@@ -255,18 +261,7 @@ def start_qemu_tdx_vm_remote(workspace_dir, display):
             >> vm.log 2>&1
         """
 
-        # Mount test binaries drive if it exists
-        test_binaries_path = f"{vm_dir}/test-binaries.ext4"
-        check_test_binaries = remote_execute(config, f"test -f {test_binaries_path} && echo 'exists'")
-        if "exists" in check_test_binaries.stdout:
-            display.add_output("🧪 Adding test binaries drive...")
-            qemu_cmd = qemu_cmd.replace(
-                "-netdev user",
-                f"-drive file=test-binaries.ext4,format=raw,if=virtio,readonly=on \\\\\\n            -netdev user"
-            )
-            display.add_output("✅ Test binaries will be mounted as /dev/vdc")
-        else:
-            display.add_output("⚠️ No test binaries drive found, skipping mount")
+
 
         display.add_output("🚀 Launching QEMU with TDX support...")
         
@@ -299,7 +294,7 @@ def start_qemu_tdx_vm_remote(workspace_dir, display):
         display.add_output(f"🌐 Guest IP: {TEST_VM_IP}")
         display.add_output(f"🔑 SSH: root@localhost:{QEMU_SSH_PORT}")
         display.add_output("💾 Code drive mounted as /dev/vda")
-        display.add_output("🦀 Runtime libraries mounted as /dev/vdb")
+        display.add_output("🦀 Rust toolchain mounted via 9p at /opt/rust")
 
         return True
 
@@ -429,13 +424,18 @@ def show_qemu_status(config, vm_dir):
     
     drives = [
         ("code", "code.ext4", "rw", "Code workspace"),
-        ("runtime", "cargo-toolchain.ext4", "ro", "Rust toolchain"),
-        ("tests", "test-binaries.ext4", "ro", "Test binaries")
+        ("rust", "rust-toolchain-bundle", "9p", "Rust toolchain (9p)")
     ]
     
     for drive_id, filename, mode, description in drives:
         path = f"{vm_dir}/{filename}"
-        size_cmd = f"[ -f '{path}' ] && numfmt --to=iec $(wc -c < '{path}') || echo 'missing'"
+        if mode == "9p":
+            # For 9p mounts, check if directory exists and get size
+            size_cmd = f"[ -d '{path}' ] && du -sh '{path}' | cut -f1 || echo 'missing'"
+        else:
+            # For regular files
+            size_cmd = f"[ -f '{path}' ] && numfmt --to=iec $(wc -c < '{path}') || echo 'missing'"
+        
         try:
             size_result = remote_execute(config, size_cmd)
             size = size_result.stdout.strip()

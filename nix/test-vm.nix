@@ -1,7 +1,7 @@
 { pkgs ? import <nixpkgs> { config.allowBroken = true; } }:
 
 let
-  cargoToolchain = import ./cargo-toolchain.nix { inherit pkgs; };
+  rustToolchainBundle = import ./rust-toolchain-bundle.nix { inherit pkgs; };
   
   # Kernel version
   kernelVersion = "6.15.4";
@@ -564,7 +564,7 @@ EOF
         
         // Create required directories
         system("/bin/mkdir -p /workspace");
-        system("/bin/mkdir -p /opt/runtime");
+        system("/bin/mkdir -p /opt/rust");
         system("/bin/mkdir -p /tests");
         system("/bin/mkdir -p /var/run");
         system("/bin/mkdir -p /var/empty");
@@ -597,8 +597,8 @@ EOF
         printf("📁 Mounting code drive...\n");
         mount("/dev/vda", "/workspace", "ext4", 0, NULL);
         
-        printf("🦀 Mounting runtime libraries...\n");
-        mount("/dev/vdb", "/opt/runtime", "ext4", MS_RDONLY, NULL);
+        printf("🦀 Mounting Rust toolchain bundle via 9p...\n");
+        mount("rust", "/opt/rust", "9p", MS_RDONLY, "trans=virtio");
         
         // Generate ephemeral host keys
         printf("🔑 Generating ephemeral SSH host keys...\n");
@@ -673,7 +673,9 @@ EOF
             system("dmesg | grep -i 'tdx\\|trust' | head -10 || echo 'No TDX/trust messages'");
         }
         
-         printf("🔌 SSH: Port 22 (root, any public key accepted)\n");
+         printf("🔌 SSH: Port 22 (root, empty password)\n");
+         printf("🦀 Rust toolchain available at /opt/rust\n");
+         printf("💡 Activate with: source /opt/rust/activate\n");
          printf("🐚 Dropping to BusyBox shell...\n");        
         // Drop to BusyBox shell
         execl("/bin/sh", "sh", NULL);
@@ -808,26 +810,26 @@ in pkgs.stdenv.mkDerivation {
     # Copy 3 core artifacts
     cp ${minimalKernel}/vmlinux $out/vmlinux
     cp ${minimalFilesystem} $out/rootfs.img
-    cp ${cargoToolchain} $out/cargo-toolchain.ext4
+    ln -s ${rustToolchainBundle} $out/rust-toolchain-bundle
     
     echo ""
     echo "🎉 TDX VM ARTIFACTS 🎉"
     echo ""
     echo "📦 vmlinux: $(numfmt --to=iec $(wc -c < $out/vmlinux))"
     echo "📦 rootfs.img: $(numfmt --to=iec $(wc -c < $out/rootfs.img))"
-    echo "📦 cargo-toolchain.ext4: $(numfmt --to=iec $(wc -c < $out/cargo-toolchain.ext4))"
-    echo "📦 Total: $(numfmt --to=iec $(($(wc -c < $out/vmlinux) + $(wc -c < $out/rootfs.img) + $(wc -c < $out/cargo-toolchain.ext4))))"
+    echo "📦 rust-toolchain-bundle: $(du -sh $out/rust-toolchain-bundle | cut -f1)"
     echo ""
-    echo "✅ Static kernel (vmlinux)"
+    echo "✅ Static TDX kernel (vmlinux)"
     echo "✅ Pure static userspace (rootfs.img)"
-    echo "✅ Runtime-only filesystem (cargo-toolchain.ext4)"
+    echo "✅ Complete Rust development environment (rust-toolchain-bundle)"
     echo ""
-    echo "🚀 Boot with: vmlinux + rootfs.img + cargo-toolchain.ext4"
+    echo "🚀 Boot with: vmlinux + rootfs.img + rust-toolchain-bundle (9p mount)"
     echo "🔌 SSH: root@<ip> (empty password - just press Enter)"
+    echo "🦀 Rust: source /opt/rust/activate"
   '';
   
   meta = with pkgs.lib; {
-    description = "Minimal TDX static userspace with working OpenSSH and runtime libraries";
+    description = "Minimal TDX static userspace with comprehensive Rust development environment";
     platforms = platforms.linux;
     license = licenses.mit;
   };
