@@ -1,7 +1,7 @@
 import click
 from .utils import remote_execute, TeeLogger, load_config, sync_current_state
 from .textual_display import launch_tui
-from .vm import ensure_test_vm, cleanup_vm_resources
+from .vm import is_running, cleanup_vm_resources
 
 
 
@@ -39,9 +39,62 @@ def unit():
 
 
 
-            if not ensure_test_vm(display):
-                display.add_output("❌ Failed to setup test VM")
-                return False
+            # Ensure test VM is ready
+            display.set_current_step("vm_check", "Checking if test VM is running")
+            config = load_config()
+            
+            if is_running(config):
+                display.add_output("✅ VM already running")
+            else:
+                display.add_output("🚀 Starting test VM...")
+                
+                # Step 1: Build VM if needed (only command that might need heartbeat)
+                display.set_current_step("vm_build", "Building test VM (if needed)")
+                build_cmd = f"cd {workspace} && (test -L test-vm || nix-build nix/test-vm.nix -o test-vm)"
+                try:
+                    for line in remote_execute(config, build_cmd, streaming=True):
+                        if line is None:
+                            display.send_heartbeat()  # Only for Nix build
+                        else:
+                            display.add_output(line)
+                except Exception as e:
+                    display.add_output(f"❌ VM build failed: {e}")
+                    return False
+                
+                # Step 2: Setup (fast, no heartbeat needed)
+                display.set_current_step("vm_setup", "Setting up VM files")
+                setup_cmd = f"""
+                cd {workspace} && pkill -f qemu-system-x86_64 2>/dev/null || true && sleep 1 &&
+                mkdir -p test-vm-instance && cd test-vm-instance && cp -L ../test-vm/* . 2>/dev/null || true
+                """
+                for line in remote_execute(config, setup_cmd.strip(), streaming=True):
+                    if line: display.add_output(line)
+                
+                # Step 3: Start QEMU (fast, no heartbeat needed)  
+                display.set_current_step("vm_start", "Starting QEMU TDX VM")
+                qemu_cmd = f"""
+                cd {workspace}/test-vm-instance &&
+                qemu-system-x86_64 -machine q35,confidential-guest-support=tdx0 -object tdx-guest,id=tdx0 \\
+                -cpu host -enable-kvm -m 4G -kernel vmlinux -initrd rootfs.img \\
+                -netdev user,id=net0,hostfwd=tcp::2222-:22 -device virtio-net-pci,netdev=net0 \\
+                -nographic -daemonize
+                """
+                for line in remote_execute(config, qemu_cmd.strip(), streaming=True):
+                    if line: display.add_output(line)
+                
+                # Step 4: Wait for SSH (fast, no heartbeat needed)
+                display.set_current_step("vm_ssh", "Waiting for SSH ready")
+                ssh_cmd = f"""
+                for i in {{1..10}}; do
+                    if ssh -o ConnectTimeout=2 -o StrictHostKeyChecking=no -p 2222 root@localhost "echo ready" 2>/dev/null; then
+                        echo "✅ SSH ready"; break
+                    fi
+                    [ $i -eq 10 ] && echo "❌ SSH timeout" && exit 1
+                    echo "Waiting... ($i/10)"; sleep 1
+                done
+                """
+                for line in remote_execute(config, ssh_cmd.strip(), streaming=True):
+                    if line: display.add_output(line)
 
             display.add_output("✅ TDX VM ready with Rust toolchain")
 
