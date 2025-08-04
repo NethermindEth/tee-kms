@@ -119,48 +119,20 @@ def _stream_command(ssh_args, timeout):
 
 
 def remote_interactive_ssh(config: dict, target_command: str = None):
-    """Interactive SSH - direct connection to VM through ProxyCommand"""
+    """Interactive SSH to QEMU VM through remote host"""
     remote = config["remote"]
     host = remote["host"]
     user = remote["username"]
     port = remote.get("port", 22)
     ssh_key = remote["ssh_key"]
 
-    # Build SSH command with ProxyCommand to tunnel through remote host
-    ssh_args = [
-        "ssh",
-        "-o",
-        "StrictHostKeyChecking=no",
-        "-o",
-        "UserKnownHostsFile=/dev/null",
-        "-o",
-        "ConnectTimeout=10",
-        "-o",
-        "PubkeyAuthentication=no",  # VM disables pubkey auth
-        "-o",
-        "PasswordAuthentication=yes",  # VM uses password auth
-        "-o",
-        "PreferredAuthentications=password",  # Force password auth
-    ]
-
-    # Request TTY for interactive sessions
-    if not target_command:
-        ssh_args.extend(["-t"])
-
-    # Add ProxyCommand to tunnel through remote host
-    proxy_cmd = f"ssh -i {ssh_key} -o StrictHostKeyChecking=accept-new -W %h:%p {user}@{host}"
-    if port != 22:
-        proxy_cmd = f"ssh -i {ssh_key} -p {port} -o StrictHostKeyChecking=accept-new -W %h:%p {user}@{host}"
-
-    ssh_args.extend(["-o", f"ProxyCommand={proxy_cmd}"])
-
+    # SSH to remote host, then SSH to QEMU VM
     if target_command:
-        ssh_args.extend(["root@172.16.0.2", target_command])
+        cmd = f'ssh -i {ssh_key} -p {port} {user}@{host} "ssh -o StrictHostKeyChecking=no -p 2222 root@localhost \\"{target_command}\\""'
     else:
-        # Direct interactive session to VM
-        ssh_args.append("root@172.16.0.2")
-
-    return subprocess.run(ssh_args)
+        cmd = f'ssh -i {ssh_key} -p {port} -t {user}@{host} "ssh -o StrictHostKeyChecking=no -p 2222 -t root@localhost"'
+    
+    return subprocess.run(cmd, shell=True)
 
 
 def sync_current_state(display):

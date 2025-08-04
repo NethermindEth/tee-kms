@@ -103,10 +103,10 @@ def ssh(command):
                                     display.add_output(line)
                             display.clear_current_step()
                             display.add_output("✓ Command completed successfully")
-                            display.add_output(f"📝 Full log saved to: {log_file_path}")
+                            display.add_output(f"📝 Full log saved to: logs/guardian_ssh.log")
                         except Exception as e:
                             display.add_output(f"❌ Command failed: {e}")
-                            display.add_output(f"📝 Full log saved to: {log_file_path}")
+                            display.add_output(f"📝 Full log saved to: logs/guardian_ssh.log")
                             display.clear_current_step()
 
                     execute_work(work_func)
@@ -118,13 +118,8 @@ def ssh(command):
         if is_vm_running_and_ready():
             click.echo("✓ VM already running and ready - connecting directly")
         else:
-            # ruff: noqa: E402
-            from .vm import sync_and_ensure_test_vm
-
-            click.echo("VM not ready - performing setup...")
-            if not sync_and_ensure_test_vm():
-                click.echo("❌ Failed to setup test VM")
-                return
+            click.echo("❌ VM not ready - run 'guardian test unit' first")
+            return
 
         try:
             from .utils import remote_interactive_ssh

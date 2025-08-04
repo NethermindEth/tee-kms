@@ -47,7 +47,7 @@ class GuardianSetup:
             client.connect(hostname=host, username=username, key_filename=ssh_key, timeout=10)
 
             setup_cmd = f"""
-            mkdir -p {workspace}/{{tests,logs,vms,images,vm-configs}} &&
+            mkdir -p {workspace}/{{tests,logs}} &&
             python3 -m pip install --user pytest pytest-asyncio aiohttp requests
             """
 
@@ -65,9 +65,7 @@ class GuardianSetup:
                 "remote": {"host": host, "username": username, "port": 22, "ssh_key": ssh_key},
                 "paths": {
                     "workspace": workspace,
-                    "vm_configs": f"{workspace}/vm-configs",
                     "logs": f"{workspace}/logs",
-                    "firecracker": f"{workspace}/firecracker",
                 },
                 "connection": {"pool_size": 3, "keepalive_interval": 30, "timeout": 300},
             }

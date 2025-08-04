@@ -2,7 +2,7 @@ import click
 from .utils import remote_execute, TeeLogger, load_config, sync_current_state
 from .textual_display import launch_tui
 from .vm import ensure_test_vm, cleanup_vm_resources
-from .network import setup_host_networking
+
 
 
 @click.group()
@@ -29,12 +29,7 @@ def unit():
             else:
                 display.add_output("✅ Previous instances cleaned up")
 
-            display.set_current_step("network", "Setting up fresh network configuration")
-            display.add_output("🌐 Setting up networking...")
-            if not setup_host_networking():
-                display.add_output("❌ Network setup failed")
-                return False
-            display.add_output("✅ Network configured")
+
 
             display.set_current_step("sync", "Syncing code to remote host")
             if not sync_current_state(display):
@@ -112,12 +107,8 @@ def integration():
 
             cmd = f"""
             cd {workspace} &&
-            echo "🚀 Starting production cluster..." &&
-            ./scripts/setup-test-cluster.sh &&
             echo "🧪 Running integration tests..." &&
-            GUARDIAN_TEST_VM=node1 python3 -m pytest tests/ -v -k "not test_chaos" &&
-            echo "🛑 Stopping production cluster..." &&
-            ./scripts/stop-test-cluster.sh
+            python3 -m pytest tests/ -v -k "not test_chaos"
             """
 
             display.set_current_step("integration_tests", "Running Python integration tests")
