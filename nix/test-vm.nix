@@ -179,6 +179,18 @@ let
     CONFIG_ROUTE y
     CONFIG_NETSTAT y
     CONFIG_PING y
+    CONFIG_GREP y
+    CONFIG_HEAD y
+    CONFIG_TAIL y
+    CONFIG_WC y
+    CONFIG_SORT y
+    CONFIG_UNIQ y
+    CONFIG_CUT y
+    CONFIG_TR y
+    CONFIG_SED y
+    CONFIG_FIND y
+    CONFIG_XARGS y
+    CONFIG_TEE y
     
     # Size optimizations
     CONFIG_INSTALL_NO_USR y

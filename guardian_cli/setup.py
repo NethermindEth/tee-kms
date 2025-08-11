@@ -90,3 +90,167 @@ class GuardianSetup:
         except Exception as e:
             click.echo(f"❌ Setup failed: {e}")
             raise click.Abort()
+
+
+def verify_tdx_installation():
+    """Verify TDX installation with minimal checks"""
+    return """
+    test -f /usr/share/qemu/OVMF_CODE.fd || test -f /usr/share/OVMF/OVMF_CODE.fd &&
+    qemu-system-x86_64 --help | grep -q tdx &&
+    echo "✅ TDX installation verified"
+    """
+
+
+def setup_host():
+    from .utils import remote_execute, TeeLogger, load_config
+    from .textual_display import launch_tui
+
+    config = load_config()
+    logger = TeeLogger("logs/guardian_setup_host.log")
+
+    try:
+        display = launch_tui(logger, "Guardian TDX Host Setup")
+        with display.live_display() as execute_work:
+
+            def work_func(display):
+                # Check Ubuntu 24.04 exactly
+                os_check_cmd = """
+                if [ "$(lsb_release -rs 2>/dev/null)" != "24.04" ]; then
+                    echo "❌ TDX requires Ubuntu 24.04 LTS exactly"
+                    echo "💡 Current version: $(lsb_release -ds 2>/dev/null || echo 'Unknown')"
+                    exit 1
+                fi
+                echo "✅ Ubuntu 24.04 LTS detected"
+                """
+
+                # Install Intel TDX stack
+                install_cmd = """
+                echo "📦 Installing Intel TDX stack..."
+                cd /tmp
+                
+                # Download Intel TDX tools
+                wget -q https://github.com/intel/tdx-tools/releases/download/2024.01.05/linux-image-tdx_6.8.0_amd64.deb || {
+                    echo "❌ Failed to download TDX kernel"
+                    exit 1
+                }
+                
+                wget -q https://github.com/intel/tdx-tools/releases/download/2024.01.05/qemu-tdx_8.1.0_amd64.deb || {
+                    echo "❌ Failed to download TDX QEMU"
+                    exit 1
+                }
+                
+                wget -q https://github.com/intel/tdx-tools/releases/download/2024.01.05/TDVF.fd || {
+                    echo "❌ Failed to download TDVF firmware"
+                    exit 1
+                }
+                
+                # Install packages
+                sudo dpkg -i linux-image-tdx_6.8.0_amd64.deb || {
+                    echo "❌ Failed to install TDX kernel"
+                    exit 1
+                }
+                
+                sudo dpkg -i qemu-tdx_8.1.0_amd64.deb || {
+                    echo "❌ Failed to install TDX QEMU"
+                    exit 1
+                }
+                
+                # Install TDVF firmware
+                sudo mkdir -p /usr/share/qemu
+                sudo cp TDVF.fd /usr/share/qemu/ || {
+                    echo "❌ Failed to install TDVF firmware"
+                    exit 1
+                }
+                
+                echo "✅ Intel TDX stack installed"
+                """
+
+                # Configure GRUB
+                grub_cmd = """
+                echo "⚙️ Configuring GRUB for TDX..."
+                
+                # Backup current GRUB config
+                sudo cp /etc/default/grub /etc/default/grub.backup
+                
+                # Add TDX kernel parameters
+                if ! grep -q "kvm_intel.tdx=on" /etc/default/grub; then
+                    sudo sed -i 's/GRUB_CMDLINE_LINUX=""/GRUB_CMDLINE_LINUX="kvm_intel.tdx=on nohibernate"/' /etc/default/grub
+                    sudo sed -i 's/GRUB_CMDLINE_LINUX="\\([^"]*\\)"/GRUB_CMDLINE_LINUX="\\1 kvm_intel.tdx=on nohibernate"/' /etc/default/grub
+                fi
+                
+                # Update GRUB
+                sudo update-grub || {
+                    echo "❌ Failed to update GRUB"
+                    exit 1
+                }
+                
+                echo "✅ GRUB configured for TDX"
+                """
+
+                # Final verification
+                verify_cmd = """
+                echo "🔍 Verifying TDX installation..."
+                
+                # Check kernel installed
+                if [ ! -f /boot/vmlinuz-6.8.0-tdx ]; then
+                    echo "❌ TDX kernel not found"
+                    exit 1
+                fi
+                
+                # Check QEMU TDX
+                if ! qemu-system-x86_64 --version | grep -q tdx; then
+                    echo "❌ TDX QEMU not installed"
+                    exit 1
+                fi
+                
+                # Check TDVF
+                if [ ! -f /usr/share/qemu/TDVF.fd ]; then
+                    echo "❌ TDVF firmware not found"
+                    exit 1
+                fi
+                
+                echo "✅ TDX installation verified"
+                echo ""
+                echo "🔄 REBOOT REQUIRED to enable TDX kernel"
+                echo "💡 Run 'sudo reboot' then test with 'guardian vm diagnose'"
+                """
+
+                try:
+                    display.set_current_step("check", "Checking OS compatibility")
+                    for line in remote_execute(config, os_check_cmd.strip(), streaming=True):
+                        if line is None:
+                            display.send_heartbeat()
+                        else:
+                            display.add_output(line)
+
+                    display.set_current_step("install", "Installing Intel TDX stack")
+                    for line in remote_execute(config, install_cmd.strip(), streaming=True):
+                        if line is None:
+                            display.send_heartbeat()
+                        else:
+                            display.add_output(line)
+
+                    display.set_current_step("grub", "Configuring GRUB")
+                    for line in remote_execute(config, grub_cmd.strip(), streaming=True):
+                        if line is None:
+                            display.send_heartbeat()
+                        else:
+                            display.add_output(line)
+
+                    display.set_current_step("verify", "Verifying installation")
+                    for line in remote_execute(config, verify_cmd.strip(), streaming=True):
+                        if line is None:
+                            display.send_heartbeat()
+                        else:
+                            display.add_output(line)
+
+                    display.clear_current_step()
+                    display.add_output("✅ TDX host setup complete!")
+
+                except Exception as e:
+                    display.add_output(f"❌ Setup failed: {e}")
+                    display.clear_current_step()
+
+            execute_work(work_func)
+    finally:
+        logger.close()

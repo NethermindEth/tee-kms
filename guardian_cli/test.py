@@ -4,7 +4,6 @@ from .textual_display import launch_tui
 from .vm import is_running, cleanup_vm_resources
 
 
-
 @click.group()
 def test():
     """Test execution"""
@@ -29,25 +28,20 @@ def unit():
             else:
                 display.add_output("✅ Previous instances cleaned up")
 
-
-
             display.set_current_step("sync", "Syncing code to remote host")
             if not sync_current_state(display):
                 display.add_output("❌ Failed to sync code")
                 return False
             display.add_output("✓ Code synced successfully")
 
-
-
             # Ensure test VM is ready
             display.set_current_step("vm_check", "Checking if test VM is running")
-            config = load_config()
-            
+
             if is_running(config):
                 display.add_output("✅ VM already running")
             else:
                 display.add_output("🚀 Starting test VM...")
-                
+
                 # Step 1: Build VM if needed (only command that might need heartbeat)
                 display.set_current_step("vm_build", "Building test VM (if needed)")
                 build_cmd = f"cd {workspace} && (test -L test-vm || nix-build nix/test-vm.nix -o test-vm)"
@@ -60,7 +54,7 @@ def unit():
                 except Exception as e:
                     display.add_output(f"❌ VM build failed: {e}")
                     return False
-                
+
                 # Step 2: Setup (fast, no heartbeat needed)
                 display.set_current_step("vm_setup", "Setting up VM files")
                 setup_cmd = f"""
@@ -68,9 +62,10 @@ def unit():
                 mkdir -p test-vm-instance && cd test-vm-instance && cp -L ../test-vm/* . 2>/dev/null || true
                 """
                 for line in remote_execute(config, setup_cmd.strip(), streaming=True):
-                    if line: display.add_output(line)
-                
-                # Step 3: Start QEMU (fast, no heartbeat needed)  
+                    if line:
+                        display.add_output(line)
+
+                # Step 3: Start QEMU (fast, no heartbeat needed)
                 display.set_current_step("vm_start", "Starting QEMU TDX VM")
                 qemu_cmd = f"""
                 cd {workspace}/test-vm-instance &&
@@ -80,8 +75,9 @@ def unit():
                 -nographic -daemonize
                 """
                 for line in remote_execute(config, qemu_cmd.strip(), streaming=True):
-                    if line: display.add_output(line)
-                
+                    if line:
+                        display.add_output(line)
+
                 # Step 4: Wait for SSH (fast, no heartbeat needed)
                 display.set_current_step("vm_ssh", "Waiting for SSH ready")
                 ssh_cmd = f"""
@@ -94,7 +90,8 @@ def unit():
                 done
                 """
                 for line in remote_execute(config, ssh_cmd.strip(), streaming=True):
-                    if line: display.add_output(line)
+                    if line:
+                        display.add_output(line)
 
             display.add_output("✅ TDX VM ready with Rust toolchain")
 
@@ -182,6 +179,3 @@ def integration():
 
     finally:
         logger.close()
-
-
-

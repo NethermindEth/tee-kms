@@ -1,7 +1,4 @@
 import click
-import subprocess
-import os
-from .utils import load_config
 
 
 @click.group()
@@ -38,7 +35,7 @@ def setup():
 @cli.command()
 def config():
     """Show current configuration"""
-    from .utils import format_table
+    from .utils import format_table, load_config
 
     config = load_config()
 
@@ -55,74 +52,9 @@ def config():
 @cli.command("setup-host")
 def setup_host():
     """Setup TDX host infrastructure (build and install TDVF)"""
-    from .utils import remote_execute, TeeLogger
-    from .textual_display import launch_tui
-    
-    config = load_config()
-    logger = TeeLogger("logs/guardian_setup_host.log")
-    
-    try:
-        display = launch_tui(logger, "Guardian TDX Host Setup")
-        with display.live_display() as execute_work:
-            def work_func(display):
-                setup_cmd = """
-                set -e
-                echo "📦 Installing build dependencies..."
-                sudo apt update && sudo apt install -y build-essential nasm iasl uuid-dev python3 git
-                
-                echo "📥 Setting up build directory..."
-                mkdir -p ~/guardian-tdvf-build
-                cd ~/guardian-tdvf-build
-                
-                if [ ! -d "edk2-staging" ]; then
-                    echo "📥 Cloning EDK2-staging TDVF branch..."
-                    git clone https://github.com/tianocore/edk2-staging.git -b TDVF
-                else
-                    echo "🔄 Updating existing EDK2-staging..."
-                    cd edk2-staging && git pull && cd ..
-                fi
-                
-                cd edk2-staging
-                echo "🔄 Updating submodules..."
-                git submodule update --init --recursive
-                
-                echo "🔨 Building TDVF (30-60 minutes)..."
-                export WORKSPACE=$PWD
-                export PACKAGES_PATH=$PWD
-                source edksetup.sh
-                build -a X64 -t GCC5 -p OvmfPkg/IntelTdx/IntelTdxX64.dsc -b RELEASE
-                
-                echo "📦 Installing TDVF..."
-                sudo mkdir -p /usr/share/qemu/tdvf
-                sudo cp Build/IntelTdx/RELEASE_GCC5/FV/OVMF.fd /usr/share/qemu/tdvf/TDVF.fd
-                sudo cp Build/IntelTdx/RELEASE_GCC5/FV/OVMF_VARS.fd /usr/share/qemu/tdvf/TDVF_VARS.fd
-                sudo chmod 644 /usr/share/qemu/tdvf/*
-                
-                echo "✅ TDVF installation complete!"
-                echo "📁 TDVF installed to: /usr/share/qemu/tdvf/"
-                echo "🔨 Build directory: ~/guardian-tdvf-build"
-                """
-                
-                try:
-                    for line in remote_execute(config, setup_cmd.strip(), streaming=True):
-                        if line is None:
-                            display.send_heartbeat()
-                        else:
-                            display.add_output(line)
-                    
-                    display.add_output("✅ Host TDX setup complete!")
-                    display.add_output("")
-                    display.add_output("Next steps:")
-                    display.add_output("  guardian setup        # Configure remote development")
-                    display.add_output("  guardian test unit    # Test TDX functionality")
-                    
-                except Exception as e:
-                    display.add_output(f"❌ Setup failed: {e}")
-                    display.add_output("Check that you have sudo access and TDX hardware support")
-            
-            execute_work(work_func)
-    finally:
-        logger.close()
+    from .setup import setup_host
+
+    setup_host()
 
 
 @cli.command()
