@@ -51,8 +51,8 @@ def config():
 
 @cli.command("setup-host")
 def setup_host():
-    """Setup TDX host infrastructure (build and install TDVF)"""
-    from .setup import setup_host
+    """Setup TDX host infrastructure using Canonical's official method"""
+    from .vm import setup_host
 
     setup_host()
 

@@ -1,15 +1,56 @@
-"""Minimal VM management using QEMU native tools"""
+"""Minimal TDX setup using Canonical's official method"""
 
 import click
 import json
-from .utils import remote_execute, load_config
+from .utils import remote_execute, load_config, TeeLogger
+from .textual_display import launch_tui
 
 QMP_SOCKET = "/tmp/guardian-qmp.sock"
 SSH_PORT = 2222
 
 
+def setup_host():
+    """Setup TDX host using Canonical's official method"""
+    config = load_config()
+    logger = TeeLogger("logs/guardian_setup_host.log")
+
+    try:
+        display = launch_tui(logger, "Guardian TDX Host Setup")
+        with display.live_display() as execute_work:
+
+            def work_func(display):
+                # Clone Canonical TDX repository
+                display.set_current_step("clone", "Cloning Canonical TDX repository")
+                for line in remote_execute(config, """
+                    cd /tmp && rm -rf tdx &&
+                    git clone https://github.com/canonical/tdx.git
+                """.strip(), streaming=True):
+                    if line is None:
+                        display.send_heartbeat()
+                    else:
+                        display.add_output(line)
+
+                # Run Canonical setup script
+                display.set_current_step("install", "Installing TDX stack")
+                for line in remote_execute(config, """
+                    cd /tmp/tdx && sudo ./setup-tdx-host.sh
+                """.strip(), streaming=True):
+                    if line is None:
+                        display.send_heartbeat()
+                    else:
+                        display.add_output(line)
+
+                display.clear_current_step()
+                display.add_output("✅ TDX host setup complete!")
+                display.add_output("🔄 Reboot required: sudo reboot")
+
+            execute_work(work_func)
+    finally:
+        logger.close()
+
+
 def qmp_cmd(config, command, **args):
-    """Send QMP command via socat"""
+    """Send QMP command"""
     cmd_json = json.dumps({"execute": command, "arguments": args})
     result = remote_execute(config, f"echo '{cmd_json}' | socat - unix-connect:{QMP_SOCKET} 2>/dev/null")
     try:
@@ -19,11 +60,10 @@ def qmp_cmd(config, command, **args):
 
 
 def is_running(config):
-    """Check if VM is running via QMP or process"""
+    """Check if VM is running"""
     status = qmp_cmd(config, "query-status")
     if status and status.get("return", {}).get("status") == "running":
         return True
-    # Fallback to process check
     result = remote_execute(config, "pgrep -f qemu-system-x86_64 >/dev/null")
     return result.returncode == 0
 
@@ -46,169 +86,102 @@ def list():
 
 @vm.command()
 def status():
-    """Show VM status via QMP"""
+    """Show VM status"""
     config = load_config()
-
     if not is_running(config):
         click.echo("⚫ VM Status: Stopped")
         return
 
     click.echo("🟢 VM Status: Running")
-
-    # Get VM info via QMP
-    if version := qmp_cmd(config, "query-version"):
-        qemu = version.get("return", {}).get("qemu", {})
-        click.echo(f"📋 QEMU: {qemu.get('major', 0)}.{qemu.get('minor', 0)}.{qemu.get('micro', 0)}")
-
-    if cpus := qmp_cmd(config, "query-cpus-fast"):
-        click.echo(f"🖥️  CPUs: {len(cpus.get('return', []))}")
-
-    # Test SSH
-    result = remote_execute(
-        config,
-        f'ssh -o ConnectTimeout=2 -o StrictHostKeyChecking=no -p {SSH_PORT} root@localhost "echo connected" 2>/dev/null',
-    )
+    result = remote_execute(config, f'ssh -o ConnectTimeout=2 -o StrictHostKeyChecking=no -p {SSH_PORT} root@localhost "echo connected" 2>/dev/null')
     ssh_status = "✅ Connected" if "connected" in result.stdout else "❌ Not responding"
     click.echo(f"🔑 SSH: {ssh_status}")
 
 
 @vm.command()
-def monitor():
-    """Connect to QEMU monitor (QMP)"""
-    config = load_config()
-    click.echo(f"🔧 Connecting to QMP: {QMP_SOCKET}")
-    click.echo('💡 Try: {"execute": "query-status"}')
-    try:
-        remote_execute(config, f"socat - unix-connect:{QMP_SOCKET}", interactive=True)
-    except KeyboardInterrupt:
-        click.echo("\n👋 Monitor session ended")
-
-
-@vm.command()
-@click.option("--follow", "-f", is_flag=True, help="Follow log output")
-def logs(follow):
-    """Show QEMU logs"""
-    config = load_config()
-    workspace = config["paths"]["workspace"]
-    log_file = f"{workspace}/test-vm-instance/vm.log"
-
-    if follow:
-        cmd = f"tail -f {log_file} 2>/dev/null || echo 'No logs found'"
-        try:
-            for line in remote_execute(config, cmd, streaming=True):
-                if line is not None:
-                    click.echo(line)
-        except KeyboardInterrupt:
-            click.echo("\n📝 Log following stopped")
-    else:
-        result = remote_execute(config, f"cat {log_file} 2>/dev/null || echo 'No logs found'")
-        click.echo(result.stdout)
-
-
-@vm.command()
 @click.argument("vm_name", required=False, default="guardian-tdx-vm")
 def kill(vm_name):
-    """Kill QEMU VM (defaults to guardian-tdx-vm)"""
+    """Kill QEMU VM"""
     config = load_config()
-    
     qmp_result = qmp_cmd(config, "quit")
     if qmp_result:
         click.echo(f"✅ VM '{vm_name}' killed")
     else:
         click.echo(f"⚫ No VM '{vm_name}' running")
 
+
 @vm.command()
 def cleanup():
     """Clean up VM resources"""
     config = load_config()
     workspace = config["paths"]["workspace"]
-
-    click.echo("🧹 Cleaning up VM resources...")
-    remote_execute(config, "pkill -f qemu-system-x86_64 2>/dev/null || true")
+    remote_execute(config, f"pkill -f qemu-system-x86_64 2>/dev/null || true")
     remote_execute(config, f"rm -rf {workspace}/test-vm-instance/ {workspace}/test-vm {QMP_SOCKET}")
     click.echo("✅ Cleanup complete")
 
 
 @vm.command()
 def diagnose():
-    """Comprehensive TDX infrastructure diagnostics"""
+    """TDX diagnostics"""
     config = load_config()
-    workspace = config["paths"]["workspace"]
     
     click.echo("🔍 TDX Infrastructure Diagnostics")
     
-    # Hardware
-    click.echo("\n🖥️  Hardware:")
-    result = remote_execute(config, "lscpu | grep 'Model name' | cut -d: -f2")
-    click.echo(f"   CPU: {result.stdout.strip()}")
-    result = remote_execute(config, "grep -o tdx /proc/cpuinfo | head -1")
-    click.echo(f"   {'✅' if 'tdx' in result.stdout else '❌'} TDX CPU features")
-    result = remote_execute(config, "[ -c /dev/cpu/0/msr ] && rdmsr 0x982 2>/dev/null | grep -q . && echo enabled || echo disabled")
-    click.echo(f"   {'✅' if 'enabled' in result.stdout else '❌'} TDX MSR: {result.stdout.strip()}")
+    # TDX Kernel
+    result = remote_execute(config, "dpkg -l | grep linux-intel | head -1 || echo 'Not installed'")
+    kernel_status = "✅ Installed" if "linux-intel" in result.stdout else "❌ Not installed"
+    click.echo(f"\n🐧 TDX Kernel: {kernel_status}")
+    if "linux-intel" in result.stdout:
+        version = result.stdout.split()[2] if len(result.stdout.split()) > 2 else "unknown"
+        click.echo(f"   Version: {version}")
     
-    # Kernel
-    click.echo("\n🐧 Kernel:")
-    result = remote_execute(config, "uname -r")
-    click.echo(f"   Version: {result.stdout.strip()}")
-    result = remote_execute(config, "lsmod | grep -E '(kvm|tdx)' | wc -l")
-    click.echo(f"   {'✅' if int(result.stdout.strip()) > 0 else '❌'} KVM/TDX modules: {result.stdout.strip()} loaded")
-    result = remote_execute(config, "[ -c /dev/kvm ] && echo yes || echo no")
-    click.echo(f"   {'✅' if 'yes' in result.stdout else '❌'} /dev/kvm available")
+    # QEMU TDX Support
+    result = remote_execute(config, "qemu-system-x86_64 -machine help | grep tdx | wc -l")
+    tdx_machines = int(result.stdout.strip()) if result.stdout.strip().isdigit() else 0
+    qemu_status = "✅ Available" if tdx_machines > 0 else "❌ Not available"
+    click.echo(f"\n🔧 QEMU TDX: {qemu_status}")
+    if tdx_machines > 0:
+        click.echo(f"   TDX machine types: {tdx_machines}")
     
-    # QEMU
-    click.echo("\n🔧 QEMU:")
-    result = remote_execute(config, "qemu-system-x86_64 --version | head -1")
-    click.echo(f"   Version: {result.stdout.strip()}")
-    result = remote_execute(config, "qemu-system-x86_64 -machine help | grep -i tdx | wc -l")
-    click.echo(f"   {'✅' if int(result.stdout.strip()) > 0 else '❌'} TDX machine types: {result.stdout.strip()}")
+    # TDX Module Status
+    result = remote_execute(config, "dmesg | grep 'tdx: TDX module initialized' || echo 'Not found'")
+    module_status = "✅ Initialized" if "initialized" in result.stdout else "❌ Not initialized"
+    click.echo(f"\n🔒 TDX Module: {module_status}")
     
     # TDVF Firmware
-    click.echo("\n🔒 TDVF Firmware:")
+    workspace = config["paths"]["workspace"]
     tdvf_paths = [f"{workspace}/TDVF.fd", "/usr/share/qemu/TDVF.fd", "/usr/share/edk2/ovmf/TDVF.fd"]
     tdvf_found = False
     for path in tdvf_paths:
-        result = remote_execute(config, f"[ -f {path} ] && stat -c %s {path} || echo missing")
-        if "missing" not in result.stdout:
-            size_mb = int(result.stdout.strip()) / (1024 * 1024)
-            click.echo(f"   ✅ Found: {path} ({size_mb:.1f} MB)")
+        result = remote_execute(config, f"[ -f {path} ] && echo 'found' || echo 'missing'")
+        if "found" in result.stdout:
+            click.echo(f"\n🔐 TDVF Firmware: ✅ Found at {path}")
             tdvf_found = True
             break
     if not tdvf_found:
-        click.echo("   ❌ TDVF not found - run 'guardian setup-host'")
-    
-    # VM Resources
-    click.echo("\n📁 VM Resources:")
-    vm_files = ["vmlinux", "rootfs.img", "code.ext4", "cargo-toolchain.ext4", "test-binaries.ext4"]
-    for file in vm_files:
-        result = remote_execute(config, f"[ -f {workspace}/test-vm-instance/{file} ] && stat -c %s {workspace}/test-vm-instance/{file} || echo missing")
-        if "missing" in result.stdout:
-            click.echo(f"   ❌ {file}: missing")
-        else:
-            size_mb = int(result.stdout.strip()) / (1024 * 1024)
-            click.echo(f"   ✅ {file}: {size_mb:.1f} MB")
+        click.echo(f"\n🔐 TDVF Firmware: ❌ Not found")
     
     # Current VM
-    click.echo("\n🚀 Current VM:")
     running = is_running(config)
-    click.echo(f"   {'✅' if running else '❌'} QEMU: {'Running' if running else 'Stopped'}")
+    click.echo(f"\n🚀 Current VM: {'✅ Running' if running else '❌ Stopped'}")
     if running:
-        result = remote_execute(config, f'ssh -o ConnectTimeout=2 -o StrictHostKeyChecking=no -p {SSH_PORT} root@localhost "echo OK" 2>/dev/null')
-        click.echo(f"   {'✅' if 'OK' in result.stdout else '❌'} SSH: {'Connected' if 'OK' in result.stdout else 'Failed'}")
-        if 'OK' in result.stdout:
-            result = remote_execute(config, f'ssh -o ConnectTimeout=2 -o StrictHostKeyChecking=no -p {SSH_PORT} root@localhost "[ -c /dev/tdx_guest ] && echo yes || echo no" 2>/dev/null')
-            click.echo(f"   {'✅' if 'yes' in result.stdout else '❌'} TDX Guest: {'Active' if 'yes' in result.stdout else 'Inactive'}")
+        result = remote_execute(config, f'ssh -o ConnectTimeout=2 -o StrictHostKeyChecking=no -p {SSH_PORT} root@localhost "[ -c /dev/tdx_guest ] && echo yes || echo no" 2>/dev/null')
+        if 'yes' in result.stdout:
+            click.echo("   TDX Guest: ✅ Active")
+        elif 'no' in result.stdout:
+            click.echo("   TDX Guest: ❌ Inactive")
     
-    click.echo("\n💡 Run 'guardian setup-host' to fix infrastructure issues")
+    if kernel_status == "❌ Not installed" or qemu_status == "❌ Not available":
+        click.echo("\n💡 Run 'guardian setup-host' to install TDX components")
 
 
-# Keep existing functions for compatibility
+# Compatibility functions
 def is_vm_running_and_ready():
     """Check if QEMU VM is running and SSH ready"""
     config = load_config()
     return (
         is_running(config)
-        and "ready"
-        in remote_execute(
+        and "ready" in remote_execute(
             config,
             f'ssh -o ConnectTimeout=2 -o StrictHostKeyChecking=no -p {SSH_PORT} root@localhost "echo ready" 2>/dev/null',
         ).stdout
