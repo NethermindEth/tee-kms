@@ -51,7 +51,7 @@ def config():
 
 @cli.command("setup-host")
 def setup_host():
-    """Setup TDX host infrastructure using Canonical's official method"""
+    """Setup ubuntu 25.04 host OS with TDX-Enabled QEMU OS"""
     from .vm import setup_host
 
     setup_host()
@@ -77,7 +77,7 @@ def ssh(command):
             logger.write(f"Starting guardian ssh command: {cmd_str}")
 
             ssh_cmd = f"""
-            cd {workspace}/test-vm-instance &&
+            cd {workspace} &&
             ssh -o ConnectTimeout=10 -o StrictHostKeyChecking=no -p 2222 root@localhost "{cmd_str}"
             """
 
