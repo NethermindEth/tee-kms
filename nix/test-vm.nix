@@ -732,6 +732,23 @@ EOF
   } ''
     echo "🏗️ Creating minimal static filesystem with SSH..."
     
+    # Set comprehensive cleanup trap for Nix store permission issues
+    cleanup() {
+      echo "🧹 Comprehensive cleanup of temporary directories..."
+      # Find any directories with nix/store content and make writable
+      find . -name "*temp*" -type d 2>/dev/null | while read dir; do
+        if [ -d "$dir" ]; then
+          echo "Making $dir writable..."
+          chmod -R +w "$dir" 2>/dev/null || true
+          rm -rf "$dir" 2>/dev/null || true
+        fi
+      done
+      # Also handle any files in current directory that might be readonly
+      find . -path "*/nix/store/*" -type f -exec chmod +w {} \; 2>/dev/null || true
+      find . -path "*/nix/store/*" -type d -exec chmod +w {} \; 2>/dev/null || true
+    }
+    trap cleanup EXIT
+    
     mkdir -p rootfs/{bin,sbin,usr/libexec,proc,sys,dev,tmp,run,var,workspace,etc/ssh,etc/ssl/certs}
     
     # Copy BusyBox binary
@@ -808,8 +825,58 @@ EOF
     # Create CPIO archive
     cd rootfs
     find . | cpio -o -H newc | gzip -9n > $out
+    cd ..
+    
+    # Cleanup any temporary directories created during CPIO process
+    find . -name "initramfs_temp" -type d -exec chmod -R +w {} \; 2>/dev/null || true
+    rm -rf initramfs_temp 2>/dev/null || true
     
     echo "✅ Minimal static filesystem with SSH: $(numfmt --to=iec $(wc -c < $out))"
+  '';
+
+  # Simple disk image with rootfs (for TDX VM testing)
+  bootableDiskImage = pkgs.runCommand "tdx-rootfs-disk" {
+    nativeBuildInputs = with pkgs; [ e2fsprogs cpio gzip ];
+  } ''
+    echo "🏗️ Creating simple rootfs disk image..."
+    
+    # Create 1GB ext4 filesystem image
+    dd if=/dev/zero of=rootfs.ext4 bs=1M count=1024
+    mkfs.ext4 -F rootfs.ext4
+    
+    # Create temporary mount point and extract rootfs
+    mkdir -p mnt rootfs
+    cd rootfs
+    gzip -cd ${minimalFilesystem} | cpio -imd
+    cd ..
+    
+    # Copy rootfs contents to ext4 image using debugfs
+    echo "📦 Copying rootfs contents to disk image..."
+    (
+      echo "cd /"
+      find rootfs -type d | sed 's|^rootfs||' | sed 's|^$|/|' | while read dir; do
+        [ "$dir" != "/" ] && echo "mkdir $dir"
+      done
+      find rootfs -type f | while read file; do
+        dest=$(echo "$file" | sed 's|^rootfs||')
+        echo "write $file $dest"
+      done
+      find rootfs -type l | while read link; do
+        dest=$(echo "$link" | sed 's|^rootfs||')
+        target=$(readlink "$link")
+        echo "symlink $target $dest"
+      done
+    ) | debugfs -w rootfs.ext4
+    
+    # Copy kernel to /boot directory
+    echo "🐧 Adding TDX kernel to disk image..."
+    (
+      echo "mkdir /boot"
+      echo "write ${minimalKernel}/vmlinux /boot/vmlinuz-tdx"
+    ) | debugfs -w rootfs.ext4
+    
+    mv rootfs.ext4 $out
+    echo "✅ Rootfs disk image: $(numfmt --to=iec $(wc -c < $out))"
   '';
 
 in pkgs.stdenv.mkDerivation {
@@ -819,9 +886,10 @@ in pkgs.stdenv.mkDerivation {
   buildCommand = ''
     mkdir -p $out
     
-    # Copy 3 core artifacts
+    # Copy all artifacts
     cp ${minimalKernel}/vmlinux $out/vmlinux
     cp ${minimalFilesystem} $out/rootfs.img
+    cp ${bootableDiskImage} $out/bootable-disk.img
     ln -s ${rustToolchainBundle} $out/rust-toolchain-bundle
     
     echo ""
@@ -829,13 +897,16 @@ in pkgs.stdenv.mkDerivation {
     echo ""
     echo "📦 vmlinux: $(numfmt --to=iec $(wc -c < $out/vmlinux))"
     echo "📦 rootfs.img: $(numfmt --to=iec $(wc -c < $out/rootfs.img))"
+    echo "📦 bootable-disk.img: $(numfmt --to=iec $(wc -c < $out/bootable-disk.img))"
     echo "📦 rust-toolchain-bundle: $(du -sh $out/rust-toolchain-bundle | cut -f1)"
     echo ""
     echo "✅ Static TDX kernel (vmlinux)"
     echo "✅ Pure static userspace (rootfs.img)"
+    echo "✅ TDVF-compatible bootable disk (bootable-disk.img)"
     echo "✅ Complete Rust development environment (rust-toolchain-bundle)"
     echo ""
-    echo "🚀 Boot with: vmlinux + rootfs.img + rust-toolchain-bundle (9p mount)"
+    echo "🚀 TDVF Boot: bootable-disk.img with TDVF firmware"
+    echo "🚀 Legacy Boot: vmlinux + rootfs.img + rust-toolchain-bundle (9p mount)"
     echo "🔌 SSH: root@<ip> (empty password - just press Enter)"
     echo "🦀 Rust: source /opt/rust/activate"
   '';

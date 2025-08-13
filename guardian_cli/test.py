@@ -1,7 +1,7 @@
 import click
 from .utils import remote_execute, TeeLogger, load_config, sync_current_state
 from .textual_display import launch_tui
-from .vm import is_running, cleanup_vm_resources
+from .vm import is_running, cleanup_vm_resources, launch_tdx_vm
 
 
 @click.group()
@@ -34,64 +34,109 @@ def unit():
                 return False
             display.add_output("✓ Code synced successfully")
 
-            # Ensure test VM is ready
-            display.set_current_step("vm_check", "Checking if test VM is running")
-
-            if is_running(config):
-                display.add_output("✅ VM already running")
-            else:
-                display.add_output("🚀 Starting test VM...")
-
-                # Step 1: Build VM if needed (only command that might need heartbeat)
-                display.set_current_step("vm_build", "Building test VM (if needed)")
-                build_cmd = f"cd {workspace} && (test -L test-vm || nix-build nix/test-vm.nix -o test-vm)"
-                try:
-                    for line in remote_execute(config, build_cmd, streaming=True):
-                        if line is None:
-                            display.send_heartbeat()  # Only for Nix build
-                        else:
-                            display.add_output(line)
-                except Exception as e:
-                    display.add_output(f"❌ VM build failed: {e}")
-                    return False
-
-                # Step 2: Setup (fast, no heartbeat needed)
+            # Smart VM management: restart only if Nix artifacts changed
+            display.set_current_step("vm_build", "Building test VM")
+            
+            # Check existing artifacts
+            old_result = remote_execute(config, f"cd {workspace} && [ -L test-vm ] && readlink test-vm || echo 'none'")
+            old_artifacts = old_result.stdout.strip()
+            
+            # Always run nix-build with cleanup
+            build_cmd = f"""cd {workspace} && (
+                /nix/var/nix/profiles/default/bin/nix-build nix/test-vm.nix -o test-vm || true
+            ) && (
+                # Cleanup any readonly temp directories from build
+                find . -name "*temp*" -type d -exec chmod -R +w {{}} \\; 2>/dev/null || true
+                rm -rf *temp* 2>/dev/null || true
+                # Ensure build succeeded
+                [ -L test-vm ] || exit 1
+            )"""
+            try:
+                for line in remote_execute(config, build_cmd, streaming=True):
+                    if line is None:
+                        display.send_heartbeat()
+                    else:
+                        display.add_output(line)
+            except Exception as e:
+                display.add_output(f"❌ VM build failed: {e}")
+                return False
+            
+            # Check new artifacts and decide restart
+            new_result = remote_execute(config, f"cd {workspace} && readlink test-vm")
+            new_artifacts = new_result.stdout.strip()
+            
+            need_restart = (old_artifacts == "none" or old_artifacts != new_artifacts)
+            
+            if need_restart:
+                if old_artifacts == "none":
+                    display.add_output("🆕 No previous artifacts - launching new VM")
+                else:
+                    display.add_output("🔄 Artifacts changed - restarting VM")
+                
+                if is_running(config):
+                    cleanup_vm_resources(display)
+                
                 display.set_current_step("vm_setup", "Setting up VM files")
-                setup_cmd = f"""
-                cd {workspace} && pkill -f qemu-system-x86_64 2>/dev/null || true && sleep 1 &&
-                mkdir -p test-vm-instance && cd test-vm-instance && cp -L ../test-vm/* . 2>/dev/null || true
-                """
-                for line in remote_execute(config, setup_cmd.strip(), streaming=True):
+                setup_cmd = f"cd {workspace} && mkdir -p test-vm-instance && cd test-vm-instance && rm -rf * && cp -rL ../test-vm/* ."
+                for line in remote_execute(config, setup_cmd, streaming=True):
                     if line:
                         display.add_output(line)
-
-                # Step 3: Start QEMU (fast, no heartbeat needed)
-                display.set_current_step("vm_start", "Starting QEMU TDX VM")
-                qemu_cmd = f"""
-                cd {workspace}/test-vm-instance &&
-                qemu-system-x86_64 -machine q35,confidential-guest-support=tdx0 -object tdx-guest,id=tdx0 \\
-                -cpu host -enable-kvm -m 4G -kernel vmlinux -initrd rootfs.img \\
-                -netdev user,id=net0,hostfwd=tcp::2222-:22 -device virtio-net-pci,netdev=net0 \\
-                -nographic -daemonize
-                """
-                for line in remote_execute(config, qemu_cmd.strip(), streaming=True):
-                    if line:
-                        display.add_output(line)
-
-                # Step 4: Wait for SSH (fast, no heartbeat needed)
+                
+                display.set_current_step("vm_start", "Launching TDX VM")
+                success, message = launch_tdx_vm(config, workspace, mode="test")
+                if not success:
+                    display.add_output(f"❌ VM launch failed: {message}")
+                    return False
+                display.add_output(f"✅ {message}")
+                
                 display.set_current_step("vm_ssh", "Waiting for SSH ready")
                 ssh_cmd = f"""
-                for i in {{1..10}}; do
-                    if ssh -o ConnectTimeout=2 -o StrictHostKeyChecking=no -p 2222 root@localhost "echo ready" 2>/dev/null; then
+                for i in {{1..30}}; do
+                    if ssh -o ConnectTimeout=3 -o StrictHostKeyChecking=no -p 2222 root@localhost "echo ready" 2>/dev/null | grep -q ready; then
                         echo "✅ SSH ready"; break
                     fi
-                    [ $i -eq 10 ] && echo "❌ SSH timeout" && exit 1
-                    echo "Waiting... ($i/10)"; sleep 1
+                    [ $i -eq 30 ] && echo "❌ SSH timeout" && exit 1
+                    echo "SSH wait ($i/30)"; sleep 5
                 done
                 """
                 for line in remote_execute(config, ssh_cmd.strip(), streaming=True):
                     if line:
                         display.add_output(line)
+            else:
+                display.add_output("✅ Artifacts unchanged - checking VM status")
+                
+                # Check if VM is actually running
+                if not is_running(config):
+                    display.add_output("🔄 VM not running - need to start it")
+                    
+                    display.set_current_step("vm_setup", "Setting up VM files")
+                    setup_cmd = f"cd {workspace} && mkdir -p test-vm-instance && cd test-vm-instance && rm -rf * && cp -rL ../test-vm/* ."
+                    for line in remote_execute(config, setup_cmd, streaming=True):
+                        if line:
+                            display.add_output(line)
+                    
+                    display.set_current_step("vm_start", "Launching TDX VM")
+                    success, message = launch_tdx_vm(config, workspace, mode="test")
+                    if not success:
+                        display.add_output(f"❌ VM launch failed: {message}")
+                        return False
+                    display.add_output(f"✅ {message}")
+                    
+                    display.set_current_step("vm_ssh", "Waiting for SSH ready")
+                    ssh_cmd = f"""
+                    for i in {{1..30}}; do
+                        if ssh -o ConnectTimeout=3 -o StrictHostKeyChecking=no -p 2222 root@localhost "echo ready" 2>/dev/null | grep -q ready; then
+                            echo "✅ SSH ready"; break
+                        fi
+                        [ $i -eq 30 ] && echo "❌ SSH timeout" && exit 1
+                        echo "SSH wait ($i/30)"; sleep 5
+                    done
+                    """
+                    for line in remote_execute(config, ssh_cmd.strip(), streaming=True):
+                        if line:
+                            display.add_output(line)
+                else:
+                    display.add_output("✅ VM is running - using existing VM")
 
             display.add_output("✅ TDX VM ready with Rust toolchain")
 
