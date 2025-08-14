@@ -192,146 +192,49 @@ def logs(follow, lines):
 
 @vm.command()
 def diagnose():
-    """TDX diagnostics"""
+    """TDX diagnostics - 10 essential checks"""
     config = load_config()
-
     click.echo("🔍 TDX Infrastructure Diagnostics")
-
-    # TDX Kernel - Check both package and running kernel
-    result = remote_execute(config, "dpkg -l | grep linux-image-intel | head -1 || echo 'Not installed'")
-    kernel_installed = "linux-image-intel" in result.stdout
-
-    # Check if currently running TDX kernel
-    result = remote_execute(config, "uname -r")
-    current_kernel = result.stdout.strip()
-    running_tdx = "intel" in current_kernel
-
-    if kernel_installed and running_tdx:
-        kernel_status = "✅ Installed & Active"
-        click.echo(f"\n🐧 TDX Kernel: {kernel_status}")
-        click.echo(f"   Running: {current_kernel}")
-        # Get package version
-        result = remote_execute(config, "dpkg -l | grep linux-image-intel | head -1")
-        if result.stdout:
-            version = result.stdout.split()[2] if len(result.stdout.split()) > 2 else "unknown"
-            click.echo(f"   Package: {version}")
-    elif kernel_installed:
-        click.echo(f"\n🐧 TDX Kernel: ⚠️ Installed but not active")
-        click.echo(f"   Running: {current_kernel} (generic kernel)")
-        click.echo("   💡 Reboot required to activate TDX kernel")
-    else:
-        click.echo(f"\n🐧 TDX Kernel: ❌ Not installed")
-
-    # QEMU TDX Support - Check TDX-enabled version and q35 machine availability
-    result = remote_execute(config, "/usr/bin/qemu-system-x86_64 --version | grep tdx")
-    qemu_tdx_version = "tdx" in result.stdout.lower()
-
-    # Check if q35 machine type is available (required for TDX)
-    result = remote_execute(config, "/usr/bin/qemu-system-x86_64 -machine help | grep -E 'q35|pc-q35' | wc -l")
-    q35_available = int(result.stdout.strip()) if result.stdout.strip().isdigit() else 0
-
-    # Check if TDX can be enabled on q35 (some versions support this)
-    result = remote_execute(
-        config, "/usr/bin/qemu-system-x86_64 -machine q35,help 2>/dev/null | grep -i tdx || echo 'no tdx param'"
-    )
-    tdx_param_available = "tdx" in result.stdout.lower() and "no tdx param" not in result.stdout
-
-    if qemu_tdx_version and q35_available > 0:
-        click.echo(f"\n🔧 QEMU TDX: ✅ Available")
-        result = remote_execute(config, "/usr/bin/qemu-system-x86_64 --version | head -1")
-        click.echo(f"   Version: {result.stdout.strip()}")
-        click.echo(f"   Q35 machine types: {q35_available}")
-        if tdx_param_available:
-            click.echo(f"   TDX parameter: ✅ Supported")
-        else:
-            click.echo(f"   TDX parameter: ⚠️ Check manually")
-    elif qemu_tdx_version:
-        click.echo(f"\n🔧 QEMU TDX: ⚠️ TDX version but Q35 machine type missing")
-    else:
-        click.echo(f"\n🔧 QEMU TDX: ❌ Not available")
-
-    # TDX Module Status - Check multiple indicators
-    result = remote_execute(config, "dmesg | grep -i 'tdx.*initialized\\|tdx.*enabled' | head -1")
-    module_dmesg = len(result.stdout.strip()) > 0
-
-    result = remote_execute(config, "lsmod | grep kvm_intel")
-    kvm_loaded = "kvm_intel" in result.stdout
-
-    if module_dmesg:
-        click.echo(f"\n🔒 TDX Module: ✅ Initialized")
-        click.echo(f"   dmesg: {result.stdout.strip()}")
-    elif kvm_loaded and running_tdx:
-        click.echo(f"\n🔒 TDX Module: ✅ KVM loaded (TDX kernel active)")
-    elif kvm_loaded:
-        click.echo(f"\n🔒 TDX Module: ⚠️ KVM loaded but generic kernel")
-    else:
-        click.echo(f"\n🔒 TDX Module: ❌ Not initialized")
-
-    # TDVF Firmware - Check OVMF package and actual firmware files
-    result = remote_execute(config, "dpkg -l | grep ovmf")
-    ovmf_installed = "ovmf" in result.stdout
-    ovmf_tdx_version = "tdx" in result.stdout
-
-    # Check actual firmware file locations (based on your system)
-    tdvf_paths = [
-        "/usr/share/qemu/tdvf/TDVF.fd",
-        "/usr/share/ovmf/OVMF.tdx.fd",
-        "/usr/share/OVMF/OVMF_CODE_4M.fd",
-        "/usr/share/ovmf/OVMF.fd",
+    
+    checks = [
+        ("CPU TDX Support", 'grep -q "tdx_host_platform" /proc/cpuinfo && echo "supported" || echo "missing"'),
+        ("TDX Kernel", 'uname -r | grep intel || echo "generic"'),
+        ("KVM TDX Parameter", 'cat /sys/module/kvm_intel/parameters/tdx 2>/dev/null || echo "missing"'),
+        ("TDX Module", 'sudo dmesg | grep tdx | wc -l'),
+        ("TDX Initialization", 'sudo dmesg | grep "module initialized" | wc -l'),
+        ("BIOS TDX Enable", 'sudo dmesg | grep -i "bios.*enabled" | wc -l'),
+        ("TDX MSR Status", 'rdmsr 0x982 2>/dev/null && echo "msr_readable" || echo "msr_failed"'),
+        ("KVM Device", 'test -c /dev/kvm && echo "accessible" || echo "missing"'),
+        ("QEMU TDX Objects", '/usr/bin/qemu-system-x86_64 -object help 2>/dev/null | grep -q tdx-guest && echo "supported" || echo "missing"'),
+        ("OVMF Firmware", 'ls /usr/share/ovmf/OVMF*.fd 2>/dev/null | wc -l'),
+        ("Basic KVM Test", 'timeout 3 /usr/bin/qemu-system-x86_64 -enable-kvm -m 128M -nographic -serial none -monitor none -display none >/dev/null 2>&1 && echo "works" || echo "failed"'),
+        ("TDX Object Test", 'timeout 3 /usr/bin/qemu-system-x86_64 -object tdx-guest,id=test -machine none >/dev/null 2>&1 && echo "works" || echo "failed"'),
     ]
 
-    found_files = []
-    for path in tdvf_paths:
-        result = remote_execute(config, f"[ -f {path} ] && echo 'found' || echo 'missing'")
-        if "found" in result.stdout:
-            found_files.append(path)
+    status_map = {
+        "CPU TDX Support": (lambda o: ("✅", "CPU supports TDX") if "supported" in o else ("❌", "TDX not supported")),
+        "TDX Kernel": (lambda o: ("✅", f"Intel TDX kernel: {o}") if "intel" in o else ("❌", "Generic kernel (need Intel TDX kernel)")),
+        "KVM TDX Parameter": (lambda o: ("✅", "TDX enabled in KVM") if o and "missing" not in o and "Y" in o else ("❌", f"TDX not enabled: {o}")),
+        "TDX Module": (lambda o: ("✅", "TDX module initialized") if o.isdigit() and int(o) > 0 else ("❌", "TDX module not initialized")),
+        "TDX Initialization": (lambda o: ("✅", "TDX initialization found") if o.isdigit() and int(o) > 0 else ("❌", "TDX initialization missing")),
+        "BIOS TDX Enable": (lambda o: ("✅", f"BIOS TDX enabled ({o} messages)") if o.isdigit() and int(o) > 0 else ("❌", "BIOS TDX not enabled")),
+        "TDX MSR Status": (lambda o: ("✅", "TDX MSR accessible") if "msr_readable" in o else ("⚠️", "TDX MSR check failed (may need root)")),
+        "KVM Device": (lambda o: ("✅", "KVM device accessible") if "accessible" in o else ("❌", "KVM device missing")),
+        "QEMU TDX Objects": (lambda o: ("✅", "QEMU supports TDX objects") if "supported" in o else ("❌", "QEMU missing TDX support")),
+        "OVMF Firmware": (lambda o: ("✅", f"{o} OVMF firmware files found") if o.isdigit() and int(o) > 0 else ("❌", "No OVMF firmware found")),
+        "Basic KVM Test": (lambda o: ("✅", "Basic KVM working") if "works" in o else ("❌", "Basic KVM failed")),
+        "TDX Object Test": (lambda o: ("✅", "TDX objects working") if "works" in o else ("❌", "TDX objects failed")),
+    }
 
-    if ovmf_installed and found_files:
-        click.echo(f"\n🔐 TDVF Firmware: ✅ Available")
-        result = remote_execute(config, "dpkg -l | grep ovmf | head -1")
-        if result.stdout:
-            version = result.stdout.split()[2] if len(result.stdout.split()) > 2 else "unknown"
-            click.echo(f"   Package: {version} {'(TDX)' if ovmf_tdx_version else ''}")
-        click.echo(f"   Files found: {len(found_files)}")
-        for path in found_files[:2]:  # Show first 2 paths
-            click.echo(f"   - {path}")
-        if len(found_files) > 2:
-            click.echo(f"   - ... and {len(found_files) - 2} more")
-    elif ovmf_installed:
-        click.echo(f"\n🔐 TDVF Firmware: ⚠️ OVMF package installed but firmware files not found")
-        click.echo(f"   Expected locations checked: {len(tdvf_paths)}")
-    else:
-        click.echo(f"\n🔐 TDVF Firmware: ❌ Not found")
+    for name, cmd in checks:
+        result = remote_execute(config, cmd, streaming=False)
+        output = result.stdout.strip()
+        status, display = status_map.get(name, lambda o: ("❓", "Unknown"))(output)
+        click.echo(f"{status} {name}: {display}")
 
-    # Current VM
     running = is_running(config)
     click.echo(f"\n🚀 Current VM: {'✅ Running' if running else '❌ Stopped'}")
-    if running:
-        result = remote_execute(
-            config,
-            f'ssh -o ConnectTimeout=2 -o StrictHostKeyChecking=no -p {SSH_PORT} root@localhost "[ -c /dev/tdx_guest ] && echo yes || echo no" 2>/dev/null',
-        )
-        if "yes" in result.stdout:
-            click.echo("   TDX Guest: ✅ Active")
-        elif "no" in result.stdout:
-            click.echo("   TDX Guest: ❌ Inactive")
-        else:
-            click.echo("   TDX Guest: ❓ Cannot determine")
-
-    # Overall status
-    all_good = (
-        kernel_installed and running_tdx and qemu_tdx_version and q35_available > 0 and ovmf_installed and found_files
-    )
-
-    if all_good:
-        click.echo("\n🎉 TDX infrastructure is fully operational!")
-        click.echo("💡 Ready to launch TDX VMs using q35 machine type with TDX parameters")
-    elif not kernel_installed or not qemu_tdx_version or not ovmf_installed:
-        click.echo("\n💡 Run 'guardian setup-host' to install missing TDX components")
-    elif not running_tdx:
-        click.echo("\n💡 Reboot required to activate TDX kernel")
-    else:
-        click.echo("\n⚠️ TDX infrastructure partially configured")
+    click.echo("\n💡 If multiple checks failed, run 'guardian setup-host' to install TDX components")
 
 
 # Compatibility functions
