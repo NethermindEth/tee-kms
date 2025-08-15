@@ -59,6 +59,11 @@ let
     CONFIG_PCI_MSI=y
     CONFIG_SERIAL_8250=y
     CONFIG_SERIAL_8250_CONSOLE=y
+    
+    # UEFI support (required for TDX direct boot)
+    CONFIG_EFI=y
+    CONFIG_EFI_STUB=y
+    CONFIG_EFI_MIXED=y
 
     # Crypto subsystem (required for TDX attestation)
     CONFIG_CRYPTO=y
@@ -428,52 +433,6 @@ let
     };
   };
 
-
-  linuxHeaders = pkgs.stdenv.mkDerivation {
-    pname = "linux-headers";
-    version = kernelVersion;
-    src = kernelSrc;
-    
-    nativeBuildInputs = with pkgs; [ rsync ];
-    
-    preConfigure = ''
-      export REAL_OUT="$out"
-      unset out
-      export out=""
-      
-      export TMPDIR="$(mktemp -d)"
-      export HOME="$TMPDIR"
-      export XDG_CONFIG_HOME="$TMPDIR/.config"
-      
-      unset nixpkgs
-      export NIX_CFLAGS_COMPILE=""
-      export NIX_LDFLAGS=""
-      export NIX_CFLAGS_COMPILE_BEFORE=""
-      export NIX_LDFLAGS_BEFORE=""
-      
-      export KBUILD_BUILD_HOST="localhost"
-      export KBUILD_BUILD_USER="nixbld"  
-      export KBUILD_BUILD_TIMESTAMP="1980-01-01T00:00:00"
-      export SOURCE_DATE_EPOCH="315532800"
-      
-      export LC_ALL=C
-      export TZ=UTC
-    '';
-    
-    buildPhase = ''
-      make -j$(nproc)
-    '';
-    
-    installPhase = ''
-      runHook preInstall
-      
-      export out="$REAL_OUT"
-      echo "✅ Source-built Linux headers: $(du -sh $out | cut -f1)"
-      
-      runHook postInstall
-    '';
-  };
-
   # Minimal kernel
   minimalKernel = pkgs.stdenv.mkDerivation {
     pname = "minimal-tdx-kernel";
@@ -540,16 +499,16 @@ EOF
         KBUILD_BUILD_USER="nixbld" \
         KBUILD_BUILD_TIMESTAMP="1980-01-01T00:00:00" \
         SOURCE_DATE_EPOCH="315532800" \
-        vmlinux
+        bzImage
     '';
 
     installPhase = ''
       export out="$REAL_OUT"
       
       mkdir -p $out
-      cp vmlinux $out/vmlinux
+      cp bzImage $out/bzImage
       
-      echo "✅ Source-built kernel: $(numfmt --to=iec $(wc -c < $out/vmlinux))"
+      echo "✅ Source-built kernel: $(numfmt --to=iec $(wc -c < $out/bzImage))"
     '';
   };
 
@@ -857,7 +816,7 @@ EOF
     # Create UEFI boot structure with mtools (no mounting)
     ${pkgs.mtools}/bin/mmd -i esp.img ::/EFI
     ${pkgs.mtools}/bin/mmd -i esp.img ::/EFI/BOOT
-    ${pkgs.mtools}/bin/mcopy -i esp.img ${minimalKernel}/vmlinux ::/EFI/BOOT/BOOTX64.EFI
+    ${pkgs.mtools}/bin/mcopy -i esp.img ${minimalKernel}/bzImage ::/EFI/BOOT/BOOTX64.EFI
     
     # Create root partition (64MB ext4)  
     dd if=/dev/zero of=root.img bs=1M count=64
@@ -906,7 +865,7 @@ in pkgs.stdenv.mkDerivation {
     mkdir -p $out
     
     # Copy all artifacts
-    cp ${minimalKernel}/vmlinux $out/vmlinux
+    cp ${minimalKernel}/bzImage $out/bzImage
     cp ${minimalFilesystem} $out/rootfs.img
     cp ${bootableDiskImage} $out/bootable-disk.img
     ln -s ${rustToolchainBundle} $out/rust-toolchain-bundle
@@ -914,20 +873,15 @@ in pkgs.stdenv.mkDerivation {
     echo ""
     echo "🎉 TDX VM ARTIFACTS 🎉"
     echo ""
-    echo "📦 vmlinux: $(numfmt --to=iec $(wc -c < $out/vmlinux))"
+    echo "📦 bzImage: $(numfmt --to=iec $(wc -c < $out/bzImage))"
     echo "📦 rootfs.img: $(numfmt --to=iec $(wc -c < $out/rootfs.img))"
     echo "📦 bootable-disk.img: $(numfmt --to=iec $(wc -c < $out/bootable-disk.img))"
     echo "📦 rust-toolchain-bundle: $(du -sh $out/rust-toolchain-bundle | cut -f1)"
     echo ""
-    echo "✅ Static TDX kernel (vmlinux)"
+    echo "✅ Static TDX kernel (bzImage)"
     echo "✅ Pure static userspace (rootfs.img)"
     echo "✅ TDVF-compatible bootable disk (bootable-disk.img)"
     echo "✅ Complete Rust development environment (rust-toolchain-bundle)"
-    echo ""
-    echo "🚀 TDVF Boot: bootable-disk.img with TDVF firmware"
-    echo "🚀 Legacy Boot: vmlinux + rootfs.img + rust-toolchain-bundle (9p mount)"
-    echo "🔌 SSH: root@<ip> (empty password - just press Enter)"
-    echo "🦀 Rust: source /opt/rust/activate"
   '';
   
   meta = with pkgs.lib; {

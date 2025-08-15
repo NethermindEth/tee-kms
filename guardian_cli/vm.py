@@ -312,7 +312,8 @@ def _build_tdvf_qemu_cmd(workspace, disk_image):
           -object tdx-guest,id=tdx \\
           -machine q35,kernel-irqchip=split,confidential-guest-support=tdx,memory-backend=mem0 \\
           -drive file={disk_image},if=virtio,format=raw,snapshot=on \\
-          -bios /usr/share/ovmf/OVMF.fd \\
+          -drive if=pflash,format=raw,readonly=on,file=/usr/share/edk2/ovmf/OVMF_CODE.fd \\
+          -drive if=pflash,format=raw,file={workspace}/TDVF_VARS.fd \\
           -netdev user,id=net0,hostfwd=tcp::{SSH_PORT}-:22 \\
           -device virtio-net-pci,netdev=net0 \\
           -chardev file,id=console,path={VM_CONSOLE_LOG} \\
