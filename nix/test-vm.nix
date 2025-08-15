@@ -795,7 +795,7 @@ EOF
 
   # Minimal TCB UEFI-bootable disk (TDX requires UEFI!)
   bootableDiskImage = pkgs.runCommand "tdx-minimal-uefi-disk" {
-    nativeBuildInputs = with pkgs; [ e2fsprogs dosfstools util-linux cpio gzip mtools ];
+    nativeBuildInputs = with pkgs; [ e2fsprogs dosfstools util-linux cpio gzip mtools gptfdisk ];
   } ''
     echo "🛡️ Creating minimal TCB UEFI disk (TDX requirement)..."
     
@@ -848,9 +848,23 @@ EOF
       done
     ) | ${pkgs.e2fsprogs}/bin/debugfs -w root.img
     
+    # Verification: GPT integrity + EFI boot chain (before cleanup)
+    echo "🧪 Verifying disk image integrity..."
+    
+    # Verify key components exist
+    ${pkgs.mtools}/bin/mdir -i esp.img ::/EFI/BOOT/ | grep -q "BOOTX64" || { echo "❌ BOOTX64 EFI file not found"; exit 1; }
+    file esp.img | grep -q "DOS/MBR boot sector" || { echo "❌ ESP not DOS/MBR boot sector"; exit 1; }
+    
     # Assemble UEFI disk image  
     dd if=esp.img of=bootable.img bs=512 seek=2048 conv=notrunc
     dd if=root.img of=bootable.img bs=512 seek=67584 conv=notrunc
+    
+    # Fix GPT backup table (critical for UEFI boot)
+    ${pkgs.gptfdisk}/bin/sgdisk --move-second-header bootable.img
+    
+    # Final GPT verification
+    ${pkgs.gptfdisk}/bin/gdisk -l bootable.img | grep -q "GPT: present"
+    echo "✅ All verification checks passed"
     
     rm -f esp.img root.img
     mv bootable.img $out
