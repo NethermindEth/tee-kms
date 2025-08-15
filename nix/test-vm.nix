@@ -506,7 +506,7 @@ EOF
       export out="$REAL_OUT"
       
       mkdir -p $out
-      cp bzImage $out/bzImage
+      cp arch/x86/boot/bzImage $out/bzImage
       
       echo "✅ Source-built kernel: $(numfmt --to=iec $(wc -c < $out/bzImage))"
     '';
