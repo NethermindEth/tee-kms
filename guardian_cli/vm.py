@@ -195,46 +195,35 @@ def diagnose():
     """TDX diagnostics - 10 essential checks"""
     config = load_config()
     click.echo("🔍 TDX Infrastructure Diagnostics")
-    
-    checks = [
-        ("CPU TDX Support", 'grep -q "tdx_host_platform" /proc/cpuinfo && echo "supported" || echo "missing"'),
-        ("TDX Kernel", 'uname -r | grep intel || echo "generic"'),
-        ("KVM TDX Parameter", 'cat /sys/module/kvm_intel/parameters/tdx 2>/dev/null || echo "missing"'),
-        ("TDX Module", 'sudo dmesg | grep tdx | wc -l'),
-        ("TDX Initialization", 'sudo dmesg | grep "module initialized" | wc -l'),
-        ("BIOS TDX Enable", 'sudo dmesg | grep -i "bios.*enabled" | wc -l'),
-        ("TDX MSR Status", 'rdmsr 0x982 2>/dev/null && echo "msr_readable" || echo "msr_failed"'),
-        ("KVM Device", 'test -c /dev/kvm && echo "accessible" || echo "missing"'),
-        ("QEMU TDX Objects", '/usr/bin/qemu-system-x86_64 -object help 2>/dev/null | grep -q tdx-guest && echo "supported" || echo "missing"'),
-        ("OVMF Firmware", 'ls /usr/share/ovmf/OVMF*.fd 2>/dev/null | wc -l'),
-        ("Basic KVM Test", 'timeout 3 /usr/bin/qemu-system-x86_64 -enable-kvm -m 128M -nographic -serial none -monitor none -display none >/dev/null 2>&1 && echo "works" || echo "failed"'),
-        ("TDX Object Test", 'timeout 3 /usr/bin/qemu-system-x86_64 -object tdx-guest,id=test -machine none >/dev/null 2>&1 && echo "works" || echo "failed"'),
-    ]
 
-    status_map = {
-        "CPU TDX Support": (lambda o: ("✅", "CPU supports TDX") if "supported" in o else ("❌", "TDX not supported")),
-        "TDX Kernel": (lambda o: ("✅", f"Intel TDX kernel: {o}") if "intel" in o else ("❌", "Generic kernel (need Intel TDX kernel)")),
-        "KVM TDX Parameter": (lambda o: ("✅", "TDX enabled in KVM") if o and "missing" not in o and "Y" in o else ("❌", f"TDX not enabled: {o}")),
-        "TDX Module": (lambda o: ("✅", "TDX module initialized") if o.isdigit() and int(o) > 0 else ("❌", "TDX module not initialized")),
-        "TDX Initialization": (lambda o: ("✅", "TDX initialization found") if o.isdigit() and int(o) > 0 else ("❌", "TDX initialization missing")),
-        "BIOS TDX Enable": (lambda o: ("✅", f"BIOS TDX enabled ({o} messages)") if o.isdigit() and int(o) > 0 else ("❌", "BIOS TDX not enabled")),
-        "TDX MSR Status": (lambda o: ("✅", "TDX MSR accessible") if "msr_readable" in o else ("⚠️", "TDX MSR check failed (may need root)")),
-        "KVM Device": (lambda o: ("✅", "KVM device accessible") if "accessible" in o else ("❌", "KVM device missing")),
-        "QEMU TDX Objects": (lambda o: ("✅", "QEMU supports TDX objects") if "supported" in o else ("❌", "QEMU missing TDX support")),
-        "OVMF Firmware": (lambda o: ("✅", f"{o} OVMF firmware files found") if o.isdigit() and int(o) > 0 else ("❌", "No OVMF firmware found")),
-        "Basic KVM Test": (lambda o: ("✅", "Basic KVM working") if "works" in o else ("❌", "Basic KVM failed")),
-        "TDX Object Test": (lambda o: ("✅", "TDX objects working") if "works" in o else ("❌", "TDX objects failed")),
-    }
+    checks = [
+        ("CPU TDX Support", 'grep -q "tdx_host_platform" /proc/cpuinfo || echo "missing"'),
+        ("TDX Kernel", 'uname -r | grep -q intel || echo "missing"'),
+        ("KVM TDX Parameter", 'cat /sys/module/kvm_intel/parameters/tdx 2>/dev/null | grep -q Y || echo "missing"'),
+        ("TDX Module", 'sudo dmesg | grep -q tdx || echo "missing"'),
+        ("TDX Initialization", 'sudo dmesg | grep -q "module initialized" || echo "missing"'),
+        ("BIOS TDX Enable", 'sudo dmesg | grep -iq "bios.*enabled" || echo "missing"'),
+        ("TDX MSR Status", 'rdmsr 0x982 2>/dev/null >/dev/null || echo "missing"'),
+        ("KVM Device", 'test -c /dev/kvm || echo "missing"'),
+        ("QEMU TDX Available", '/usr/bin/qemu-system-x86_64 -object help 2>&1 | grep -q tdx-guest || echo "missing"'),
+        ("OVMF Firmware", 'ls /usr/share/ovmf/OVMF*.fd >/dev/null 2>&1 || echo "missing"'),
+        (
+            "Basic KVM Test",
+            'timeout 2 /usr/bin/qemu-system-x86_64 -enable-kvm -machine none -display none >/dev/null 2>&1; [ $? != 124 ] && echo "missing"',
+        ),
+        (
+            "TDX Object Test",
+            'timeout 2 /usr/bin/qemu-system-x86_64 -object tdx-guest,id=test -machine none -display none >/dev/null 2>&1; [ $? != 124 ] && echo "missing"',
+        ),
+    ]
 
     for name, cmd in checks:
         result = remote_execute(config, cmd, streaming=False)
         output = result.stdout.strip()
-        status, display = status_map.get(name, lambda o: ("❓", "Unknown"))(output)
-        click.echo(f"{status} {name}: {display}")
-
-    running = is_running(config)
-    click.echo(f"\n🚀 Current VM: {'✅ Running' if running else '❌ Stopped'}")
-    click.echo("\n💡 If multiple checks failed, run 'guardian setup-host' to install TDX components")
+        if "missing" in output:
+            click.echo(f"❌ {name}")
+        else:
+            click.echo(f"✅ {name}")
 
 
 # Compatibility functions
@@ -310,7 +299,7 @@ def _verify_vm_startup(config):
 
 
 def _build_tdvf_qemu_cmd(workspace, disk_image):
-    """Build working QEMU command for TDX using memory-backend configuration"""
+    """Build working QEMU command for TDX using UEFI boot (TDX requirement)"""
     return f"""
         cd {workspace} &&
         exec /usr/bin/qemu-system-x86_64 \\

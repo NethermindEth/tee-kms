@@ -32,8 +32,18 @@ def unit():
 
             # Idempotent operations - only do work if needed
             try:
-                ensure_artifacts_built(display)
-                ensure_vm_running(display)
+                artifacts_changed = ensure_artifacts_built(display)
+                
+                # If artifacts changed, restart VM; otherwise just ensure it's running
+                if artifacts_changed:
+                    display.add_output("🔄 Restarting VM due to artifact changes...")
+                    from .vm import stop_vm, is_running
+                    if is_running():
+                        stop_vm(display)
+                    ensure_vm_running(display)
+                else:
+                    ensure_vm_running(display)
+                    
                 display.add_output("✅ TDX VM ready with Rust toolchain")
             except Exception as e:
                 display.add_output(f"❌ Setup failed: {e}")
@@ -127,7 +137,7 @@ def integration():
 
 # Helper functions for simplified test flow
 def ensure_artifacts_built(display):
-    """Build Nix artifacts only if needed - idempotent"""
+    """Build Nix artifacts with proper change detection"""
     from .utils import remote_execute, load_config
     
     config = load_config()
@@ -135,21 +145,36 @@ def ensure_artifacts_built(display):
     
     display.set_current_step("artifacts", "Ensuring test artifacts are built")
     
-    # Check if we need to build (idempotent check)
-    check_cmd = f"cd {workspace} && test -L test-vm && echo 'exists' || echo 'missing'"
-    result = remote_execute(config, check_cmd)
+    # 1. Hash the current test-vm dir (if exists)
+    old_hash_cmd = f"cd {workspace} && test -L test-vm && find test-vm -type f -exec sha256sum {{}} \\; | sort | sha256sum | cut -d' ' -f1 || echo 'null'"
+    old_hash_result = remote_execute(config, old_hash_cmd)
+    old_hash = old_hash_result.stdout.strip()
     
-    if "missing" in result.stdout:
-        display.add_output("🔨 Building test artifacts...")
-        build_cmd = f"""cd {workspace} && 
-            /nix/var/nix/profiles/default/bin/nix-build nix/test-vm.nix -o test-vm"""
-        
-        for line in remote_execute(config, build_cmd, streaming=True):
-            if line:
-                display.add_output(line)
-        display.add_output("✅ Artifacts built")
+    display.add_output(f"🔍 Current artifacts hash: {old_hash}")
+    
+    # 2. Always run nix-build (let Nix handle caching)
+    display.add_output("🔨 Building test artifacts...")
+    build_cmd = f"""cd {workspace} && 
+        /nix/var/nix/profiles/default/bin/nix-build nix/test-vm.nix -o test-vm"""
+    
+    for line in remote_execute(config, build_cmd, streaming=True):
+        if line:
+            display.add_output(line)
+    
+    # 3. Hash the new test-vm dir
+    new_hash_cmd = f"cd {workspace} && find test-vm -type f -exec sha256sum {{}} \\; | sort | sha256sum | cut -d' ' -f1"
+    new_hash_result = remote_execute(config, new_hash_cmd)
+    new_hash = new_hash_result.stdout.strip()
+    
+    display.add_output(f"🔍 New artifacts hash: {new_hash}")
+    
+    # 4. Check if artifacts changed
+    if old_hash != new_hash:
+        display.add_output("🔄 Artifacts changed - VM restart required")
+        return True  # Indicates VM needs restart
     else:
-        display.add_output("✅ Artifacts already exist")
+        display.add_output("✅ Artifacts unchanged")
+        return False  # No VM restart needed
 
 
 def ensure_vm_running(display):

@@ -834,24 +834,45 @@ EOF
     echo "✅ Minimal static filesystem with SSH: $(numfmt --to=iec $(wc -c < $out))"
   '';
 
-  # Simple disk image with rootfs (for TDX VM testing)
-  bootableDiskImage = pkgs.runCommand "tdx-rootfs-disk" {
-    nativeBuildInputs = with pkgs; [ e2fsprogs cpio gzip ];
+  # Minimal TCB UEFI-bootable disk (TDX requires UEFI!)
+  bootableDiskImage = pkgs.runCommand "tdx-minimal-uefi-disk" {
+    nativeBuildInputs = with pkgs; [ e2fsprogs dosfstools util-linux cpio gzip mtools ];
   } ''
-    echo "🏗️ Creating simple rootfs disk image..."
+    echo "🛡️ Creating minimal TCB UEFI disk (TDX requirement)..."
     
-    # Create 1GB ext4 filesystem image
-    dd if=/dev/zero of=rootfs.ext4 bs=1M count=1024
-    mkfs.ext4 -F rootfs.ext4
+    # Adjusted 96MB disk (32MB ESP for 25MB kernel + 64MB root)
+    dd if=/dev/zero of=bootable.img bs=1M count=96
     
-    # Create temporary mount point and extract rootfs
-    mkdir -p mnt rootfs
+    # Create GPT with UEFI partitions - larger ESP for kernel
+    ${pkgs.util-linux}/bin/sfdisk bootable.img << EOF
+label: gpt
+start=2048, size=65536, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="ESP"
+start=67584, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="ROOT"
+EOF
+    
+    # Create ESP image (32MB FAT32 for 25MB kernel) 
+    dd if=/dev/zero of=esp.img bs=1M count=32
+    ${pkgs.dosfstools}/bin/mkfs.fat -F32 -n "ESP" esp.img
+    
+    # Create UEFI boot structure with mtools (no mounting)
+    ${pkgs.mtools}/bin/mmd -i esp.img ::/EFI
+    ${pkgs.mtools}/bin/mmd -i esp.img ::/EFI/BOOT
+    ${pkgs.mtools}/bin/mcopy -i esp.img ${minimalKernel}/vmlinux ::/EFI/BOOT/BOOTX64.EFI
+    
+    # Create root partition (64MB ext4)  
+    dd if=/dev/zero of=root.img bs=1M count=64
+    ${pkgs.e2fsprogs}/bin/mkfs.ext4 -F -L "ROOT" -O ^has_journal,^ext_attr,^resize_inode -m 0 root.img
+    
+    # Extract and install rootfs
+    mkdir -p rootfs
     cd rootfs
     gzip -cd ${minimalFilesystem} | cpio -imd
     cd ..
     
-    # Copy rootfs contents to ext4 image using debugfs
-    echo "📦 Copying rootfs contents to disk image..."
+    # Security: Remove dynamic libraries (static TCB only)
+    find rootfs -name "*.so*" -delete 2>/dev/null || true
+    
+    # Install rootfs using debugfs
     (
       echo "cd /"
       find rootfs -type d | sed 's|^rootfs||' | sed 's|^$|/|' | while read dir; do
@@ -866,17 +887,15 @@ EOF
         target=$(readlink "$link")
         echo "symlink $target $dest"
       done
-    ) | debugfs -w rootfs.ext4
+    ) | ${pkgs.e2fsprogs}/bin/debugfs -w root.img
     
-    # Copy kernel to /boot directory
-    echo "🐧 Adding TDX kernel to disk image..."
-    (
-      echo "mkdir /boot"
-      echo "write ${minimalKernel}/vmlinux /boot/vmlinuz-tdx"
-    ) | debugfs -w rootfs.ext4
+    # Assemble UEFI disk image  
+    dd if=esp.img of=bootable.img bs=512 seek=2048 conv=notrunc
+    dd if=root.img of=bootable.img bs=512 seek=67584 conv=notrunc
     
-    mv rootfs.ext4 $out
-    echo "✅ Rootfs disk image: $(numfmt --to=iec $(wc -c < $out))"
+    rm -f esp.img root.img
+    mv bootable.img $out
+    echo "✅ Minimal TCB UEFI disk: $(numfmt --to=iec $(wc -c < $out))"
   '';
 
 in pkgs.stdenv.mkDerivation {
