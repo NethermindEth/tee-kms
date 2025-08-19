@@ -21,12 +21,15 @@ let
     CONFIG_X86_IO_APIC=y
     CONFIG_X86_TSC=y
 
-    # TDX Guest Support (complete configuration)
-    CONFIG_INTEL_TDX_GUEST=y
-    CONFIG_TDX_GUEST_DRIVER=y
-    CONFIG_CC_PLATFORM=y
-    CONFIG_ARCH_HAS_CC_PLATFORM=y
-
+    # RTMR/IMA configuration additions
+    CONFIG_IMA=y
+    CONFIG_IMA_MEASURE_PCR_IDX=2  # Map to RTMR[2] for runtime measurements
+    CONFIG_IMA_TEMPLATE=y         # Enable IMA templates
+    CONFIG_IMA_NG_TEMPLATE=y      # Enable ng template
+    CONFIG_IMA_SIG_TEMPLATE=y     # Enable sig template
+    CONFIG_TCG_TIS=y              # For measurement infrastructure
+    CONFIG_TDX_GUEST=y            # TDX guest support
+    
     # QEMU virtualization requirements
     CONFIG_VIRTIO=y
     CONFIG_VIRTIO_MENU=y
@@ -79,9 +82,14 @@ let
     CONFIG_X509_CERTIFICATE_PARSER=y
     CONFIG_PKCS7_MESSAGE_PARSER=y
 
-    # TSM (Trusted Security Module) support for TDX
-    CONFIG_TSM_REPORTS=y
-    CONFIG_CONFIGFS_FS=y
+    # TSM (Trusted Security Module) support for TDX - CRITICAL for RTMR readings
+    CONFIG_TSM_REPORTS=y          # Enable TSM report interface
+    CONFIG_CONFIGFS_FS=y          # Enable configfs filesystem for TSM
+    
+    # Additional TSM and measurement support
+    CONFIG_SYSFS=y                # Required for /sys/kernel/config/tsm
+    CONFIG_TMPFS=y                # Required for configfs mount
+    CONFIG_PROC_FS=y              # Required for proc filesystem
 
     # Basic security
     CONFIG_SECURITY=y
@@ -970,7 +978,7 @@ EOF
 
 in pkgs.stdenv.mkDerivation {
   pname = "tdx-vm-artifacts";
-  version = "1.0.0";
+  version = "1.0.1";
   
   # No source needed - we build from other derivations
   dontUnpack = true;

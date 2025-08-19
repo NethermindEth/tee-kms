@@ -62,7 +62,7 @@ def setup_host():
 def ssh(command):
     """SSH into test VM for debugging"""
     # ruff: noqa: E402
-    from .utils import remote_execute, TeeLogger
+    from .utils import remote_execute, TeeLogger, load_config
     from .textual_display import launch_tui
     from .vm import is_vm_running_and_ready
 

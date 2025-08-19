@@ -84,6 +84,7 @@ def remote_execute(
         "-o", "ConnectTimeout=10",
         "-o", "StrictHostKeyChecking=accept-new",
         "-o", "BatchMode=yes",
+        "-o", "RemoteCommand=none",
     ]
 
     if ssh_key:
