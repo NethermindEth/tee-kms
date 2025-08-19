@@ -65,10 +65,7 @@ cargo test
 
             try:
                 for line in remote_execute(config, test_cmd.strip(), streaming=True):
-                    if line is None:
-                        display.send_heartbeat()
-                    else:
-                        display.add_output(line)
+                    display.add_output(line)
                 display.clear_current_step()
                 display.add_output("✅ Unit tests completed successfully")
                 return True
@@ -118,10 +115,7 @@ def integration():
             display.set_current_step("integration_tests", "Running Python integration tests")
             try:
                 for line in remote_execute(config, cmd.strip(), streaming=True):
-                    if line is None:
-                        display.send_heartbeat()
-                    else:
-                        display.add_output(line)
+                    display.add_output(line)
                 display.clear_current_step()
                 display.add_output("✓ Integration tests completed successfully")
             except Exception as e:

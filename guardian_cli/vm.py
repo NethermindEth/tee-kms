@@ -45,10 +45,7 @@ def setup_host():
                     "cd /tmp && rm -rf tdx && git clone https://github.com/canonical/tdx.git",
                     streaming=True,
                 ):
-                    if line is None:
-                        display.send_heartbeat()
-                    else:
-                        display.add_output(line)
+                    display.add_output(line)
 
                 # Run Canonical setup script (may fail on Noble)
                 display.set_current_step("install", "Installing available TDX components")
@@ -57,10 +54,7 @@ def setup_host():
                     "cd /tmp/tdx && sudo ./setup-tdx-host.sh",
                     streaming=True,
                 ):
-                    if line is None:
-                        display.send_heartbeat()
-                    else:
-                        display.add_output(line)
+                    display.add_output(line)
 
                 display.clear_current_step()
                 display.add_output("✅ TDX host setup attempted")
@@ -168,12 +162,12 @@ def start():
     success, message = launch_tdx_vm(config, workspace)
 
     if success:
-        click.echo("✅ TDVF VM started successfully")
+        click.echo("✅ TDX VM started successfully")
         click.echo(f"🔌 SSH: localhost:{SSH_PORT} (root, empty password)")
         click.echo("💡 Use 'guardian vm status' to check TDX guest status")
         click.echo("🦀 Rust toolchain: source /opt/rust/activate")
     else:
-        click.echo(f"❌ Failed to start TDVF VM: {message}")
+        click.echo(f"❌ Failed to start TDX VM: {message}")
 
 
 @vm.command()
@@ -241,7 +235,7 @@ def is_vm_running_and_ready():
 
 
 def launch_tdx_vm(config, workspace):
-    """Simplified TDX VM launcher using TDVF with bootable disk image"""
+    """Simplified TDX VM launcher using direct kernel boot with TDX support"""
     try:
         # Check if test-vm artifacts exist (from guardian test unit)
         test_vm_path = f"{workspace}/test-vm"
@@ -249,11 +243,17 @@ def launch_tdx_vm(config, workspace):
         if test_vm_check.returncode != 0:
             return False, "test-vm symlink not found. Run 'guardian test unit' to build artifacts first."
 
-        # Check if bootable disk image exists
-        disk_image = f"{test_vm_path}/bootable-disk.img"
-        disk_check = remote_execute(config, f"test -f {disk_image}")
-        if disk_check.returncode != 0:
-            return False, "bootable-disk.img not found in test-vm artifacts."
+        # Check if kernel and initrd exist
+        kernel_path = f"{test_vm_path}/bzImage"
+        initrd_path = f"{test_vm_path}/rootfs.img"
+        
+        kernel_check = remote_execute(config, f"test -f {kernel_path}")
+        if kernel_check.returncode != 0:
+            return False, "bzImage kernel not found in test-vm artifacts."
+            
+        initrd_check = remote_execute(config, f"test -f {initrd_path}")
+        if initrd_check.returncode != 0:
+            return False, "rootfs.img initrd not found in test-vm artifacts."
 
         # Setup comprehensive logging in workspace
         setup_cmd = f"""
@@ -263,8 +263,8 @@ def launch_tdx_vm(config, workspace):
         """
         remote_execute(config, setup_cmd)
 
-        # Build TDVF QEMU command (no vars file needed with -bios)
-        qemu_cmd = _build_tdvf_qemu_cmd(workspace, disk_image)
+        # Build TDX QEMU command with direct kernel boot
+        qemu_cmd = _build_tdx_qemu_cmd(workspace, kernel_path, initrd_path)
 
         # Launch QEMU with comprehensive logging
         launch_result = remote_execute(config, qemu_cmd.strip())
@@ -278,7 +278,7 @@ def launch_tdx_vm(config, workspace):
         if not _verify_vm_startup(config):
             return False, "VM started but verification failed"
 
-        return True, "TDX VM launched successfully (TDVF)"
+        return True, "TDX VM launched successfully with direct kernel boot"
 
     except Exception as e:
         return False, f"VM launch error: {str(e)}"
@@ -298,22 +298,23 @@ def _verify_vm_startup(config):
     return False
 
 
-def _build_tdvf_qemu_cmd(workspace, disk_image):
-    """Build working QEMU command for TDX using UEFI boot (TDX requirement)"""
+def _build_tdx_qemu_cmd(workspace, kernel_path, initrd_path):
+    """Build production-ready QEMU TDX command based on Kata Containers approach"""
     return f"""
         cd {workspace} &&
         exec /usr/bin/qemu-system-x86_64 \\
           -name guardian-tdx-vm \\
-          -enable-kvm \\
+          -uuid $(uuidgen) \\
+          -machine q35,accel=kvm,kernel-irqchip=split,confidential-guest-support=tdx,memory-backend=mem0 \\
           -cpu host \\
-          -smp 4 \\
-          -m 4G \\
-          -object memory-backend-ram,id=mem0,size=4G \\
-          -object tdx-guest,id=tdx \\
-          -machine q35,kernel-irqchip=split,confidential-guest-support=tdx,memory-backend=mem0 \\
-          -drive file={disk_image},if=virtio,format=raw,snapshot=on \\
-          -drive if=pflash,format=raw,readonly=on,file=/usr/share/edk2/ovmf/OVMF_CODE.fd \\
-          -drive if=pflash,format=raw,file={workspace}/TDVF_VARS.fd \\
+          -smp 4,maxcpus=8 \\
+          -m 4G,slots=10,maxmem=32G \\
+          -object memory-backend-file,id=mem0,size=4G,mem-path=/dev/hugepages,share=on,prealloc=on \\
+          -numa node,memdev=mem0 \\
+          -object '{{"qom-type":"tdx-guest","id":"tdx"}}' \\
+          -kernel {kernel_path} \\
+          -initrd {initrd_path} \\
+          -append "console=hvc0 console=hvc1 panic=1 root=/dev/vda1 rootfstype=ext4 ro quiet tdx_guest=1 ima_hash=sha384 tsm.configfs=1" \\
           -netdev user,id=net0,hostfwd=tcp::{SSH_PORT}-:22 \\
           -device virtio-net-pci,netdev=net0 \\
           -chardev file,id=console,path={VM_CONSOLE_LOG} \\

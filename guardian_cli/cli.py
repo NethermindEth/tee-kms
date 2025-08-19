@@ -102,10 +102,7 @@ def ssh(command):
                         display.set_current_step("execute", f"Executing command: {cmd_str}")
                         try:
                             for line in remote_execute(config, ssh_cmd.strip(), streaming=True):
-                                if line is None:  # Heartbeat signal
-                                    display.send_heartbeat()
-                                else:
-                                    display.add_output(line)
+                                display.add_output(line)
                             display.clear_current_step()
                             display.add_output("✓ Command completed successfully")
                             display.add_output(f"📝 Full log saved to: logs/guardian_ssh.log")

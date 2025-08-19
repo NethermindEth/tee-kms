@@ -111,20 +111,14 @@ def setup_host():
                     cd /tmp && rm -rf tdx &&
                     git clone https://github.com/canonical/tdx.git
                 """.strip(), streaming=True):
-                    if line is None:
-                        display.send_heartbeat()
-                    else:
-                        display.add_output(line)
+                    display.add_output(line)
 
                 # Run Canonical setup script
                 display.set_current_step("install", "Installing TDX stack")
                 for line in remote_execute(config, """
                     cd /tmp/tdx && sudo ./setup-tdx-host.sh
                 """.strip(), streaming=True):
-                    if line is None:
-                        display.send_heartbeat()
-                    else:
-                        display.add_output(line)
+                    display.add_output(line)
 
                 display.clear_current_step()
                 display.add_output("✅ TDX host setup complete!")

@@ -3,7 +3,7 @@ import os
 import time
 import yaml
 from pathlib import Path
-from typing import Generator, Union, Dict
+from typing import Generator, Union, Dict, overload, Literal, Optional
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -51,9 +51,25 @@ class TeeLogger:
             self.log_file = None
 
 
+@overload
+def remote_execute(
+    config: dict, 
+    command: str, 
+    streaming: Literal[False] = False, 
+    timeout: int = 300
+) -> SSHResult: ...
+
+@overload  
+def remote_execute(
+    config: dict,
+    command: str, 
+    streaming: Literal[True], 
+    timeout: int = 300
+) -> Generator[str, None, None]: ...
+
 def remote_execute(
     config: dict, command: str, streaming: bool = False, timeout: int = 300
-) -> Union[SSHResult, Generator[str, None, int]]:
+) -> Union[SSHResult, Generator[str, None, None]]:
     start_time = time.time()
     remote = config["remote"]
 
@@ -62,30 +78,12 @@ def remote_execute(
     port = remote.get("port", 22)
     ssh_key = remote["ssh_key"]
 
-    # Create socket path
-    socket_dir = Path.home() / ".ssh" / "masters"
-    socket_dir.mkdir(exist_ok=True)
-    socket_path = socket_dir / f"{user}@{host}-{port}"
-
-    # Build SSH command
+    # Build simplified SSH command
     ssh_args = [
         "ssh",
-        "-o",
-        "ControlMaster=auto",
-        "-o",
-        f"ControlPath={socket_path}",
-        "-o",
-        "ControlPersist=10m",
-        "-o",
-        "ConnectTimeout=10",
-        "-o",
-        "StrictHostKeyChecking=accept-new",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "RemoteCommand=none",  # Override any RemoteCommand in SSH config
-        "-o",
-        "RequestTTY=no",  # Override RequestTTY
+        "-o", "ConnectTimeout=10",
+        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "BatchMode=yes",
     ]
 
     if ssh_key:
@@ -110,15 +108,17 @@ def _run_command(ssh_args, timeout, start_time):
 
 def _stream_command(ssh_args, timeout):
     process = subprocess.Popen(ssh_args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+    
+    try:
+        if process.stdout:
+            for line in iter(process.stdout.readline, ""):
+                if line:
+                    yield line.rstrip()
+    finally:
+        process.wait(timeout=timeout)
 
-    for line in iter(process.stdout.readline, ""):
-        if line:
-            yield line.rstrip()
 
-    return process.wait(timeout=timeout)
-
-
-def remote_interactive_ssh(config: dict, target_command: str = None):
+def remote_interactive_ssh(config: dict, target_command: Optional[str] = None):
     """Interactive SSH to QEMU VM through remote host"""
     remote = config["remote"]
     host = remote["host"]
