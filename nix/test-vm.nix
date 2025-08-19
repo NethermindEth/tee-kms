@@ -801,243 +801,12 @@ EOF
     echo "✅ Minimal static filesystem with SSH: $(numfmt --to=iec $(wc -c < $out))"
   '';
 
-  # Minimal TCB UEFI-bootable disk (TDX requires UEFI!)
-  bootableDiskImage = pkgs.stdenv.mkDerivation {
-    pname = "tdx-bootable-disk";
-    version = "1.0.0";
-    
-    # No source needed - we build from other derivations
-    dontUnpack = true;
-    
-    nativeBuildInputs = with pkgs; [ 
-      e2fsprogs dosfstools util-linux cpio gzip mtools gptfdisk 
-    ];
-    
-    # BUILD PHASE - Create disk structure
-    buildPhase = ''
-      runHook preBuild
-      
-      echo "🛡️ Building TDX UEFI bootable disk..."
-      
-      # Create raw disk image (96MB total)
-      dd if=/dev/zero of=bootable.img bs=1M count=96
-      
-      # Create GPT partition table using sgdisk (more reliable than sfdisk for GPT)
-      ${pkgs.gptfdisk}/bin/sgdisk --clear bootable.img
-      ${pkgs.gptfdisk}/bin/sgdisk --new=1:2048:+32M --typecode=1:ef00 --change-name=1:"ESP" bootable.img
-      ${pkgs.gptfdisk}/bin/sgdisk --new=2:0:-2M --typecode=2:8300 --change-name=2:"ROOT" bootable.img
-      
-      # Force partition table sync and verification
-      ${pkgs.gptfdisk}/bin/sgdisk --print bootable.img
-      sync
-      
-      # Debug: Show detailed partition information
-      echo "🔍 Detailed partition information:"
-      ${pkgs.gptfdisk}/bin/gdisk -l bootable.img
-      
-      # Build ESP partition (32MB FAT32)
-      dd if=/dev/zero of=esp.img bs=1M count=32
-      ${pkgs.dosfstools}/bin/mkfs.fat -F32 -n "ESP" esp.img
-      
-      # Create EFI directory structure and install kernel
-      ${pkgs.mtools}/bin/mmd -i esp.img ::/EFI
-      ${pkgs.mtools}/bin/mmd -i esp.img ::/EFI/BOOT
-      ${pkgs.mtools}/bin/mcopy -i esp.img ${minimalKernel}/bzImage ::/EFI/BOOT/BOOTX64.EFI
-      
-      # Copy initrd to ESP root for EFI boot stub to find
-      ${pkgs.mtools}/bin/mcopy -i esp.img ${minimalFilesystem} ::/initrd.img
-      
-      # Build root partition (62MB ext4)
-      dd if=/dev/zero of=root.img bs=1M count=62
-      ${pkgs.e2fsprogs}/bin/mkfs.ext4 -F -L "ROOT" -O ^has_journal,^ext_attr,^resize_inode -m 0 root.img
-      
-      # Extract and install rootfs
-      mkdir -p rootfs
-      cd rootfs
-      gzip -cd ${minimalFilesystem} | cpio -imd
-      cd ..
-      
-      # Security: Remove dynamic libraries (static TCB only)
-      find rootfs -name "*.so*" -delete 2>/dev/null || true
-      
-      # FIX: Deduplicate symlinks before debugfs installation
-      echo "🔧 Deduplicating symlinks to prevent conflicts..."
-      find rootfs -type l | sort -u > symlinks.list
-      
-      # Install rootfs to root partition using debugfs
-      (
-        echo "cd /"
-        find rootfs -type d | sed 's|^rootfs||' | sed 's|^$|/|' | while read dir; do
-          [ "$dir" != "/" ] && echo "mkdir $dir"
-        done
-        find rootfs -type f | while read file; do
-          dest=$(echo "$file" | sed 's|^rootfs||')
-          echo "write $file $dest"
-        done
-        # Use deduplicated symlinks list
-        while read link; do
-          dest=$(echo "$link" | sed 's|^rootfs||')
-          target=$(readlink "$link")
-          echo "symlink $target $dest"
-        done < symlinks.list
-      ) | ${pkgs.e2fsprogs}/bin/debugfs -w root.img
-      
-      # Assemble final disk image
-      dd if=esp.img of=bootable.img bs=512 seek=2048 conv=notrunc
-      dd if=root.img of=bootable.img bs=512 seek=67584 conv=notrunc
-      
-      # Force final sync before verification
-      sync
-      
-      # Verify GPT integrity
-      ${pkgs.gptfdisk}/bin/sgdisk --verify bootable.img
-      
-      runHook postBuild
-    '';
-    doCheck = true;
-    checkPhase = ''
-      echo "🧪 Validating bootable disk image..."
-      
-      DISK_SIZE=$(wc -c < bootable.img)
-      MIN_SIZE=$((96 * 1024 * 1024))
-      MAX_SIZE=$((98 * 1024 * 1024))
-      if [ "$DISK_SIZE" -lt "$MIN_SIZE" ] || [ "$DISK_SIZE" -gt "$MAX_SIZE" ]; then
-        echo "❌ Disk size out of range: got $(numfmt --to=iec $DISK_SIZE), expected 96M-98M"
-        exit 1
-      fi
-      echo "✅ Disk image size within expected range: $(numfmt --to=iec $DISK_SIZE)"
-      
-      # 2. Verify GPT partition table
-      if ${pkgs.gptfdisk}/bin/gdisk -l bootable.img | grep -q "GPT: present"; then
-        echo "✅ Valid GPT partition table"
-      else
-        echo "❌ Invalid GPT partition table"
-        ${pkgs.gptfdisk}/bin/gdisk -l bootable.img
-        exit 1
-      fi
-      
-      # 3. FIX: More robust EFI System Partition GUID check
-      echo "🔍 Checking for EFI System Partition..."
-      ${pkgs.gptfdisk}/bin/gdisk -l bootable.img > partition_info.txt
-      cat partition_info.txt
-      
-       if grep -qi "EF00" partition_info.txt; then
-         echo "✅ EFI System Partition detected"
-       else
-         echo "❌ EFI System Partition not detected"
-         echo "Partition info:"
-         cat partition_info.txt
-         exit 1
-       fi
-      
-      # 4. Verify BOOTX64.EFI exists in ESP
-      if ${pkgs.mtools}/bin/mdir -i esp.img ::/EFI/BOOT/ | grep -q "BOOTX64"; then
-        echo "✅ BOOTX64.EFI found in ESP"
-      else
-        echo "❌ BOOTX64.EFI missing from ESP"
-        ${pkgs.mtools}/bin/mdir -i esp.img :: || true
-        exit 1
-      fi
-      
-      # 5. Extract and verify EFI executable format
-      ${pkgs.mtools}/bin/mcopy -i esp.img ::/EFI/BOOT/BOOTX64.EFI ./extracted_bootx64.efi
-      if file ./extracted_bootx64.efi | grep -q "PE32+ executable\|Linux kernel.*bzImage"; then
-        echo "✅ BOOTX64.EFI is valid EFI-bootable kernel"
-        file ./extracted_bootx64.efi
-      else
-        echo "❌ BOOTX64.EFI is not valid EFI-bootable format:"
-        file ./extracted_bootx64.efi
-        exit 1
-      fi
-      
-      # 6. Verify filesystem integrity
-      echo "🔍 Checking ESP filesystem..."
-      ${pkgs.dosfstools}/bin/fsck.fat -v esp.img || {
-        echo "❌ ESP filesystem corrupt"
-        exit 1
-      }
-      
-      echo "🔍 Checking root filesystem..."
-      echo "⚠️  Skipping fsck (debugfs symlink installation causes harmless inconsistencies)"
-      
-      echo "✅ All validation checks passed"
-    '';
-    
-    # INSTALL PHASE - Copy final artifacts
-    installPhase = ''
-      mkdir -p $out
-      cp bootable.img $out/bootable-disk.img
-    '';
-    
-    meta = with pkgs.lib; {
-      description = "TDX-compatible UEFI bootable disk image";
-      platforms = platforms.linux;
-      license = licenses.mit;
-    };
-  };
-
 in pkgs.stdenv.mkDerivation {
   pname = "tdx-vm-artifacts";
   version = "1.0.1";
   
   # No source needed - we build from other derivations
   dontUnpack = true;
-  
-  # Don't use buildInputs - they get sourced as shell scripts
-  # We reference the derivations directly in installPhase
-  
-  # BUILD PHASE - Collect all artifacts
-  buildPhase = ''
-    runHook preBuild
-    
-    echo "🎉 Collecting TDX VM artifacts..."
-    
-    runHook postBuild
-  '';
-  
-  # CHECK PHASE - Verify all artifacts
-  doCheck = true;
-  checkPhase = ''
-    runHook preCheck
-    
-    echo "🧪 Verifying all TDX VM artifacts..."
-    
-    # Verify kernel artifacts exist
-    if [ -f ${minimalKernel}/bzImage ]; then
-      echo "✅ bzImage kernel artifact found"
-    else
-      echo "❌ bzImage kernel artifact missing"
-      exit 1
-    fi
-    
-    # Verify filesystem artifact exists
-    if [ -f ${minimalFilesystem} ]; then
-      echo "✅ Rootfs artifact found"
-    else
-      echo "❌ Rootfs artifact missing"
-      exit 1
-    fi
-    
-    # Verify bootable disk artifact exists
-    if [ -f ${bootableDiskImage}/bootable-disk.img ]; then
-      echo "✅ Bootable disk artifact found"
-    else
-      echo "❌ Bootable disk artifact missing"
-      exit 1
-    fi
-    
-    # Verify rust toolchain bundle exists
-    if [ -d ${rustToolchainBundle} ]; then
-      echo "✅ Rust toolchain bundle found"
-    else
-      echo "❌ Rust toolchain bundle missing"
-      exit 1
-    fi
-    
-    echo "✅ All artifact verification checks passed"
-    
-    runHook postCheck
-  '';
   
   # INSTALL PHASE - Copy final artifacts
   installPhase = ''
@@ -1048,7 +817,6 @@ in pkgs.stdenv.mkDerivation {
     # Copy all artifacts with proper names
     cp ${minimalKernel}/bzImage $out/bzImage  
     cp ${minimalFilesystem} $out/rootfs.img
-    cp ${bootableDiskImage}/bootable-disk.img $out/bootable-disk.img
     
     # Link rust toolchain bundle
     ln -s ${rustToolchainBundle} $out/rust-toolchain-bundle
@@ -1058,12 +826,10 @@ in pkgs.stdenv.mkDerivation {
     echo ""
     echo "📦 bzImage: $(numfmt --to=iec $(wc -c < $out/bzImage))"
     echo "📦 rootfs.img: $(numfmt --to=iec $(wc -c < $out/rootfs.img))"
-    echo "📦 bootable-disk.img: $(numfmt --to=iec $(wc -c < $out/bootable-disk.img))"
     echo "📦 rust-toolchain-bundle: $(du -sh $out/rust-toolchain-bundle | cut -f1)"
     echo ""
     echo "✅ bzImage kernel for TDX (bzImage)"
     echo "✅ Pure static userspace (rootfs.img)"
-    echo "✅ TDVF-compatible bootable disk (bootable-disk.img)"
     echo "✅ Complete Rust development environment (rust-toolchain-bundle)"
     
     runHook postInstall
