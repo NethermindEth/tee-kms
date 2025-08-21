@@ -1,4 +1,11 @@
-{ pkgs ? import <nixpkgs> { config.allowBroken = true; } }:
+{ pkgs ? import <nixpkgs> { 
+    config.allowBroken = true; 
+    overlays = [
+      # Add rust-overlay for precise toolchain control
+      (import (builtins.fetchTarball "https://github.com/oxalica/rust-overlay/archive/master.tar.gz"))
+    ];
+  } 
+}:
 
 let
   rustToolchainBundle = import ./rust-toolchain-bundle.nix { inherit pkgs; };
@@ -795,57 +802,97 @@ EOF
     '';
   };
 
-  # TD-Shim firmware build - lightweight TDX firmware
-  tdShim = pkgs.stdenv.mkDerivation {
-    pname = "td-shim";
-    version = "0.8.0";
-    
-    src = pkgs.fetchFromGitHub {
-      owner = "confidential-containers";
-      repo = "td-shim";
-      rev = "v0.8.0";
-      sha256 = "sha256-3xpSK16VXXNQk+qWLMqKsfK2Tcw18WJK6ord0yDhFig=";
-      fetchSubmodules = true;
+  # TD-Shim firmware build following their ACTUAL build process exactly
+  tdShim = let
+    # Use Rust 1.83.0 stable as specified in td-shim CI
+    rust-toolchain = pkgs.rust-bin.stable."1.83.0".default.override {
+      targets = [ "x86_64-unknown-none" ];
+      extensions = [ "rust-src" ];
     };
     
+    # Source for td-shim - use latest main commit with proper git submodules
+    src = pkgs.fetchgit {
+      url = "https://github.com/confidential-containers/td-shim.git";
+      rev = "b292a24ca44f46a1708178386e85aa04930695a1";
+      fetchSubmodules = true;
+      sha256 = "sha256-fAi1zl8PP+KU3eQVb665TyWFZEoITvELk6c9na0BnD8=";
+    };
+
+  in pkgs.stdenv.mkDerivation {
+    pname = "td-shim";
+    version = "main";
+    
+    inherit src;
+    
+    # Use explicit phases to avoid any automatic hooks
+    phases = [ "unpackPhase" "buildPhase" "installPhase" ];
+    
     nativeBuildInputs = with pkgs; [ 
-      rustc 
-      cargo 
+      rust-toolchain  # Rust 1.83.0 stable with x86_64-unknown-none target
       llvm 
       nasm 
       clang 
       git
       python3
-      openssl
+      perl  # Ring needs perl for code generation
+      openssl.dev
       pkg-config
     ];
     
-    # Set environment variables for build
+    buildInputs = with pkgs; [
+      openssl
+    ];
+    
+    # Set environment variables EXACTLY like td-shim CI
+    AS = "nasm";
+    AR_x86_64_unknown_linux_gnu = "llvm-ar";
+    CC_x86_64_unknown_linux_gnu = "clang"; 
+    AR_x86_64_unknown_none = "llvm-ar";
+    CC_x86_64_unknown_none = "clang";
     CC = "clang";
     AR = "llvm-ar";
     OPENSSL_NO_VENDOR = "1";
     PKG_CONFIG_PATH = "${pkgs.openssl.dev}/lib/pkgconfig";
+    RING_PREGENERATE_ASM = "1";
     
     buildPhase = ''
-      export HOME=$TMPDIR
+      echo "🔧 BuildPhase: Starting build phase"
+     
+      # Set up Cargo home directory for nix builds
+      export CARGO_HOME=$(mktemp -d)
       
-      # Initialize submodules and prepare build environment
-      ./sh_script/preparation.sh
+      # Ring-specific environment setup
+      export RING_PREGENERATE_ASM=1
+      export TMPDIR=$(mktemp -d)
       
-      # Build TD-Shim for external kernel loading (no embedded kernel)
-      cargo build --release --bin td-shim --features tdx,main
+      # Ensure ring build directory permissions
+      chmod -R u+w . || true
+      
+      bash sh_script/preparation.sh
+      
+      echo "🔧 BuildPhase: Building td-shim"
+      
+      cargo image --release
+      
+      echo "✅ td-shim build completed successfully"
     '';
     
     installPhase = ''
       mkdir -p $out
-      # Copy TD-Shim firmware binary (no embedded kernel)
+      
+      # Copy the final.bin that td-shim's xtask system creates
       cp target/release/final.bin $out/td-shim.bin
       
       echo "🔧 TD-Shim firmware built: $(numfmt --to=iec $(wc -c < $out/td-shim.bin))"
+      
+      # Verify the binary with td-shim's own checker
+      echo "🔍 Verifying td-shim binary..."
+      cargo run -p td-shim-tools --bin td-shim-checker --no-default-features --features=loader -- $out/td-shim.bin
+      echo "✅ td-shim verification passed"
     '';
     
     meta = with pkgs.lib; {
-      description = "TD-Shim - Lightweight TDX firmware for external kernel boot";
+      description = "TD-Shim - Lightweight TDX firmware built using official process";
       platforms = platforms.linux;
       license = licenses.bsd3;
     };
