@@ -63,11 +63,6 @@ let
     CONFIG_SERIAL_8250=y
     CONFIG_SERIAL_8250_CONSOLE=y
     
-    # UEFI support (required for TDX direct boot)
-    CONFIG_EFI=y
-    CONFIG_EFI_STUB=y
-    CONFIG_EFI_MIXED=y
-
     # Crypto subsystem (required for TDX attestation)
     CONFIG_CRYPTO=y
     CONFIG_CRYPTO_MANAGER=y
@@ -440,87 +435,7 @@ let
       license = licenses.bsd2;
     };
   };
-
-  # Minimal kernel
-  minimalKernel = pkgs.stdenv.mkDerivation {
-    pname = "minimal-tdx-kernel";
-    version = kernelVersion;
-    src = kernelSrc;
-    
-    nativeBuildInputs = with pkgs; [
-      bc bison flex gmp libmpc mpfr perl python3
-      rsync gnutar gzip bzip2 xz cpio elfutils
-      ncurses pkg-config pahole
-    ];
-    
-    preConfigure = ''
-      export REAL_OUT="$out"
-      unset out
-      export out=""
-      
-      export TMPDIR="$(mktemp -d)"
-      export HOME="$TMPDIR"
-      export XDG_CONFIG_HOME="$TMPDIR/.config"
-      
-      unset nixpkgs
-      export NIX_CFLAGS_COMPILE=""
-      export NIX_LDFLAGS=""
-      export NIX_CFLAGS_COMPILE_BEFORE=""
-      export NIX_LDFLAGS_BEFORE=""
-      
-      export KBUILD_BUILD_HOST="localhost"
-      export KBUILD_BUILD_USER="nixbld"  
-      export KBUILD_BUILD_TIMESTAMP="1980-01-01T00:00:00"
-      export SOURCE_DATE_EPOCH="315532800"
-      
-      export INSTALL_MOD_PATH="/lib/modules"
-      export MODLIB="/lib/modules/${kernelVersion}"
-      export INSTALL_MOD_STRIP="1"
-      
-      export LC_ALL=C
-      export TZ=UTC
-      
-      cat > .config << 'EOF'
-${kernelConfig}
-EOF
-      
-      make olddefconfig ARCH=x86_64
-    '';
-    
-    buildPhase = ''
-      make -j$(nproc) \
-        ARCH=x86_64 \
-        CROSS_COMPILE="" \
-        HOSTCC=gcc \
-        HOSTCXX=g++ \
-        CC=gcc \
-        LD=ld \
-        AR=ar \
-        NM=nm \
-        STRIP=strip \
-        OBJCOPY=objcopy \
-        OBJDUMP=objdump \
-        READELF=readelf \
-        MODLIB="/lib/modules/${kernelVersion}" \
-        INSTALL_MOD_PATH="/lib/modules" \
-        KBUILD_BUILD_HOST="localhost" \
-        KBUILD_BUILD_USER="nixbld" \
-        KBUILD_BUILD_TIMESTAMP="1980-01-01T00:00:00" \
-        SOURCE_DATE_EPOCH="315532800" \
-        bzImage
-    '';
-
-    installPhase = ''
-      export out="$REAL_OUT"
-      
-      mkdir -p $out
-      cp arch/x86/boot/bzImage $out/bzImage
-      
-      echo "✅ Source-built kernel: $(numfmt --to=iec $(wc -c < $out/bzImage))"
-    '';
-  };
-
-  # Enhanced init program with SSH support
+  
   initProgram = pkgs.writeText "init.c" ''
     #include <sys/mount.h>
     #include <sys/wait.h>
@@ -798,45 +713,175 @@ EOF
     find . -name "initramfs_temp" -type d -exec chmod -R +w {} \; 2>/dev/null || true
     rm -rf initramfs_temp 2>/dev/null || true
     
-    echo "✅ Minimal static filesystem with SSH: $(numfmt --to=iec $(wc -c < $out))"
+    echo "✅ Minimal static filesystem: $(numfmt --to=iec $(wc -c < $out))"
   '';
+
+  # Minimal kernel
+  guardianKernel = pkgs.stdenv.mkDerivation {
+    pname = "minimal-tdx-kernel";
+    version = kernelVersion;
+    src = kernelSrc;
+    
+    nativeBuildInputs = with pkgs; [
+      bc bison flex gmp libmpc mpfr perl python3
+      rsync gnutar gzip bzip2 xz cpio elfutils
+      ncurses pkg-config pahole
+    ];
+    
+    preConfigure = ''
+      export REAL_OUT="$out"
+      unset out
+      export out=""
+      
+      export TMPDIR="$(mktemp -d)"
+      export HOME="$TMPDIR"
+      export XDG_CONFIG_HOME="$TMPDIR/.config"
+      
+      unset nixpkgs
+      export NIX_CFLAGS_COMPILE=""
+      export NIX_LDFLAGS=""
+      export NIX_CFLAGS_COMPILE_BEFORE=""
+      export NIX_LDFLAGS_BEFORE=""
+      
+      export KBUILD_BUILD_HOST="localhost"
+      export KBUILD_BUILD_USER="nixbld"  
+      export KBUILD_BUILD_TIMESTAMP="1980-01-01T00:00:00"
+      export SOURCE_DATE_EPOCH="315532800"
+      
+      export INSTALL_MOD_PATH="/lib/modules"
+      export MODLIB="/lib/modules/${kernelVersion}"
+      export INSTALL_MOD_STRIP="1"
+      
+      export LC_ALL=C
+      export TZ=UTC
+      
+      cat > .config << 'EOF'
+${kernelConfig}
+EOF
+      
+      make olddefconfig ARCH=x86_64
+    '';
+    
+    buildPhase = ''
+      make -j$(nproc) \
+        ARCH=x86_64 \
+        CROSS_COMPILE="" \
+        HOSTCC=gcc \
+        HOSTCXX=g++ \
+        CC=gcc \
+        LD=ld \
+        AR=ar \
+        NM=nm \
+        STRIP=strip \
+        OBJCOPY=objcopy \
+        OBJDUMP=objdump \
+        READELF=readelf \
+        MODLIB="/lib/modules/${kernelVersion}" \
+        INSTALL_MOD_PATH="/lib/modules" \
+        KBUILD_BUILD_HOST="localhost" \
+        KBUILD_BUILD_USER="nixbld" \
+        KBUILD_BUILD_TIMESTAMP="1980-01-01T00:00:00" \
+        SOURCE_DATE_EPOCH="315532800" \
+        bzImage
+    '';
+
+    installPhase = ''
+      export out="$REAL_OUT"
+      
+      mkdir -p $out
+      cp arch/x86/boot/bzImage $out/bzImage
+      
+      echo "✅ Source-built kernel: $(numfmt --to=iec $(wc -c < $out/bzImage))"
+    '';
+  };
+
+  # TD-Shim firmware build - lightweight TDX firmware
+  tdShim = pkgs.stdenv.mkDerivation {
+    pname = "td-shim";
+    version = "0.8.0";
+    
+    src = pkgs.fetchFromGitHub {
+      owner = "confidential-containers";
+      repo = "td-shim";
+      rev = "v0.8.0";
+      sha256 = "sha256-3xpSK16VXXNQk+qWLMqKsfK2Tcw18WJK6ord0yDhFig=";
+      fetchSubmodules = true;
+    };
+    
+    nativeBuildInputs = with pkgs; [ 
+      rustc 
+      cargo 
+      llvm 
+      nasm 
+      clang 
+      git
+      python3
+      openssl
+      pkg-config
+    ];
+    
+    # Set environment variables for build
+    CC = "clang";
+    AR = "llvm-ar";
+    OPENSSL_NO_VENDOR = "1";
+    PKG_CONFIG_PATH = "${pkgs.openssl.dev}/lib/pkgconfig";
+    
+    buildPhase = ''
+      export HOME=$TMPDIR
+      
+      # Initialize submodules and prepare build environment
+      ./sh_script/preparation.sh
+      
+      # Build TD-Shim for external kernel loading (no embedded kernel)
+      cargo build --release --bin td-shim --features tdx,main
+    '';
+    
+    installPhase = ''
+      mkdir -p $out
+      # Copy TD-Shim firmware binary (no embedded kernel)
+      cp target/release/final.bin $out/td-shim.bin
+      
+      echo "🔧 TD-Shim firmware built: $(numfmt --to=iec $(wc -c < $out/td-shim.bin))"
+    '';
+    
+    meta = with pkgs.lib; {
+      description = "TD-Shim - Lightweight TDX firmware for external kernel boot";
+      platforms = platforms.linux;
+      license = licenses.bsd3;
+    };
+  };
 
 in pkgs.stdenv.mkDerivation {
   pname = "tdx-vm-artifacts";
-  version = "1.0.1";
+  version = "1.0.2";
   
-  # No source needed - we build from other derivations
   dontUnpack = true;
   
-  # INSTALL PHASE - Copy final artifacts
   installPhase = ''
     runHook preInstall
     
     mkdir -p $out
     
-    # Copy all artifacts with proper names
-    cp ${minimalKernel}/bzImage $out/bzImage  
+    # Copy all artifacts
+    cp ${guardianKernel}/bzImage $out/bzImage
     cp ${minimalFilesystem} $out/rootfs.img
+    cp ${tdShim}/td-shim.bin $out/td-shim.bin
     
     # Link rust toolchain bundle
     ln -s ${rustToolchainBundle} $out/rust-toolchain-bundle
     
     echo ""
-    echo "🎉 TDX VM ARTIFACTS 🎉"
+    echo "🎉 TDX VM ARTIFACTS WITH TD-SHIM 🎉"
     echo ""
     echo "📦 bzImage: $(numfmt --to=iec $(wc -c < $out/bzImage))"
-    echo "📦 rootfs.img: $(numfmt --to=iec $(wc -c < $out/rootfs.img))"
+    echo "📦 td-shim.bin: $(numfmt --to=iec $(wc -c < $out/td-shim.bin))"
     echo "📦 rust-toolchain-bundle: $(du -sh $out/rust-toolchain-bundle | cut -f1)"
-    echo ""
-    echo "✅ bzImage kernel for TDX (bzImage)"
-    echo "✅ Pure static userspace (rootfs.img)"
-    echo "✅ Complete Rust development environment (rust-toolchain-bundle)"
     
     runHook postInstall
   '';
   
   meta = with pkgs.lib; {
-    description = "Minimal TDX static userspace with comprehensive Rust development environment";
+    description = "Complete TDX VM artifacts with TD-Shim firmware";
     platforms = platforms.linux;
     license = licenses.mit;
   };

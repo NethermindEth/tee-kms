@@ -200,7 +200,7 @@ def diagnose():
         ("TDX MSR Status", 'rdmsr 0x982 2>/dev/null >/dev/null || echo "missing"'),
         ("KVM Device", 'test -c /dev/kvm || echo "missing"'),
         ("QEMU TDX Available", '/usr/bin/qemu-system-x86_64 -object help 2>&1 | grep -q tdx-guest || echo "missing"'),
-        ("OVMF Firmware", 'ls /usr/share/ovmf/OVMF*.fd >/dev/null 2>&1 || echo "missing"'),
+
         (
             "Basic KVM Test",
             'timeout 2 /usr/bin/qemu-system-x86_64 -enable-kvm -machine none -display none >/dev/null 2>&1; [ $? != 124 ] && echo "missing"',
@@ -235,7 +235,7 @@ def is_vm_running_and_ready():
 
 
 def launch_tdx_vm(config, workspace):
-    """Simplified TDX VM launcher using direct kernel boot with TDX support"""
+    """TDX VM launcher using TD-Shim firmware with external kernel boot"""
     try:
         # Check if test-vm artifacts exist (from guardian test unit)
         test_vm_path = f"{workspace}/test-vm"
@@ -243,7 +243,13 @@ def launch_tdx_vm(config, workspace):
         if test_vm_check.returncode != 0:
             return False, "test-vm symlink not found. Run 'guardian test unit' to build artifacts first."
 
-        # Check if kernel and initrd exist
+        # Check if TD-Shim firmware exists
+        td_shim_path = f"{test_vm_path}/td-shim.bin"
+        td_shim_check = remote_execute(config, f"test -f {td_shim_path}")
+        if td_shim_check.returncode != 0:
+            return False, "td-shim.bin firmware not found in test-vm artifacts."
+
+        # Check if kernel and initrd exist (TD-Shim external kernel mode)
         kernel_path = f"{test_vm_path}/bzImage"
         initrd_path = f"{test_vm_path}/rootfs.img"
         
@@ -263,8 +269,8 @@ def launch_tdx_vm(config, workspace):
         """
         remote_execute(config, setup_cmd)
 
-        # Build TDX QEMU command with direct kernel boot
-        qemu_cmd = _build_tdx_qemu_cmd(workspace, kernel_path, initrd_path)
+        # Build TDX QEMU command with TD-Shim firmware boot
+        qemu_cmd = _build_tdx_qemu_cmd(workspace, td_shim_path, kernel_path, initrd_path)
 
         # Launch QEMU with comprehensive logging
         launch_result = remote_execute(config, qemu_cmd.strip())
@@ -278,7 +284,7 @@ def launch_tdx_vm(config, workspace):
         if not _verify_vm_startup(config):
             return False, "VM started but verification failed"
 
-        return True, "TDX VM launched successfully with direct kernel boot"
+        return True, "TDX VM launched successfully with TD-Shim + external kernel"
 
     except Exception as e:
         return False, f"VM launch error: {str(e)}"
@@ -298,8 +304,8 @@ def _verify_vm_startup(config):
     return False
 
 
-def _build_tdx_qemu_cmd(workspace, kernel_path, initrd_path):
-    """Build production-ready QEMU TDX command based on Kata Containers approach"""
+def _build_tdx_qemu_cmd(workspace, td_shim_path, kernel_path, initrd_path):
+    """Build TDX QEMU command using TD-Shim firmware with external kernel (best practice)"""
     return f"""
         cd {workspace} &&
         exec /usr/bin/qemu-system-x86_64 \\
@@ -312,6 +318,7 @@ def _build_tdx_qemu_cmd(workspace, kernel_path, initrd_path):
           -object memory-backend-file,id=mem0,size=4G,mem-path=/dev/hugepages,share=on,prealloc=on \\
           -numa node,memdev=mem0 \\
           -object '{{"qom-type":"tdx-guest","id":"tdx"}}' \\
+          -bios {td_shim_path} \\
           -kernel {kernel_path} \\
           -initrd {initrd_path} \\
           -append "console=hvc0 console=hvc1 panic=1 root=/dev/vda1 rootfstype=ext4 ro quiet tdx_guest=1 ima_hash=sha384 tsm.configfs=1" \\
@@ -429,7 +436,7 @@ def _collect_vm_metrics(config):
 
     try:
         # QMP-based metrics
-        qmp_info = safe_qmp_command(config, "query-status")
+        qmp_info = simple_qmp(config, "query-status")
         if qmp_info and "return" in qmp_info:
             metrics["vm_status"] = qmp_info["return"].get("status", "unknown")
 
