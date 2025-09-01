@@ -1,3 +1,5 @@
+# Build with: nix build -f nix/test-vm.nix --impure --print-build-logs
+# The --impure flag is required for cargo to download dependencies
 { pkgs ? import <nixpkgs> { 
     config.allowBroken = true; 
     overlays = [
@@ -9,12 +11,14 @@
 
 let
   rustToolchainBundle = import ./rust-toolchain-bundle.nix { inherit pkgs; };
+
+  qemuTDX = import ./qemu-tdx.nix { inherit pkgs; };
   
   # Kernel version
-  kernelVersion = "6.15.4";
+  kernelVersion = "6.16.4";
   kernelSrc = pkgs.fetchurl {
     url = "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${kernelVersion}.tar.xz";
-    sha256 = "sha256-Dq/WJ7YC9Y1zkX0A5PwxlroYy6Z99plaQqp0dE2O+hY=";
+    sha256 = "sha256-1qXjxxoQtTOnViUTh8yL9Iu9XHbYQrpelX2LHDFqtiI=";
   };
 
   # Kernel configuration (QEMU TDX optimized)
@@ -804,7 +808,6 @@ EOF
 
   # TD-Shim firmware build following their ACTUAL build process exactly
   tdShim = let
-    # Use Rust 1.83.0 stable as specified in td-shim CI
     rust-toolchain = pkgs.rust-bin.stable."1.83.0".default.override {
       targets = [ "x86_64-unknown-none" ];
       extensions = [ "rust-src" ];
@@ -816,6 +819,51 @@ EOF
       rev = "b292a24ca44f46a1708178386e85aa04930695a1";
       fetchSubmodules = true;
       sha256 = "sha256-fAi1zl8PP+KU3eQVb665TyWFZEoITvELk6c9na0BnD8=";
+    };
+
+    # Vendor all Rust dependencies in a separate FOD derivation
+    tdShimDeps = pkgs.stdenv.mkDerivation {
+      pname = "td-shim-deps";
+      version = "b292a24";
+      inherit src;
+      
+      nativeBuildInputs = with pkgs; [
+        rust-toolchain
+        git
+        cacert
+      ];
+      
+      # Disable automatic patching to avoid store path references
+      dontPatchShebangs = true;
+      dontFixup = true;
+      
+      buildPhase = ''
+        export CARGO_HOME=$(mktemp -d)
+        export SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt
+        
+        # Create .cargo directory
+        mkdir -p .cargo
+        
+        # Vendor dependencies and create config
+        cargo vendor vendor > .cargo/config.toml
+        
+        # Also generate Cargo.lock if it doesn't exist
+        if [ ! -f Cargo.lock ]; then
+          cargo generate-lockfile
+        fi
+      '';
+      
+      installPhase = ''
+        mkdir -p $out $out/bin
+        cp -r vendor $out/
+        cp .cargo/config.toml $out/config.toml
+        cp Cargo.lock $out/ 2>/dev/null || true
+      '';
+      
+      # Fixed output derivation - hash calculated from vendored dependencies
+      outputHashMode = "recursive";
+      outputHashAlgo = "sha256";
+      outputHash = "sha256-MJdqDo7OsQNcA/AemtGOSRbLC7JqYppKNrNU1NajlSM=";
     };
 
   in pkgs.stdenv.mkDerivation {
@@ -838,6 +886,8 @@ EOF
       openssl.dev
       pkg-config
     ];
+    
+
     
     buildInputs = with pkgs; [
       openssl
@@ -868,11 +918,32 @@ EOF
       # Ensure ring build directory permissions
       chmod -R u+w . || true
       
+      # Copy vendored dependencies for offline build
+      echo "🔧 Setting up vendored dependencies for offline build..."
+      
+      cp -r ${tdShimDeps}/vendor ./
+      chmod -R u+w vendor/  # Ensure all vendored files are writable
+      
+      # Merge the vendored config with the original td-shim config.toml
+      mkdir -p .cargo
+      if [ -f .cargo/config.toml ]; then
+        cp .cargo/config.toml .cargo/config.toml.orig
+        echo "" >> .cargo/config.toml.orig  # Add newline
+        cat ${tdShimDeps}/config.toml >> .cargo/config.toml.orig
+        mv .cargo/config.toml.orig .cargo/config.toml
+      else
+        cp ${tdShimDeps}/config.toml .cargo/config.toml
+      fi
+      
+      if [ -f ${tdShimDeps}/Cargo.lock ]; then
+        cp ${tdShimDeps}/Cargo.lock ./
+      fi
+      
       bash sh_script/preparation.sh
       
       echo "🔧 BuildPhase: Building td-shim"
       
-      cargo image --release
+      cargo run --manifest-path xtask/Cargo.toml -- image --release
       
       echo "✅ td-shim build completed successfully"
     '';
@@ -898,6 +969,8 @@ EOF
     };
   };
 
+
+
 in pkgs.stdenv.mkDerivation {
   pname = "tdx-vm-artifacts";
   version = "1.0.2";
@@ -907,12 +980,14 @@ in pkgs.stdenv.mkDerivation {
   installPhase = ''
     runHook preInstall
     
-    mkdir -p $out
+    mkdir -p $out/bin
     
     # Copy all artifacts
     cp ${guardianKernel}/bzImage $out/bzImage
     cp ${minimalFilesystem} $out/rootfs.img
     cp ${tdShim}/td-shim.bin $out/td-shim.bin
+    
+    cp ${qemuTDX}/bin/qemu-system-x86_64 $out/qemu-system-x86_64
     
     # Link rust toolchain bundle
     ln -s ${rustToolchainBundle} $out/rust-toolchain-bundle
@@ -922,6 +997,7 @@ in pkgs.stdenv.mkDerivation {
     echo ""
     echo "📦 bzImage: $(numfmt --to=iec $(wc -c < $out/bzImage))"
     echo "📦 td-shim.bin: $(numfmt --to=iec $(wc -c < $out/td-shim.bin))"
+    echo "📦 qemu-system-x86_64: $(numfmt --to=iec $(wc -c < $out/qemu-system-x86_64))"
     echo "📦 rust-toolchain-bundle: $(du -sh $out/rust-toolchain-bundle | cut -f1)"
     
     runHook postInstall
