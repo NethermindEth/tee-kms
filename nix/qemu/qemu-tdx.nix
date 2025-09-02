@@ -51,7 +51,7 @@ pkgs.stdenv.mkDerivation rec {
   
   # Apply patches first
   patches = [
-    ./patches/0001-tdvf-add-support-for-section-types-4-8-final.patch
+    ./patches/0001-tdvf-add-support-for-section-types-4-8.patch
   ];
   
   # TDX device configuration - Enable TDX + shared confidential computing infrastructure

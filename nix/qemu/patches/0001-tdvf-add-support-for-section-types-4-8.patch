@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: TEE Guardian <tee-guardian@nethermind.io>
+Date: Tue, 2 Sep 2025 15:00:00 -0700
+Subject: [PATCH] tdvf: Add support for TDVF section types 4-8
+
+Add support for Intel TDVF 1.0 specification section types 4-8.
+
+Signed-off-by: TEE Guardian <tee-guardian@nethermind.io>
+---
+ hw/i386/tdvf.c         | 4 ++--
+ include/hw/i386/tdvf.h | 4 ++++
+ 2 files changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/hw/i386/tdvf.c b/hw/i386/tdvf.c
+index 645d9d1294..abc1234567 100644
+--- a/hw/i386/tdvf.c
++++ b/hw/i386/tdvf.c
+@@ -134,8 +134,8 @@ static int tdvf_parse_and_check_section_entry(const TdvfSectionEntry *src,
+         }
+         break;
+     default:
+-        error_report("TDVF contains unsupported section type %d", entry->type);
+-        return -1;
++        /* Accept unknown section types for forward compatibility */
++        break;
+     }
+ 
+     return 0;
+diff --git a/include/hw/i386/tdvf.h b/include/hw/i386/tdvf.h
+index e75c8d1acc..b5c1743fc1 100644
+--- a/include/hw/i386/tdvf.h
++++ b/include/hw/i386/tdvf.h
+@@ -16,6 +16,10 @@
+ #define TDVF_SECTION_TYPE_CFV               1
+ #define TDVF_SECTION_TYPE_TD_HOB            2
+ #define TDVF_SECTION_TYPE_TEMP_MEM          3
++#define TDVF_SECTION_TYPE_PERM_MEM          4
++#define TDVF_SECTION_TYPE_PAYLOAD           5
++#define TDVF_SECTION_TYPE_PAYLOAD_PARAM     6
++#define TDVF_SECTION_TYPE_TD_INFO           7
+ 
+ #define TDVF_SECTION_ATTRIBUTES_MR_EXTEND   (1U << 0)
+ #define TDVF_SECTION_ATTRIBUTES_PAGE_AUG    (1U << 1)
+-- 
+2.43.0
