@@ -1,5 +1,4 @@
-# Build with: nix build -f nix/test-vm.nix --impure --print-build-logs
-# The --impure flag is required for cargo to download dependencies
+# Build with: nix build -f nix/test-vm.nix --print-build-logs
 { pkgs ? import <nixpkgs> { 
     config.allowBroken = true; 
     overlays = [
@@ -806,14 +805,23 @@ EOF
     '';
   };
 
-  # TD-Shim firmware build following their ACTUAL build process exactly
+  # TD-Shim firmware build using nixpkgs standard rustPlatform
   tdShim = let
     rust-toolchain = pkgs.rust-bin.stable."1.83.0".default.override {
       targets = [ "x86_64-unknown-none" ];
       extensions = [ "rust-src" ];
     };
     
-    # Source for td-shim - use latest main commit with proper git submodules
+    # Create a custom rustPlatform using the specific toolchain
+    rustPlatform = pkgs.makeRustPlatform {
+      cargo = rust-toolchain;
+      rustc = rust-toolchain;
+    };
+    
+  in rustPlatform.buildRustPackage rec {
+    pname = "td-shim";
+    version = "b292a24";
+    
     src = pkgs.fetchgit {
       url = "https://github.com/confidential-containers/td-shim.git";
       rev = "b292a24ca44f46a1708178386e85aa04930695a1";
@@ -821,62 +829,10 @@ EOF
       sha256 = "sha256-fAi1zl8PP+KU3eQVb665TyWFZEoITvELk6c9na0BnD8=";
     };
 
-    # Vendor all Rust dependencies in a separate FOD derivation
-    tdShimDeps = pkgs.stdenv.mkDerivation {
-      pname = "td-shim-deps";
-      version = "b292a24";
-      inherit src;
-      
-      nativeBuildInputs = with pkgs; [
-        rust-toolchain
-        git
-        cacert
-      ];
-      
-      # Disable automatic patching to avoid store path references
-      dontPatchShebangs = true;
-      dontFixup = true;
-      
-      buildPhase = ''
-        export CARGO_HOME=$(mktemp -d)
-        export SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt
-        
-        # Create .cargo directory
-        mkdir -p .cargo
-        
-        # Vendor dependencies and create config
-        cargo vendor vendor > .cargo/config.toml
-        
-        # Also generate Cargo.lock if it doesn't exist
-        if [ ! -f Cargo.lock ]; then
-          cargo generate-lockfile
-        fi
-      '';
-      
-      installPhase = ''
-        mkdir -p $out $out/bin
-        cp -r vendor $out/
-        cp .cargo/config.toml $out/config.toml
-        cp Cargo.lock $out/ 2>/dev/null || true
-      '';
-      
-      # Fixed output derivation - hash calculated from vendored dependencies
-      outputHashMode = "recursive";
-      outputHashAlgo = "sha256";
-      outputHash = "sha256-MJdqDo7OsQNcA/AemtGOSRbLC7JqYppKNrNU1NajlSM=";
-    };
+    cargoHash = "sha256-fx8urOG+ix6Yn55SjSPjE5Enfb6BfYtYZC2kX3gVZjE=";
+    auditable = false;
 
-  in pkgs.stdenv.mkDerivation {
-    pname = "td-shim";
-    version = "main";
-    
-    inherit src;
-    
-    # Use explicit phases to avoid any automatic hooks
-    phases = [ "unpackPhase" "buildPhase" "installPhase" ];
-    
-    nativeBuildInputs = with pkgs; [ 
-      rust-toolchain  # Rust 1.83.0 stable with x86_64-unknown-none target
+    nativeBuildInputs = with pkgs; [
       llvm 
       nasm 
       clang 
@@ -886,8 +842,6 @@ EOF
       openssl.dev
       pkg-config
     ];
-    
-
     
     buildInputs = with pkgs; [
       openssl
@@ -904,51 +858,30 @@ EOF
     OPENSSL_NO_VENDOR = "1";
     PKG_CONFIG_PATH = "${pkgs.openssl.dev}/lib/pkgconfig";
     RING_PREGENERATE_ASM = "1";
-    
-    buildPhase = ''
-      echo "🔧 BuildPhase: Starting build phase"
-     
-      # Set up Cargo home directory for nix builds
-      export CARGO_HOME=$(mktemp -d)
-      
+
+    preBuild = ''
       # Ring-specific environment setup
       export RING_PREGENERATE_ASM=1
       export TMPDIR=$(mktemp -d)
       
-      # Ensure ring build directory permissions
-      chmod -R u+w . || true
-      
-      # Copy vendored dependencies for offline build
-      echo "🔧 Setting up vendored dependencies for offline build..."
-      
-      cp -r ${tdShimDeps}/vendor ./
-      chmod -R u+w vendor/  # Ensure all vendored files are writable
-      
-      # Merge the vendored config with the original td-shim config.toml
-      mkdir -p .cargo
-      if [ -f .cargo/config.toml ]; then
-        cp .cargo/config.toml .cargo/config.toml.orig
-        echo "" >> .cargo/config.toml.orig  # Add newline
-        cat ${tdShimDeps}/config.toml >> .cargo/config.toml.orig
-        mv .cargo/config.toml.orig .cargo/config.toml
-      else
-        cp ${tdShimDeps}/config.toml .cargo/config.toml
-      fi
-      
-      if [ -f ${tdShimDeps}/Cargo.lock ]; then
-        cp ${tdShimDeps}/Cargo.lock ./
-      fi
-      
+      # Run td-shim preparation script
       bash sh_script/preparation.sh
-      
-      echo "🔧 BuildPhase: Building td-shim"
-      
-      cargo run --manifest-path xtask/Cargo.toml -- image --release
-      
-      echo "✅ td-shim build completed successfully"
     '';
     
+    # Override default cargo build with td-shim's custom xtask
+    buildPhase = ''
+      runHook preBuild
+      
+      echo "🔧 Building td-shim using xtask"
+      cargo run --manifest-path xtask/Cargo.toml -- image --release
+      
+      runHook postBuild
+    '';
+    
+    # Override default cargo install with custom install
     installPhase = ''
+      runHook preInstall
+      
       mkdir -p $out
       
       # Copy the final.bin that td-shim's xtask system creates
@@ -960,10 +893,15 @@ EOF
       echo "🔍 Verifying td-shim binary..."
       cargo run -p td-shim-tools --bin td-shim-checker --no-default-features --features=loader -- $out/td-shim.bin
       echo "✅ td-shim verification passed"
+      
+      runHook postInstall
     '';
     
+    # Disable default cargo check since td-shim uses custom build process
+    doCheck = false;
+    
     meta = with pkgs.lib; {
-      description = "TD-Shim - Lightweight TDX firmware built using official process";
+      description = "TD-Shim - Lightweight TDX firmware built using nixpkgs rustPlatform";
       platforms = platforms.linux;
       license = licenses.bsd3;
     };
@@ -980,7 +918,7 @@ in pkgs.stdenv.mkDerivation {
   installPhase = ''
     runHook preInstall
     
-    mkdir -p $out/bin
+    mkdir -p $out
     
     # Copy all artifacts
     cp ${guardianKernel}/bzImage $out/bzImage
@@ -988,9 +926,7 @@ in pkgs.stdenv.mkDerivation {
     cp ${tdShim}/td-shim.bin $out/td-shim.bin
     
     cp ${qemuTDX}/bin/qemu-system-x86_64 $out/qemu-system-x86_64
-    
-    # Link rust toolchain bundle
-    ln -s ${rustToolchainBundle} $out/rust-toolchain-bundle
+    cp -r ${rustToolchainBundle} $out/rust-toolchain-bundle
     
     echo ""
     echo "🎉 TDX VM ARTIFACTS WITH TD-SHIM 🎉"
