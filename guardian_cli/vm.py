@@ -15,6 +15,25 @@ QEMU_LOG_FILE = "/tmp/guardian-qemu.log"
 VM_CONSOLE_LOG = "/tmp/guardian-console.log"
 
 
+def get_qemu_binary_path(config):
+    """Get path to nix-built QEMU binary from test artifacts"""
+    workspace = config["paths"]["workspace"]
+    
+    # Check if test-vm symlink exists
+    test_vm_path = f"{workspace}/test-vm"
+    symlink_check = remote_execute(config, f"test -L {test_vm_path}")
+    if symlink_check.returncode != 0:
+        raise Exception("No test-vm artifacts found. Run 'guardian test unit' to build nix artifacts first.")
+    
+    # Check if QEMU binary exists in test artifacts
+    nix_qemu = f"{test_vm_path}/qemu-system-x86_64"
+    nix_check = remote_execute(config, f"test -x {nix_qemu}")
+    if nix_check.returncode != 0:
+        raise Exception(f"QEMU binary missing from test artifacts: {nix_qemu}")
+    
+    return nix_qemu
+
+
 # Security helpers removed - paths are controlled via config
 
 
@@ -74,7 +93,7 @@ def qmp_cmd(config, command, **args):
 
 def is_running(config):
     """Check if VM is running"""
-    result = remote_execute(config, "pgrep -f 'qemu-system-x86_64.*guardian'")
+    result = remote_execute(config, "pgrep -f '.*qemu-system-x86_64.*guardian'")
     return result.returncode == 0 and result.stdout.strip() != ""
 
 
@@ -186,7 +205,7 @@ def logs(follow, lines):
 
 @vm.command()
 def diagnose():
-    """TDX diagnostics - 10 essential checks"""
+    """TDX diagnostics - essential host checks"""
     config = load_config()
     click.echo("🔍 TDX Infrastructure Diagnostics")
 
@@ -199,16 +218,6 @@ def diagnose():
         ("BIOS TDX Enable", 'sudo dmesg | grep -iq "bios.*enabled" || echo "missing"'),
         ("TDX MSR Status", 'rdmsr 0x982 2>/dev/null >/dev/null || echo "missing"'),
         ("KVM Device", 'test -c /dev/kvm || echo "missing"'),
-        ("QEMU TDX Available", '/usr/bin/qemu-system-x86_64 -object help 2>&1 | grep -q tdx-guest || echo "missing"'),
-
-        (
-            "Basic KVM Test",
-            'timeout 2 /usr/bin/qemu-system-x86_64 -enable-kvm -machine none -display none >/dev/null 2>&1; [ $? != 124 ] && echo "missing"',
-        ),
-        (
-            "TDX Object Test",
-            'timeout 2 /usr/bin/qemu-system-x86_64 -object tdx-guest,id=test -machine none -display none >/dev/null 2>&1; [ $? != 124 ] && echo "missing"',
-        ),
     ]
 
     for name, cmd in checks:
@@ -218,6 +227,13 @@ def diagnose():
             click.echo(f"❌ {name}")
         else:
             click.echo(f"✅ {name}")
+    
+    # Check nix QEMU binary availability
+    try:
+        qemu_binary = get_qemu_binary_path(config)
+        click.echo(f"✅ Nix QEMU Binary: {qemu_binary}")
+    except Exception as e:
+        click.echo(f"❌ Nix QEMU Binary: {e}")
 
 
 # Compatibility functions
@@ -270,7 +286,7 @@ def launch_tdx_vm(config, workspace):
         remote_execute(config, setup_cmd)
 
         # Build TDX QEMU command with TD-Shim firmware boot
-        qemu_cmd = _build_tdx_qemu_cmd(workspace, td_shim_path, kernel_path, initrd_path)
+        qemu_cmd = _build_tdx_qemu_cmd(config, workspace, td_shim_path, kernel_path, initrd_path)
 
         # Launch QEMU with comprehensive logging
         launch_result = remote_execute(config, qemu_cmd.strip())
@@ -304,11 +320,13 @@ def _verify_vm_startup(config):
     return False
 
 
-def _build_tdx_qemu_cmd(workspace, td_shim_path, kernel_path, initrd_path):
-    """Build TDX QEMU command using TD-Shim firmware with external kernel (best practice)"""
+def _build_tdx_qemu_cmd(config, workspace, td_shim_path, kernel_path, initrd_path):
+    """Build TDX QEMU command using nix-built QEMU binary with TD-Shim firmware"""
+    qemu_binary = get_qemu_binary_path(config)
+    
     return f"""
         cd {workspace} &&
-        exec /usr/bin/qemu-system-x86_64 \\
+        exec {qemu_binary} \\
           -name guardian-tdx-vm \\
           -uuid $(uuidgen) \\
           -machine q35,accel=kvm,kernel-irqchip=split,confidential-guest-support=tdx,memory-backend=mem0 \\
@@ -343,9 +361,9 @@ def cleanup_vm_resources(display=None):
     # Build secure cleanup commands - only processes and temp files
     cleanup_cmds = [
         # Process cleanup (essential)
-        "pkill -f 'qemu-system-x86_64.*guardian' -TERM 2>/dev/null || true",
+        "pkill -f '.*qemu-system-x86_64.*guardian' -TERM 2>/dev/null || true",
         "sleep 2",  # Give processes time to terminate gracefully
-        "pkill -f 'qemu-system-x86_64.*guardian' -KILL 2>/dev/null || true",
+        "pkill -f '.*qemu-system-x86_64.*guardian' -KILL 2>/dev/null || true",
         # Temp files cleanup (essential)
         f"rm -f {QMP_SOCKET} {QEMU_LOG_FILE} {VM_CONSOLE_LOG}",
         f"rm -f {workspace}/qemu.pid {workspace}/TDVF_VARS.fd",
@@ -441,7 +459,7 @@ def _collect_vm_metrics(config):
             metrics["vm_status"] = qmp_info["return"].get("status", "unknown")
 
         # Host-level QEMU process metrics
-        pid_result = remote_execute(config, "pgrep -f 'qemu-system-x86_64.*guardian' | head -1")
+        pid_result = remote_execute(config, "pgrep -f '.*qemu-system-x86_64.*guardian' | head -1")
         if pid_result.stdout.strip().isdigit():
             pid = pid_result.stdout.strip()
 

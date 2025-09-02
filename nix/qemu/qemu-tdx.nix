@@ -49,6 +49,11 @@ pkgs.stdenv.mkDerivation rec {
     libaio
   ];
   
+  # Apply patches first
+  patches = [
+    ./patches/0001-tdvf-add-support-for-section-types-4-8-final.patch
+  ];
+  
   # TDX device configuration - Enable TDX + shared confidential computing infrastructure
   postPatch = ''
     # Enable TDX and SEV for shared confidential computing infrastructure
@@ -59,6 +64,7 @@ pkgs.stdenv.mkDerivation rec {
     # x86_64-softmmu inherits from i386-softmmu, so both will be enabled
     echo "✅ TDX enabled with shared confidential computing infrastructure"
     echo "✅ SEV enabled to provide x86-confidential-guest base class"
+    echo "✅ TDVF section types 4-8 support applied (Intel TDVF 1.0 specification)"
   '';
   
   # CRITICAL: QEMU needs these patches for proper build

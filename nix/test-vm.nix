@@ -11,7 +11,7 @@
 let
   rustToolchainBundle = import ./rust-toolchain-bundle.nix { inherit pkgs; };
 
-  qemuTDX = import ./qemu-tdx.nix { inherit pkgs; };
+  qemuTDX = import ./qemu/qemu-tdx.nix { inherit pkgs; };
   
   # Kernel version
   kernelVersion = "6.16.4";

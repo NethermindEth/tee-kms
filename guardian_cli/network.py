@@ -52,18 +52,16 @@ def cleanup():
 def diagnose():
     """Basic QEMU and TDX diagnostics"""
     from .utils import remote_execute, load_config
+    from .vm import get_qemu_binary_path
     
     config = load_config()
     
-    # Check QEMU
+    # Check nix QEMU
     try:
-        result = remote_execute(config, "which qemu-system-x86_64")
-        if result.returncode == 0:
-            click.echo("✅ QEMU available")
-        else:
-            click.echo("❌ QEMU not found")
-    except:
-        click.echo("❌ QEMU check failed")
+        qemu_binary = get_qemu_binary_path(config)
+        click.echo(f"✅ Nix QEMU available: {qemu_binary}")
+    except Exception as e:
+        click.echo(f"❌ Nix QEMU not found: {e}")
     
     # Check TDX
     try:
