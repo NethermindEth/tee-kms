@@ -111,8 +111,6 @@ pkgs.stdenv.mkDerivation rec {
     # FEATURES TO DISABLE
     "--disable-guest-agent"           # ✓ Build QEMU Guest Agent
     "--disable-docs"                  # ✓ Documentations build support
-    "--disable-install-blobs"         # ✓ install provided firmware blobs
-    "--disable-tools"                 # ✓ build support utilities that come with QEMU
     
     # UI/DISPLAY (disable all)
     "--disable-gtk"                   # ✓ GTK+ user interface

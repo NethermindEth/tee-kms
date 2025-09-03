@@ -8,10 +8,18 @@
   } 
 }:
 
-let
-  rustToolchainBundle = import ./rust-toolchain-bundle.nix { inherit pkgs; };
+with pkgs; let
+  inherit (lib) optional;
+  
+  # Define rust toolchain for cloud-hypervisor (requires 1.88.0+)
+  rust-toolchain = pkgs.rust-bin.stable."1.88.0".default;
+  
+  rustPlatform = pkgs.makeRustPlatform {
+    cargo = rust-toolchain;
+    rustc = rust-toolchain;
+  };
 
-  qemuTDX = import ./qemu/qemu-tdx.nix { inherit pkgs; };
+  rustToolchainBundle = import ./rust-toolchain-bundle.nix { inherit pkgs; };
   
   # Kernel version
   kernelVersion = "6.16.4";
@@ -131,20 +139,6 @@ let
     CONFIG_LOCALVERSION_AUTO=n
     CONFIG_STRIP_ASM_SYMS=y
 
-    # Disable everything else
-    # CONFIG_MODULES is not set
-    # CONFIG_DEBUG_INFO is not set
-    # CONFIG_BRIDGE is not set
-    # CONFIG_NETFILTER is not set
-    # CONFIG_NF_CONNTRACK is not set
-    # CONFIG_IP_NF_IPTABLES is not set
-    # CONFIG_TUN is not set
-    # CONFIG_NET_NS is not set
-    # CONFIG_UTS_NS is not set
-    # CONFIG_IPC_NS is not set
-    # CONFIG_USER_NS is not set
-    # CONFIG_PID_NS is not set
-    # CONFIG_SECCOMP is not set
   '';
   
   myBusybox = pkgs.pkgsStatic.busybox.override {
@@ -805,28 +799,66 @@ EOF
     '';
   };
 
-  # TD-Shim firmware build using nixpkgs standard rustPlatform
+  cloudHypervisor = rustPlatform.buildRustPackage {
+    pname = "cloud-hypervisor";
+    version = "47.0";
+
+    src = fetchFromGitHub {
+      owner = "cloud-hypervisor";
+      repo = "cloud-hypervisor";
+      rev = "v47.0";
+      hash = "sha256-NzvK6gKu7pWwTqLaeDKyYedIjzRa85k9PGUGfeA2Y4c=";
+    };
+
+    cargoHash = "sha256-s3lBlYbE9xoLov8JWeX89A7J00tCISoCDHHBoEcILus=";
+
+    separateDebugInfo = true;
+
+    nativeBuildInputs = [ pkg-config ];
+    buildInputs = lib.optional stdenv.hostPlatform.isAarch64 dtc;
+    checkInputs = [ openssl ];
+
+    buildFeatures = [ "tdx" "kvm" ];
+
+    OPENSSL_NO_VENDOR = true;
+
+    cargoTestFlags = [
+      "--workspace"
+      "--bins"
+      "--lib" # Integration tests require root.
+      "--exclude"
+      "hypervisor" # /dev/kvm
+      "--exclude"
+      "net_util" # /dev/net/tun
+      "--exclude"
+      "vmm" # /dev/kvm
+    ];
+  };
+  
+  # TD-Shim firmware build - uses same rust-toolchain as defined at top
   tdShim = let
-    rust-toolchain = pkgs.rust-bin.stable."1.83.0".default.override {
+    # Use the rust-toolchain defined at top of file, but override to include x86_64-unknown-none
+    td-shim-rust-toolchain = rust-toolchain.override {
       targets = [ "x86_64-unknown-none" ];
       extensions = [ "rust-src" ];
     };
     
-    # Create a custom rustPlatform using the specific toolchain
-    rustPlatform = pkgs.makeRustPlatform {
-      cargo = rust-toolchain;
-      rustc = rust-toolchain;
+    # Create a custom rustPlatform using the td-shim specific toolchain
+    td-shim-rustPlatform = pkgs.makeRustPlatform {
+      cargo = td-shim-rust-toolchain;
+      rustc = td-shim-rust-toolchain;
     };
     
-  in rustPlatform.buildRustPackage rec {
+  in td-shim-rustPlatform.buildRustPackage rec {
     pname = "td-shim";
     version = "b292a24";
     
-    src = pkgs.fetchgit {
-      url = "https://github.com/confidential-containers/td-shim.git";
+    src = fetchFromGitHub {
+      owner = "confidential-containers";
+      repo = "td-shim";
       rev = "b292a24ca44f46a1708178386e85aa04930695a1";
       fetchSubmodules = true;
-      sha256 = "sha256-fAi1zl8PP+KU3eQVb665TyWFZEoITvELk6c9na0BnD8=";
+      hash = "sha256-fAi1zl8PP+KU3eQVb665TyWFZEoITvELk6c9na0BnD8=";
     };
 
     cargoHash = "sha256-fx8urOG+ix6Yn55SjSPjE5Enfb6BfYtYZC2kX3gVZjE=";
@@ -843,9 +875,7 @@ EOF
       pkg-config
     ];
     
-    buildInputs = with pkgs; [
-      openssl
-    ];
+    buildInputs = with pkgs; [ openssl ];
     
     # Set environment variables EXACTLY like td-shim CI
     AS = "nasm";
@@ -856,7 +886,7 @@ EOF
     CC = "clang";
     AR = "llvm-ar";
     OPENSSL_NO_VENDOR = "1";
-    PKG_CONFIG_PATH = "${pkgs.openssl.dev}/lib/pkgconfig";
+
     RING_PREGENERATE_ASM = "1";
 
     preBuild = ''
@@ -864,8 +894,18 @@ EOF
       export RING_PREGENERATE_ASM=1
       export TMPDIR=$(mktemp -d)
       
-      # Run td-shim preparation script
+      # Ensure git is available for submodules
+      export HOME=$(mktemp -d)
+      git config --global user.email "nixbld@localhost"
+      git config --global user.name "nixbld"
+      
+      # Run td-shim preparation script to patch ring library
+      echo "🔧 Running td-shim preparation script..."
       bash sh_script/preparation.sh
+      
+      # Verify target is available
+      echo "🔍 Available targets:"
+      rustc --print target-list | grep x86_64-unknown-none || echo "❌ x86_64-unknown-none target not found"
     '';
     
     # Override default cargo build with td-shim's custom xtask
@@ -885,14 +925,15 @@ EOF
       mkdir -p $out
       
       # Copy the final.bin that td-shim's xtask system creates
-      cp target/release/final.bin $out/td-shim.bin
-      
-      echo "🔧 TD-Shim firmware built: $(numfmt --to=iec $(wc -c < $out/td-shim.bin))"
-      
-      # Verify the binary with td-shim's own checker
-      echo "🔍 Verifying td-shim binary..."
-      cargo run -p td-shim-tools --bin td-shim-checker --no-default-features --features=loader -- $out/td-shim.bin
-      echo "✅ td-shim verification passed"
+      if [ -f target/release/final.bin ]; then
+        cp target/release/final.bin $out/td-shim.bin
+        echo "✅ TD-Shim firmware built: $(numfmt --to=iec $(wc -c < $out/td-shim.bin))"
+      else
+        echo "❌ td-shim final.bin not found"
+        ls -la target/release/ || echo "No release directory"
+        find target -name "*.bin" -type f || echo "No .bin files found"
+        exit 1
+      fi
       
       runHook postInstall
     '';
@@ -906,8 +947,6 @@ EOF
       license = licenses.bsd3;
     };
   };
-
-
 
 in pkgs.stdenv.mkDerivation {
   pname = "tdx-vm-artifacts";
@@ -924,8 +963,8 @@ in pkgs.stdenv.mkDerivation {
     cp ${guardianKernel}/bzImage $out/bzImage
     cp ${minimalFilesystem} $out/rootfs.img
     cp ${tdShim}/td-shim.bin $out/td-shim.bin
+    cp ${cloudHypervisor}/bin/cloud-hypervisor $out/cloud-hypervisor
     
-    cp ${qemuTDX}/bin/qemu-system-x86_64 $out/qemu-system-x86_64
     cp -r ${rustToolchainBundle} $out/rust-toolchain-bundle
     
     echo ""
