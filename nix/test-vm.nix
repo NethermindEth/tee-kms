@@ -1,4 +1,4 @@
-# Build with: nix build -f nix/test-vm.nix --print-build-logs
+# Build with: nix build -f nix/test-vm-fixed.nix --print-build-logs
 { pkgs ? import <nixpkgs> { 
     config.allowBroken = true; 
     overlays = [
@@ -10,6 +10,7 @@
 
 with pkgs; let
   inherit (lib) optional;
+  inherit (pkgs) applyPatches fetchpatch buildPackages;
   
   # Define rust toolchain for cloud-hypervisor (requires 1.88.0+)
   rust-toolchain = pkgs.rust-bin.stable."1.88.0".default;
@@ -21,11 +22,14 @@ with pkgs; let
 
   rustToolchainBundle = import ./rust-toolchain-bundle.nix { inherit pkgs; };
   
+  # Import QEMU with TDX support from dedicated nix file
+  qemu-tdx = import ./qemu/qemu-tdx.nix { inherit pkgs; };
+  
   # Kernel version
-  kernelVersion = "6.16.4";
+  kernelVersion = "6.16.5";
   kernelSrc = pkgs.fetchurl {
     url = "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${kernelVersion}.tar.xz";
-    sha256 = "sha256-1qXjxxoQtTOnViUTh8yL9Iu9XHbYQrpelX2LHDFqtiI=";
+    sha256 = "sha256-dr/7rn6rKh3h7QVpK+9wn0OwKlL+la5lXKzw+iUiE/M=";
   };
 
   # Kernel configuration (QEMU TDX optimized)
@@ -47,6 +51,7 @@ with pkgs; let
     CONFIG_IMA_SIG_TEMPLATE=y     # Enable sig template
     CONFIG_TCG_TIS=y              # For measurement infrastructure
     CONFIG_TDX_GUEST=y            # TDX guest support
+    CONFIG_X86_X2APIC=y
     
     # QEMU virtualization requirements
     CONFIG_VIRTIO=y
@@ -799,158 +804,128 @@ EOF
     '';
   };
 
-  cloudHypervisor = rustPlatform.buildRustPackage {
-    pname = "cloud-hypervisor";
-    version = "47.0";
-
-    src = fetchFromGitHub {
-      owner = "cloud-hypervisor";
-      repo = "cloud-hypervisor";
-      rev = "v47.0";
-      hash = "sha256-NzvK6gKu7pWwTqLaeDKyYedIjzRa85k9PGUGfeA2Y4c=";
-    };
-
-    cargoHash = "sha256-s3lBlYbE9xoLov8JWeX89A7J00tCISoCDHHBoEcILus=";
-
-    separateDebugInfo = true;
-
-    nativeBuildInputs = [ pkg-config ];
-    buildInputs = lib.optional stdenv.hostPlatform.isAarch64 dtc;
-    checkInputs = [ openssl ];
-
-    buildFeatures = [ "tdx" "kvm" ];
-
-    OPENSSL_NO_VENDOR = true;
-
-    cargoTestFlags = [
-      "--workspace"
-      "--bins"
-      "--lib" # Integration tests require root.
-      "--exclude"
-      "hypervisor" # /dev/kvm
-      "--exclude"
-      "net_util" # /dev/net/tun
-      "--exclude"
-      "vmm" # /dev/kvm
-    ];
-  };
-  
-  # TD-Shim firmware build - uses same rust-toolchain as defined at top
-  tdShim = let
-    # Use the rust-toolchain defined at top of file, but override to include x86_64-unknown-none
-    td-shim-rust-toolchain = rust-toolchain.override {
-      targets = [ "x86_64-unknown-none" ];
-      extensions = [ "rust-src" ];
-    };
-    
-    # Create a custom rustPlatform using the td-shim specific toolchain
-    td-shim-rustPlatform = pkgs.makeRustPlatform {
-      cargo = td-shim-rust-toolchain;
-      rustc = td-shim-rust-toolchain;
-    };
-    
-  in td-shim-rustPlatform.buildRustPackage rec {
-    pname = "td-shim";
-    version = "b292a24";
-    
-    src = fetchFromGitHub {
-      owner = "confidential-containers";
-      repo = "td-shim";
-      rev = "b292a24ca44f46a1708178386e85aa04930695a1";
+  edk2-tdx = 
+  let
+    srcWithVendoring = fetchFromGitHub {
+      owner = "tianocore";
+      repo = "edk2";
+      rev = "edk2-stable202505";
       fetchSubmodules = true;
-      hash = "sha256-fAi1zl8PP+KU3eQVb665TyWFZEoITvELk6c9na0BnD8=";
+      hash = "sha256-VuiEqVpG/k7pfy0cOC6XmY+8NBtU/OHdDB9Y52tyNe8=";
+    };
+  in
+  stdenv.mkDerivation {
+    name = "edk2-tdx-debug";
+
+    # Step 2: Apply patches while preserving submodules (same pattern as nixpkgs)
+    src = applyPatches {
+      name = "edk2-tdx-202505-unvendored-src";
+      src = srcWithVendoring;
+      
+      patches = [
+        # Apply cross-compilation patches from nixpkgs
+        (fetchpatch {
+          url = "https://src.fedoraproject.org/rpms/edk2/raw/08f2354cd280b4ce5a7888aa85cf520e042955c3/f/0021-Tweak-the-tools_def-to-support-cross-compiling.patch";
+          hash = "sha256-E1/fiFNVx0aB1kOej2DJ2DlBIs9tAAcxoedym2Zhjxw=";
+        })
+        (fetchpatch {
+          name = "fix-cross-compilation-antlr-dlg.patch";
+          url = "https://github.com/tianocore/edk2/commit/a34ff4a8f69a7b8a52b9b299153a8fac702c7df1.patch";
+          hash = "sha256-u+niqwjuLV5tNPykW4xhb7PW2XvUmXhx5uvftG1UIbU=";
+        })
+      ];
+
+      # Apply nixpkgs clang fix
+      postPatch = ''
+        substituteInPlace BaseTools/Conf/tools_def.template --replace-fail \
+          'DEFINE CLANGPDB_WARNING_OVERRIDES    = ' \
+          'DEFINE CLANGPDB_WARNING_OVERRIDES    = -Wno-unneeded-internal-declaration '
+      '';
     };
 
-    cargoHash = "sha256-fx8urOG+ix6Yn55SjSPjE5Enfb6BfYtYZC2kX3gVZjE=";
-    auditable = false;
-
-    nativeBuildInputs = with pkgs; [
-      llvm 
-      nasm 
-      clang 
-      git
-      python3
-      perl  # Ring needs perl for code generation
-      openssl.dev
-      pkg-config
+    nativeBuildInputs = [ 
+      python3 nasm perl bc acpica-tools
     ];
+    buildInputs = [ util-linuxMinimal util-linuxMinimal.dev ];
     
-    buildInputs = with pkgs; [ openssl ];
-    
-    # Set environment variables EXACTLY like td-shim CI
-    AS = "nasm";
-    AR_x86_64_unknown_linux_gnu = "llvm-ar";
-    CC_x86_64_unknown_linux_gnu = "clang"; 
-    AR_x86_64_unknown_none = "llvm-ar";
-    CC_x86_64_unknown_none = "clang";
-    CC = "clang";
-    AR = "llvm-ar";
-    OPENSSL_NO_VENDOR = "1";
+    # Follow nixpkgs pattern for cross-compilation
+    depsBuildBuild = [ buildPackages.stdenv.cc buildPackages.bash ];
+    strictDeps = true;
+    GCC5_X64_PREFIX = stdenv.cc.targetPrefix;
 
-    RING_PREGENERATE_ASM = "1";
+    # Enable same compiler flags as nixpkgs
+    env.NIX_CFLAGS_COMPILE = 
+      "-Wno-return-type" + 
+      lib.optionalString (stdenv.cc.isGNU) " -Wno-error=stringop-truncation";
 
-    preBuild = ''
-      # Ring-specific environment setup
-      export RING_PREGENERATE_ASM=1
-      export TMPDIR=$(mktemp -d)
+    hardeningDisable = [
+      "format"
+      "fortify"
+    ];
+
+    preConfigure = ''
+      export WORKSPACE="$PWD"
+      export PACKAGES_PATH="$WORKSPACE"
       
-      # Ensure git is available for submodules
-      export HOME=$(mktemp -d)
-      git config --global user.email "nixbld@localhost"
-      git config --global user.name "nixbld"
+      # Verify submodules are present
+      if [ ! -f CryptoPkg/Library/OpensslLib/openssl/README.md ]; then
+        echo "❌ OpenSSL submodule missing!"
+        echo "Available files in openssl directory:"
+        ls -la CryptoPkg/Library/OpensslLib/openssl/ || echo "Directory doesn't exist"
+        exit 1
+      fi
       
-      # Run td-shim preparation script to patch ring library
-      echo "🔧 Running td-shim preparation script..."
-      bash sh_script/preparation.sh
-      
-      # Verify target is available
-      echo "🔍 Available targets:"
-      rustc --print target-list | grep x86_64-unknown-none || echo "❌ x86_64-unknown-none target not found"
+      echo "✅ OpenSSL submodule verified"
     '';
-    
-    # Override default cargo build with td-shim's custom xtask
+
     buildPhase = ''
       runHook preBuild
       
-      echo "🔧 Building td-shim using xtask"
-      cargo run --manifest-path xtask/Cargo.toml -- image --release
+      make -C BaseTools -j$(nproc)
       
+      source ./edksetup.sh BaseTools
+      
+      echo "🔧 Building TDX Debug firmware using IntelTdx platform..."
+      
+      # Use proper build flags with parallelization  
+      build -a X64 -b DEBUG -t GCC5 -p OvmfPkg/IntelTdx/IntelTdxX64.dsc -n $(nproc) \
+        -D SECURE_BOOT_ENABLE=FALSE \
+        -D BUILD_SHELL=TRUE
+        
       runHook postBuild
     '';
-    
-    # Override default cargo install with custom install
+
     installPhase = ''
       runHook preInstall
       
-      mkdir -p $out
+      mkdir -p $out/share/edk2-tdx/debug
       
-      # Copy the final.bin that td-shim's xtask system creates
-      if [ -f target/release/final.bin ]; then
-        cp target/release/final.bin $out/td-shim.bin
-        echo "✅ TD-Shim firmware built: $(numfmt --to=iec $(wc -c < $out/td-shim.bin))"
+      # Copy from CORRECT output directory (Build/IntelTdx, not Build/OvmfX64)
+      if [ -f Build/IntelTdx/DEBUG_GCC5/FV/OVMF.fd ]; then
+        cp Build/IntelTdx/DEBUG_GCC5/FV/OVMF.fd $out/share/edk2-tdx/debug/
+        echo "✅ TDX Debug firmware: $(numfmt --to=iec $(wc -c < $out/share/edk2-tdx/debug/OVMF.fd))"
       else
-        echo "❌ td-shim final.bin not found"
-        ls -la target/release/ || echo "No release directory"
-        find target -name "*.bin" -type f || echo "No .bin files found"
+        echo "❌ TDX Debug firmware not found at Build/IntelTdx/DEBUG_GCC5/FV/OVMF.fd"
+        echo "Available files in Build/:"
+        find Build -name "*.fd" 2>/dev/null || echo "No .fd files found"
         exit 1
       fi
       
       runHook postInstall
     '';
     
-    # Disable default cargo check since td-shim uses custom build process
-    doCheck = false;
+    enableParallelBuilding = true;
     
-    meta = with pkgs.lib; {
-      description = "TD-Shim - Lightweight TDX firmware built using nixpkgs rustPlatform";
+    meta = with lib; {
+      description = "EDK2 TDX Debug firmware with proper submodule handling";
       platforms = platforms.linux;
-      license = licenses.bsd3;
+      license = licenses.bsd2;
     };
   };
 
 in pkgs.stdenv.mkDerivation {
   pname = "tdx-vm-artifacts";
-  version = "1.0.2";
+  version = "1.0.3";
   
   dontUnpack = true;
   
@@ -962,24 +937,32 @@ in pkgs.stdenv.mkDerivation {
     # Copy all artifacts
     cp ${guardianKernel}/bzImage $out/bzImage
     cp ${minimalFilesystem} $out/rootfs.img
-    cp ${tdShim}/td-shim.bin $out/td-shim.bin
-    cp ${cloudHypervisor}/bin/cloud-hypervisor $out/cloud-hypervisor
+    
+    # Copy EDK2 TDX firmware (debug only)
+    cp -r ${edk2-tdx}/share/edk2-tdx $out/
+    # Create symlink for debug firmware only
+    ln -s $out/edk2-tdx/debug/OVMF.fd $out/OVMF_DEBUG.fd
+    
+    # Copy QEMU with TDX support
+    cp ${qemu-tdx}/bin/qemu-system-x86_64 $out/qemu-system-x86_64
     
     cp -r ${rustToolchainBundle} $out/rust-toolchain-bundle
     
     echo ""
-    echo "🎉 TDX VM ARTIFACTS WITH TD-SHIM 🎉"
+    echo "🎉 TDX VM ARTIFACTS WITH EDK2 TDVF & QEMU 🎉"
     echo ""
     echo "📦 bzImage: $(numfmt --to=iec $(wc -c < $out/bzImage))"
-    echo "📦 td-shim.bin: $(numfmt --to=iec $(wc -c < $out/td-shim.bin))"
+    echo "📦 rootfs.img: $(numfmt --to=iec $(wc -c < $out/rootfs.img))"
+    echo "📦 OVMF_DEBUG.fd (TDX Debug): $(numfmt --to=iec $(wc -c < $out/OVMF_DEBUG.fd))"
     echo "📦 qemu-system-x86_64: $(numfmt --to=iec $(wc -c < $out/qemu-system-x86_64))"
     echo "📦 rust-toolchain-bundle: $(du -sh $out/rust-toolchain-bundle | cut -f1)"
+    echo ""
     
     runHook postInstall
   '';
   
   meta = with pkgs.lib; {
-    description = "Complete TDX VM artifacts with TD-Shim firmware";
+    description = "Complete TDX VM artifacts with EDK2 TDVF firmware and QEMU";
     platforms = platforms.linux;
     license = licenses.mit;
   };

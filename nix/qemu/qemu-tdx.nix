@@ -49,17 +49,11 @@ pkgs.stdenv.mkDerivation rec {
     libaio
   ];
   
-  # Apply patches first
-  patches = [
-    ./patches/0001-tdvf-add-support-for-section-types-4-8.patch
-  ];
-  
   # TDX device configuration - Enable TDX + shared confidential computing infrastructure
   postPatch = ''
     # Enable TDX and SEV for shared confidential computing infrastructure
     substituteInPlace configs/devices/i386-softmmu/default.mak \
-      --replace '#CONFIG_TDX=n' 'CONFIG_TDX=y' \
-      --replace '#CONFIG_SEV=n' 'CONFIG_SEV=y'
+      --replace '#CONFIG_TDX=n' 'CONFIG_TDX=y'
     
     # x86_64-softmmu inherits from i386-softmmu, so both will be enabled
     echo "✅ TDX enabled with shared confidential computing infrastructure"
