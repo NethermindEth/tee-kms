@@ -79,6 +79,11 @@ pkgs.stdenv.mkDerivation rec {
     # TDX TARGET ONLY
     "--target-list=x86_64-softmmu"
     
+    # CRITICAL: Set firmware and data directories for deterministic firmware loading
+    "--prefix=${placeholder "out"}"
+    "--datadir=${placeholder "out"}/share"
+    "--firmwarepath=${placeholder "out"}/share/qemu-firmware"
+    
     # TDX ESSENTIALS (all verified valid)
     "--enable-kvm"                    # ✓ KVM acceleration support
     # "--enable-igvm"                   # ✓ Independent Guest Virtual Machine (IGVM) file support
@@ -195,6 +200,12 @@ pkgs.stdenv.mkDerivation rec {
     echo "========================================="
     echo "TDX Minimal Build Complete ✓"
     echo "========================================="
+    
+    # Create firmware directories for QEMU to find firmware files
+    echo "Creating firmware directories..."
+    mkdir -p $out/share/qemu
+    mkdir -p $out/share/qemu-firmware
+    echo "✅ Firmware directories created at $out/share/qemu"
   '';
   
   meta = with pkgs.lib; {

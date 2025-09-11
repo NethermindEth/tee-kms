@@ -850,8 +850,14 @@ EOF
     
     # Follow nixpkgs pattern for cross-compilation
     depsBuildBuild = [ buildPackages.stdenv.cc buildPackages.bash ];
+    depsHostHost = [ ];  # No host dependencies needed for firmware
     strictDeps = true;
+    
+    # Set the GCC prefix for cross-compilation (critical for deterministic builds)
     GCC5_X64_PREFIX = stdenv.cc.targetPrefix;
+    
+    # Ensure Python uses the build platform's interpreter
+    PYTHON_COMMAND = "${buildPackages.python3}/bin/python3";
 
     # Enable same compiler flags as nixpkgs
     env.NIX_CFLAGS_COMPILE = 
@@ -866,6 +872,14 @@ EOF
     preConfigure = ''
       export WORKSPACE="$PWD"
       export PACKAGES_PATH="$WORKSPACE"
+      export EDK_TOOLS_PATH="$WORKSPACE/BaseTools"
+      
+      # Set build environment for deterministic cross-compilation
+      export BUILD_CC="${buildPackages.stdenv.cc}/bin/gcc"
+      export CC="${stdenv.cc}/bin/${stdenv.cc.targetPrefix}gcc"
+      export CXX="${stdenv.cc}/bin/${stdenv.cc.targetPrefix}g++"
+      export AR="${stdenv.cc.bintools.bintools}/bin/${stdenv.cc.targetPrefix}ar"
+      export LD="${stdenv.cc.bintools.bintools}/bin/${stdenv.cc.targetPrefix}ld"
       
       # Verify submodules are present
       if [ ! -f CryptoPkg/Library/OpensslLib/openssl/README.md ]; then
@@ -881,7 +895,27 @@ EOF
     buildPhase = ''
       runHook preBuild
       
-      make -C BaseTools -j$(nproc)
+      # Build BaseTools with proper cross-compilation support
+      make -C BaseTools \
+        CC="${buildPackages.stdenv.cc}/bin/gcc" \
+        CXX="${buildPackages.stdenv.cc}/bin/g++" \
+        AS="${buildPackages.stdenv.cc}/bin/as" \
+        AR="${buildPackages.stdenv.cc.bintools.bintools}/bin/ar" \
+        LD="${buildPackages.stdenv.cc.bintools.bintools}/bin/ld" \
+        -j$(nproc)
+      
+      # CRITICAL: Patch the BaseTools wrapper scripts for Nix environment
+      # This fixes the "cannot execute: required file not found" error
+      for i in BaseTools/BinWrappers/PosixLike/*; do
+        if [ -f "$i" ]; then
+          chmod +x "$i"
+          patchShebangs --build "$i"
+        fi
+      done
+      
+      # Also patch any Python scripts in BaseTools
+      patchShebangs --build BaseTools/BinPipWrappers/PosixLike/* || true
+      patchShebangs --build BaseTools/Source/Python/* || true
       
       source ./edksetup.sh BaseTools
       
@@ -943,8 +977,60 @@ in pkgs.stdenv.mkDerivation {
     # Create symlink for debug firmware only
     ln -s $out/edk2-tdx/debug/OVMF.fd $out/OVMF_DEBUG.fd
     
-    # Copy QEMU with TDX support
-    cp ${qemu-tdx}/bin/qemu-system-x86_64 $out/qemu-system-x86_64
+    # Setup QEMU with symlink to original firmware directory
+    mkdir -p $out/bin
+    
+    # Copy QEMU binary
+    cp ${qemu-tdx}/bin/qemu-system-x86_64 $out/bin/qemu-system-x86_64
+    
+    # Symlink to QEMU's original firmware directory (contains all standard PC firmware)
+    # This way QEMU finds all the standard firmware files it needs
+    ln -s ${qemu-tdx}/share $out/share
+    
+    # Keep our TDX OVMF firmware in the main result directory
+    # Users will specify this explicitly with -bios flag
+    cp ${edk2-tdx}/share/edk2-tdx/debug/OVMF.fd $out/OVMF_TDX.fd
+    
+    # Create simple wrapper script (no -L override needed since we use QEMU's own firmware)
+    cat > $out/bin/qemu-tdx <<'EOF'
+    #!/usr/bin/env bash
+    # QEMU TDX wrapper - uses QEMU's built-in firmware directory
+    SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+    
+    # Just execute QEMU directly - it already knows where its firmware is
+    # Users should specify -bios with absolute path for custom firmware
+    exec "$SCRIPT_DIR/qemu-system-x86_64" "$@"
+    EOF
+    chmod +x $out/bin/qemu-tdx
+    
+    # Create convenience launch script for TDX VMs
+    cat > $out/bin/launch-tdx-vm <<'EOF'
+    #!/usr/bin/env bash
+    # Convenience script to launch TDX VM with proper settings
+    # CRITICAL: TDX requires memory-backend-memfd for guest_memfd support
+    SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+    BASE_DIR="$(dirname "$SCRIPT_DIR")"
+    
+    # TDX requires:
+    # 1. memory-backend-memfd (NOT memory-backend-ram)
+    # 2. share=off (default) for private memory
+    # 3. Memory backend specified in machine options
+    exec "$SCRIPT_DIR/qemu-tdx" \
+      -accel kvm \
+      -cpu host \
+      -smp 4 \
+      -object memory-backend-memfd,id=ram1,size=4G \
+      -machine q35,memory-backend=ram1,kernel-irqchip=split,confidential-guest-support=tdx0 \
+      -object tdx-guest,id=tdx0 \
+      -bios "$BASE_DIR/OVMF_TDX.fd" \
+      -kernel "$BASE_DIR/bzImage" \
+      -initrd "$BASE_DIR/rootfs.img" \
+      -append "console=ttyS0 root=/dev/ram0 rdinit=/init" \
+      -nographic \
+      -serial mon:stdio \
+      "$@"
+    EOF
+    chmod +x $out/bin/launch-tdx-vm
     
     cp -r ${rustToolchainBundle} $out/rust-toolchain-bundle
     
@@ -953,9 +1039,25 @@ in pkgs.stdenv.mkDerivation {
     echo ""
     echo "📦 bzImage: $(numfmt --to=iec $(wc -c < $out/bzImage))"
     echo "📦 rootfs.img: $(numfmt --to=iec $(wc -c < $out/rootfs.img))"
-    echo "📦 OVMF_DEBUG.fd (TDX Debug): $(numfmt --to=iec $(wc -c < $out/OVMF_DEBUG.fd))"
-    echo "📦 qemu-system-x86_64: $(numfmt --to=iec $(wc -c < $out/qemu-system-x86_64))"
+    echo "📦 OVMF_TDX.fd: $(numfmt --to=iec $(wc -c < $out/OVMF_TDX.fd))"
+    echo "📦 qemu-system-x86_64: $(numfmt --to=iec $(wc -c < $out/bin/qemu-system-x86_64))"
     echo "📦 rust-toolchain-bundle: $(du -sh $out/rust-toolchain-bundle | cut -f1)"
+    echo ""
+    echo "🚀 Quick Start:"
+    echo "   Direct QEMU:  $out/bin/qemu-tdx [options]"
+    echo "   TDX VM:       $out/bin/launch-tdx-vm"
+    echo ""
+    echo "📁 Directory Structure:"
+    echo "   $out/"
+    echo "   ├── bin/"
+    echo "   │   ├── qemu-system-x86_64  (QEMU binary)"
+    echo "   │   ├── qemu-tdx            (wrapper script)"
+    echo "   │   └── launch-tdx-vm       (TDX launcher)"
+    echo "   ├── share/ -> ${qemu-tdx}/share  (symlink to QEMU firmware)"
+    echo "   ├── OVMF_TDX.fd             (TDX firmware)"
+    echo "   ├── bzImage                 (kernel)"
+    echo "   ├── rootfs.img              (initramfs)"
+    echo "   └── rust-toolchain-bundle/  (Rust tools)"
     echo ""
     
     runHook postInstall
