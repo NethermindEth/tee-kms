@@ -1,0 +1,96 @@
+{ config, pkgs, lib, ... }:
+
+{
+  imports = [ ./common.nix ];
+
+  networking.hostName = "tdx-development";
+
+  boot.kernelPackages = let
+      linux_tdx_pkg = { fetchurl, buildLinux, ... } @ args:
+
+        buildLinux (args // rec {
+          version = "6.16.8";
+          modDirVersion = version;
+
+
+          src = pkgs.fetchurl {
+            url = "mirror://kernel/linux/kernel/v6.x/linux-${version}.tar.xz";
+            sha256 = "sha256-IxMRvXCE3DEplE0mu0O+b/g32oL7IQSmdwSuvKi/pp8=";
+          };
+
+          defconfig = "x86_64_defconfig";
+          enableCommonConfig = false;
+          features = { };
+
+          structuredExtraConfig = with lib.kernel; {
+            BINFMT_SCRIPT = yes;
+            
+            X86_X2APIC = yes;
+            X86_MCE = yes;
+
+            CPU_SUP_INTEL = yes;
+            MEMORY_ISOLATION = yes;    
+            CMA = yes;                 
+            COMPACTION = yes;         
+
+            KEXEC = lib.mkForce no;             
+
+            # Process KVM dependencies
+            KVM = yes;
+            KVM_GUEST = yes;
+            KVM_INTEL = yes;           
+
+            INTEL_TDX_HOST = yes;    
+          };
+        });
+
+      linux_tdx = pkgs.callPackage linux_tdx_pkg {};
+    in 
+      pkgs.recurseIntoAttrs (pkgs.linuxPackagesFor linux_tdx);
+
+
+  # === TDX KERNEL PARAMETERS ===
+  boot.kernelParams = [
+    # "kvm_intel.tdx=1"
+    # "intel_iommu=on" 
+    # "iommu=pt"
+    "console=ttyS0,115200"
+    "console=tty0"
+    "loglevel=7"
+  ];
+
+  # === DEVELOPMENT TOOLS ===
+  environment.systemPackages = with pkgs; [
+    # TDX-enabled QEMU
+    qemu_kvm
+    
+    # Hardware debugging
+    msr-tools
+    dmidecode
+    pciutils
+    
+    # Kernel utilities
+    kmod
+    
+    # Development essentials
+    neovim
+    tmux
+    btop
+    git
+    tree
+  ];
+
+  # === VM TESTING VARIANT ===
+  virtualisation.vmVariant = {
+    # Simple VM setup
+    virtualisation = {
+      useDefaultFilesystems = true;
+      diskSize = 8192;      # 8GB for development
+      memorySize = 4096;    # 4GB RAM  
+      cores = 4;            # Multi-core
+    };
+
+    disko.devices = lib.mkForce {};
+    fileSystems = lib.mkForce {};  
+  };
+}

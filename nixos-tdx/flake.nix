@@ -20,12 +20,21 @@
     {
       packages.${system}.qemu-tdx = pkgs.callPackage ./qemu-tdx.nix {};
 
-      nixosConfigurations.tdx-server = nixpkgs.lib.nixosSystem {
-        inherit system;
-        specialArgs = {
-          qemu-tdx = self.packages.${system}.qemu-tdx;
+      nixosConfigurations = {
+        # Production configuration (ultra-minimal TDX)
+        tdx-server = nixpkgs.lib.nixosSystem {
+          inherit system;
+          specialArgs = {
+            qemu-tdx = self.packages.${system}.qemu-tdx;
+          };
+          modules = [ disko.nixosModules.disko ./production.nix ./disk-config.nix ];
         };
-        modules = [ disko.nixosModules.disko ./configuration.nix ./disk-config.nix ];
+
+        # Development configuration (standard kernel + TDX modules)
+        tdx-development = nixpkgs.lib.nixosSystem {
+          inherit system;
+          modules = [ disko.nixosModules.disko ./development.nix ./disk-config.nix ];
+        };
       };
     };
 }
