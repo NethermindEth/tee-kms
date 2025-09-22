@@ -33,6 +33,9 @@
         # Development configuration (standard kernel + TDX modules)
         tdx-development = nixpkgs.lib.nixosSystem {
           inherit system;
+          specialArgs = {
+            qemu-tdx = self.packages.${system}.qemu-tdx;
+          };
           modules = [ disko.nixosModules.disko ./development.nix ./disk-config.nix ];
         };
       };
