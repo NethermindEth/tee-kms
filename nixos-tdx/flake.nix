@@ -38,6 +38,11 @@
           };
           modules = [ disko.nixosModules.disko ./development.nix ./disk-config.nix ];
         };
+
+        bootstrap = nixpkgs.lib.nixosSystem {
+          inherit system;
+          modules = [ disko.nixosModules.disko ./bootstrap.nix ./disk-config.nix ];
+        };
       };
     };
 }

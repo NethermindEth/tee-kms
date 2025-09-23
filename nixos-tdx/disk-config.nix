@@ -3,7 +3,7 @@
     disk = {
       main = {
         type = "disk";
-        device = "/dev/sda";  # Adjust based on your server
+        device = "/dev/nvme0";  # Adjust based on your server
         content = {
           type = "gpt";
           partitions = {
