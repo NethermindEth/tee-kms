@@ -1,90 +1,75 @@
-# NixOS-Anywhere TDX Configuration
+# NixOS TDX Configuration
 
-This configuration sets up a NixOS system with:
+NixOS flake configuration for Intel TDX (Trust Domain Extensions) hosts and development environments.
 
-- Linux kernel 6.16.5 with TDX host support
-- QEMU 10.1 with TDX capabilities
-- Root user SSH access
-- Production-ready base configuration
+Installing nixos & TDX enabled kernels on dedicated servers requires 3 steps.
 
-## Directory Structure
+1. Install Ubuntu/Debian via Web-Console.  Add your SSH keys via web interface
+2. run nixos-anywhere and install generic nixos on Dedicated/Bare-Metal Server
+3. Upload custom nixos-tdx config and run nixos-rebuild switch w/ custom kernel and config
 
-```
-nixos-tdx/
-├── flake.nix
-├── configuration.nix
-├── disk-config.nix
-└── README.md
-```
+## 🏗️ Build Targets
 
-### Add SSH Keys
+- **`tdx-development`** - custom INTEL_TDX_HOST kernel with TDX enabled QEMU  
+- **`bootstrap`** - Initial deployment configuration (KEXEC support needed for nixos-anywhere)
 
-Edit `configuration.nix` and add key to `users.users.root.openssh.authorizedKeys.keys`
+## Authentication
+
+All auth is handled via SSH.  Add all required keys to common.nix under the authorizedKeys.keys config
+
+## Testing Custom Kernel
 
 ```bash
-# Get your SSH public key
-cat ~/.ssh/id_rsa.pub
-# or
-cat ~/.ssh/id_ed25519.pub
 
-# Add the output to the authorizedKeys.keys array in configuration.nix
+cd nixos-tdx
+nix build .#nixosConfigurations.tdx-development.config.system.build.vm
+./result/bin/run-tdx-development-vm
+
+# In another terminal/session
+ssh root@localhost -p 2222
+
 ```
 
-### Customize Disk Configuration
+## Troubleshooting
 
-If your server uses a different disk (not `/dev/sda`), update `disk-config.nix`:
+- If you get an error that a kernel option is not available, that is because a dependency of that kernel option is unmet.
+  - For example, KEXEC needs to be disabled in order to enable INTEL_TDX_HOST=y
+- If you get an error that an option 'expected y got m' that likely means that the option cant be compiled as a modle.
+  - This can happen if MODULES=n is set in a super-minimal embedded kernel, or if the option needs to be built in, and cannot be compiled as a module like INTEL_TDX_HOST and INTEL_TDX_GUEST since they modify a bunch of core memory systems
+
+## Deploying Updated System Configs
 
 ```bash
-# Check disk name on target server
-lsblk
-# Update device = "/dev/sda"; in disk-config.nix accordingly
+
+# Push flake to remote machine
+rsync -av --exclude result --exclude flake.lock --exclude *.qcow2 ./nixos-tdx root@<remote-machine>:/root/nixos-tdx
+
+ssh root@<remote-machine>
+# The nixos-rebuild switch boot command waits until reboot to activate the new config/generation
+# Useful if the kernel or kernel params have changed
+nixos-rebuild switch boot --flake .#tdx-development
+
+# If just userspace apps/packages/config has changed, then regular nixos-rebuild switch works perfectly
+nixos-rebuild switch --flake .#tdx-development
+
 ```
 
-### 4. Deploy
+### 3. Verify TDX Setup
 
 ```bash
-# Test configuration locally first
-nix flake check
-
-# Deploy to target server (replace IP address)
-nix run github:nix-community/nixos-anywhere -- \
-  --flake .#tdx-server \
-  --target-host root@YOUR_SERVER_IP
-```
-
-### Verify TDX Setup
-
-After deployment, SSH into your server and verify:
-
-```bash
-# Check kernel version
-uname -r
-
-# Check TDX module status
+# Check TDX initialization
 dmesg | grep -i tdx
 
-# Check QEMU version
-qemu-system-x86_64 --version
+# Should show:
+# virt/tdx: BIOS enabled: private KeyID range [32, 64)
+# virt/tdx: TDX module initialized
 
-# Verify TDX capability
+# Check TDX parameter
 cat /sys/module/kvm_intel/parameters/tdx
-```
+# Should show: Y
 
-## Post-Deployment
-
-### Update System
-
-```bash
-# On your local machine
-cd nixos-tdx
-nix flake update
-
-# Make changes and test them in VM
-nix build .#nixosConfigurations.tdx-server.config.system.build.vm
-./result/bin/run-tdx-server-vm
-
-# If changes are working in VM, then deploy updated config to remote server
-
-nixos-rebuild switch --flake .#tdx-server --target-host root@YOUR_SERVER_IP
+# Test QEMU TDX support
+qemu-system-x86_64 -machine help | grep tdx
+# Should should tdx-guest
 ```
 
