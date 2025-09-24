@@ -27,7 +27,12 @@
           specialArgs = {
             qemu-tdx = self.packages.${system}.qemu-tdx;
           };
-          modules = [ disko.nixosModules.disko ./production.nix ./disk-config.nix ];
+          modules = [
+            disko.nixosModules.disko 
+            ./production.nix 
+            ./disk-config.nix 
+            ./hardware-configuration.nix
+          ];
         };
 
         # Development configuration (standard kernel + TDX modules)
@@ -36,12 +41,22 @@
           specialArgs = {
             qemu-tdx = self.packages.${system}.qemu-tdx;
           };
-          modules = [ disko.nixosModules.disko ./development.nix ./disk-config.nix ];
+          modules = [ 
+            disko.nixosModules.disko 
+            ./development.nix 
+            ./disk-config.nix 
+            ./hardware-configuration.nix
+          ];
         };
 
         bootstrap = nixpkgs.lib.nixosSystem {
           inherit system;
-          modules = [ disko.nixosModules.disko ./bootstrap.nix ./disk-config.nix ];
+          modules = [ 
+            disko.nixosModules.disko 
+            ./bootstrap.nix 
+            ./disk-config.nix
+            ./hardware-configuration.nix
+          ];
         };
       };
     };

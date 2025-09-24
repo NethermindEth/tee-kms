@@ -26,6 +26,9 @@
           CRASH_DUMP = lib.mkForce unset;
           PROC_VMCORE = lib.mkForce unset;
 
+          # Hibernation memory snapshotting is incompatible with TDX
+          HIBERNATION = lib.mkForce no;
+
           # INTEL_TDX_HOST & CONTIG_ALLOC dependencies
           CPU_SUP_INTEL = yes;
           X86_X2APIC = yes;
@@ -71,7 +74,7 @@
     dmidecode
     pciutils
     
-    # Kernel utilities
+    # Kernel & System utilities
     kmod
     strace
     lsof
@@ -79,12 +82,46 @@
     nmap
     openssl
     socat 
+
+    # Development Tools
     neovim
     tmux
     btop
     git
     tree
+    uv
+    lazygit
+    rustc
+    cargo
+    gcc
   ];
+
+  # uv needs basic libs to run downloaded python executables (.venv/bin/python)
+  programs.nix-ld = {
+    enable = true;
+    libraries = with pkgs; [
+      stdenv.cc.cc.lib
+      zlib
+      openssl
+      curl
+      libz
+      glibc
+    ];
+  };
+ 
+  environment = {
+    # Adding cargo home so cargo install __ will work
+    variables = {
+      CARGO_HOME = "$HOME/.cargo";
+    };
+    # .cargo/bin is for cargo install -- .local/bin is for uv tool install
+    extraInit = ''
+      export PATH="$HOME/.cargo/bin:$PATH"
+      export PATH="$HOME/.local/bin:$PATH"
+    '';
+  };
+
+  nix.settings.experimental-features = [ "nix-command" "flakes" ];
 
   # === VM TESTING VARIANT ===
   virtualisation.vmVariant = {
