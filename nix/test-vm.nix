@@ -1,35 +1,14 @@
 # Build with: nix build -f nix/test-vm-fixed.nix --print-build-logs
-{ pkgs ? import <nixpkgs> { 
-    config.allowBroken = true; 
-    overlays = [
-      # Add rust-overlay for precise toolchain control
-      (import (builtins.fetchTarball "https://github.com/oxalica/rust-overlay/archive/master.tar.gz"))
-    ];
-  } 
-}:
+{ pkgs ? import <nixpkgs> {} }:
 
 with pkgs; let
-  inherit (lib) optional;
   inherit (pkgs) applyPatches fetchpatch buildPackages;
   
-  # Define rust toolchain for cloud-hypervisor (requires 1.88.0+)
-  rust-toolchain = pkgs.rust-bin.stable."1.88.0".default;
-  
-  rustPlatform = pkgs.makeRustPlatform {
-    cargo = rust-toolchain;
-    rustc = rust-toolchain;
-  };
-
-  rustToolchainBundle = import ./rust-toolchain-bundle.nix { inherit pkgs; };
-  
-  # Import QEMU with TDX support from dedicated nix file
-  qemu-tdx = import ./qemu/qemu-tdx.nix { inherit pkgs; };
-  
   # Kernel version
-  kernelVersion = "6.16.5";
+  kernelVersion = "6.17";
   kernelSrc = pkgs.fetchurl {
     url = "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${kernelVersion}.tar.xz";
-    sha256 = "sha256-dr/7rn6rKh3h7QVpK+9wn0OwKlL+la5lXKzw+iUiE/M=";
+    sha256 = "sha256-m2BxZqHJmdgyYJgSEiL+sICiCjJTl1/N+i3pa6f3V6c=";
   };
 
   # Kernel configuration (QEMU TDX optimized)
@@ -52,6 +31,12 @@ with pkgs; let
     CONFIG_TCG_TIS=y              # For measurement infrastructure
     CONFIG_TDX_GUEST=y            # TDX guest support
     CONFIG_X86_X2APIC=y
+
+    # EFI for TVDF Boot
+    CONFIG_EFI=y
+    CONFIG_EFI_STUB=y
+    CONFIG_EFI_VARS=y
+    CONFIG_EFIVAR_FS=y
     
     # QEMU virtualization requirements
     CONFIG_VIRTIO=y
@@ -301,7 +286,6 @@ with pkgs; let
       staticOpenSSL
     ];
     
-    # CRITICAL: Fumiyas exact method - complete isolation from Nix dependency system
     preConfigure = ''
       # Copy static libraries (zlib and OpenSSL separately since they're in different store paths)
       cp ${staticZlib}/lib/libz.a .
@@ -312,25 +296,9 @@ with pkgs; let
       cp -r ${staticZlib}/include .
       chmod -R u+w include/  # Make writable immediately
       
-      # Debug: Show what's in zlib include
-      echo "🔍 After zlib copy:"
-      find include -type f | head -10
-      
       # Then merge OpenSSL headers (this will add openssl/ subdirectory)
       cp -r ${staticOpenSSL}/include/* include/
       chmod -R u+w include/  # Ensure all merged headers are writable
-      
-      # Debug: Show final include structure
-      echo "🔍 After OpenSSL merge:"
-      find include -type f | head -20
-      echo "🔍 Looking for openssl directory:"
-      ls -la include/ | grep openssl || echo "No openssl directory found"
-      echo "🔍 Specifically looking for opensslv.h:"
-      ls -la include/openssl/opensslv.h || echo "opensslv.h NOT FOUND"
-      echo "🔍 All openssl headers:"
-      ls -la include/openssl/ | wc -l
-      echo "🔍 Current working directory during configure:"
-      pwd
       
       # CRITICAL: Clear ALL Nix environment variables that inject /nix/store paths
       unset NIX_CFLAGS_COMPILE
@@ -393,9 +361,6 @@ with pkgs; let
     '';
     
     installPhase = ''
-      runHook preInstall
-      
-      # Create output directories
       mkdir -p $out/bin $out/sbin
       
       # Copy client binaries to bin/
@@ -407,18 +372,10 @@ with pkgs; let
       for binary in sshd sshd-session sshd-auth; do
         [ -f "$binary" ] && cp "$binary" "$out/sbin/"
       done
-      
-      runHook postInstall
     '';
     
     phases = [ "unpackPhase" "patchPhase" "configurePhase" "buildPhase" "installPhase" ];
     
-    # CRITICAL: Explicitly prevent installPhase skipping
-    dontInstall = false;
-    buildCommand = null;
-    buildCommandPath = null;
-    
-    # Additional verification
     doCheck = true;
     checkPhase = ''
       echo "🧪 Final verification tests..."
@@ -439,7 +396,7 @@ with pkgs; let
     '';
     
     meta = with pkgs.lib; {
-      description = "Static OpenSSH built with Fumiyas proven approach";
+      description = "Static OpenSSH";
       platforms = platforms.linux;
       license = licenses.bsd2;
     };
@@ -447,15 +404,12 @@ with pkgs; let
   
   initProgram = pkgs.writeText "init.c" ''
     #include <sys/mount.h>
-    #include <sys/wait.h>
-    #include <sys/time.h>
     #include <unistd.h>
     #include <stdlib.h>
     #include <stdio.h>
-    #include <time.h>
 
     int main() {
-        printf("🚀 Minimal TDX Static Userspace starting...\n");
+        printf("🚀 TDX Static Userspace starting...\n");
         
         // Mount essential filesystems
         mount("proc", "/proc", "proc", 0, NULL);
@@ -466,263 +420,104 @@ with pkgs; let
         mount("tmpfs", "/var", "tmpfs", 0, NULL);
         
         // Create required directories
-        system("/bin/mkdir -p /workspace");
-        system("/bin/mkdir -p /opt/rust");
-        system("/bin/mkdir -p /tests");
-        system("/bin/mkdir -p /var/run");
-        system("/bin/mkdir -p /var/empty");
-        system("/bin/mkdir -p /etc/ssh");
+        system("/bin/mkdir -p /workspace /var/run /var/empty /etc/ssh");
         
-        // Configure DNS resolution
-        printf("🌐 Configuring DNS resolution...\n");
-        system("/bin/echo 'nameserver 8.8.8.8' > /etc/resolv.conf");
-        system("/bin/echo 'nameserver 1.1.1.1' >> /etc/resolv.conf");
-        
-        // Configure SSL certificates for HTTPS
-        printf("🔒 Configuring SSL certificates...\n");
-        system("/bin/echo 'export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt' >> /etc/profile");
-        system("/bin/echo 'export SSL_CERT_DIR=/etc/ssl/certs' >> /etc/profile");
-        system("/bin/echo 'export CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt' >> /etc/profile");
-        
-        // Set system time to current time (approximate)
-        printf("🕐 Setting system time...\n");
-        struct timeval tv;
-        // Set to a reasonable current time (July 2025)
-        tv.tv_sec = 1753920000; // Approximately July 30, 2025
-        tv.tv_usec = 0;
-        if (settimeofday(&tv, NULL) == 0) {
-            printf("✅ System time set successfully\n");
-        } else {
-            printf("⚠️ Failed to set system time, continuing...\n");
-        }
-        
-        // Mount drives
-        printf("📁 Mounting code drive...\n");
+        // Mount workspace drive
         mount("/dev/vda", "/workspace", "ext4", 0, NULL);
         
-        printf("🦀 Mounting Rust toolchain bundle via 9p...\n");
-        mount("rust", "/opt/rust", "9p", MS_RDONLY, "trans=virtio");
-        
-        // Generate ephemeral host keys
-        printf("🔑 Generating ephemeral SSH host keys...\n");
-        system("/bin/ssh-keygen -t rsa -b 2048 -f /etc/ssh/ssh_host_rsa_key -N \"\"");
-        system("/bin/ssh-keygen -t ed25519 -f /etc/ssh/ssh_host_ed25519_key -N \"\"");
-        
-        // Start SSH daemon
-        printf("🔌 Starting SSH daemon...\n");
+        // Generate SSH host keys and start daemon
+        printf("🔑 Setting up SSH...\n");
+        system("/bin/ssh-keygen -t rsa -b 2048 -f /etc/ssh/ssh_host_rsa_key -N \"\" >/dev/null");
+        system("/bin/ssh-keygen -t ed25519 -f /etc/ssh/ssh_host_ed25519_key -N \"\" >/dev/null");
         system("/sbin/sshd -f /etc/ssh/sshd_config");
         
-        // Configure and bring up the network interface (QEMU)
-        printf("🔌 Configuring QEMU virtio network...\n");
-        
-        // Check what interfaces exist
-        printf("Checking for network interfaces...\n");
-        system("ls -la /sys/class/net/ || echo 'No /sys/class/net/'");
-        
-        // Try to bring up loopback first
-        printf("Bringing up loopback...\n");
-        system("ip link set dev lo up || echo 'Failed to bring up lo'");
-        
-        // Check if eth0 exists before trying to configure it
-        printf("Looking for eth0...\n");
+        // Configure network
+        printf("🔌 Configuring network...\n");
+        system("ip link set dev lo up");
         if (system("test -e /sys/class/net/eth0") == 0) {
-            printf("✅ QEMU virtio-net interface found\n");
-            
-            // QEMU user networking provides DHCP, try that first
-            printf("Trying DHCP configuration...\n");
             system("ip link set eth0 up");
-            system("dhclient eth0 2>/dev/null || echo 'DHCP failed, trying static'");
-            
-            // Fallback to static configuration for QEMU user networking
-            printf("Configuring static IP for QEMU user networking...\n");
-            system("ip addr add 10.0.2.15/24 dev eth0 2>/dev/null || echo 'Static IP already set'");
-            system("ip route add default via 10.0.2.2 2>/dev/null || echo 'Default route already set'");
-            
-            printf("✅ QEMU network configured\n");
-            
-        } else {
-            printf("❌ eth0 interface not found - checking for other interfaces\n");
-            printf("Available interfaces in /sys/class/net/:\n");
-            system("ls /sys/class/net/ || echo 'Cannot list interfaces'");
+            system("ip addr add 10.0.2.15/24 dev eth0 2>/dev/null");
+            system("ip route add default via 10.0.2.2 2>/dev/null");
+            printf("✅ Network configured\n");
         }
         
-        // TDX device detection and validation
-        printf("🔍 Checking for TDX guest device...\n");
-        
-        // Check if TDX is detected by kernel
+        // Check TDX environment
         if (system("test -e /sys/firmware/tdx_guest") == 0) {
             printf("✅ TDX guest environment detected\n");
-            system("ls -la /sys/firmware/tdx_guest/ || echo 'Cannot list TDX firmware interface'");
-            
-            // Verify device node creation
-            if (system("test -c /dev/tdx_guest") == 0) {
-                printf("✅ /dev/tdx_guest device found\n");
-                system("ls -la /dev/tdx_guest");
-                
-                // Test basic device access
-                printf("🧪 Testing TDX device access...\n");
-                system("echo 'TDX device test' > /tmp/tdx_test.log 2>&1 || echo 'TDX device access test completed'");
-            } else {
-                printf("❌ /dev/tdx_guest device not found\n");
-                printf("Checking kernel modules...\n");
-                system("lsmod | grep tdx || echo 'No TDX modules loaded'");
-                system("dmesg | grep -i tdx || echo 'No TDX messages in dmesg'");
-            }
         } else {
-            printf("❌ TDX guest environment not detected\n");
-            printf("Checking CPU features...\n");
-            system("grep -i tdx /proc/cpuinfo || echo 'No TDX CPU features'");
-            printf("Checking kernel support...\n");
-            system("dmesg | grep -i 'tdx\\|trust' | head -10 || echo 'No TDX/trust messages'");
+            printf("❌ TDX not detected\n");
         }
         
-         printf("🔌 SSH: Port 22 (root, empty password)\n");
-         printf("🦀 Rust toolchain available at /opt/rust\n");
-         printf("💡 Activate with: source /opt/rust/activate\n");
-         printf("🐚 Dropping to BusyBox shell...\n");        
+        printf("🔌 SSH: Port 22 (root, empty password)\n");
+        printf("🐚 Dropping to shell...\n");
+        
         // Drop to BusyBox shell
         execl("/bin/sh", "sh", NULL);
         return 0;
     }
   '';
 
-  compiledInit = pkgs.pkgsStatic.stdenv.mkDerivation {
-    pname = "compiled-init";
-    version = "1.0.0";
-    src = initProgram;
-    
-    unpackPhase = ''
-      runHook preUnpack
-      cp $src init.c
-      runHook postUnpack
-    '';
-    
-    buildPhase = ''
-      runHook preBuild
-      
-      $CC -Os -s init.c -o init
-      
-      runHook postBuild
-    '';
-    
-    installPhase = ''
-      runHook preInstall
-      
-      mkdir -p $out/bin
-      cp init $out/bin/init
-      
-      echo "✅ Source-built init: $(numfmt --to=iec $(wc -c < $out/bin/init))"
-      
-      runHook postInstall
-    '';
-  };
-
-  # Minimal filesystem with BusyBox and OpenSSH
-  minimalFilesystem = pkgs.runCommand "minimal-filesystem" {
-    nativeBuildInputs = [ pkgs.cpio pkgs.gzip ];
+  # Consolidated initramfs with embedded init (replaces compiledInit + minimalFilesystem)
+  staticInitramfs = pkgs.runCommand "static-initramfs" {
+    nativeBuildInputs = [ pkgs.pkgsStatic.stdenv.cc pkgs.cpio pkgs.gzip ];
   } ''
-    echo "🏗️ Creating minimal static filesystem with SSH..."
+    # Copy and compile init source
+    cp ${initProgram} init.c
+    $CC -Os -s init.c -o init
     
-    # Set comprehensive cleanup trap for Nix store permission issues
-    cleanup() {
-      echo "🧹 Comprehensive cleanup of temporary directories..."
-      # Find any directories with nix/store content and make writable
-      find . -name "*temp*" -type d 2>/dev/null | while read dir; do
-        if [ -d "$dir" ]; then
-          echo "Making $dir writable..."
-          chmod -R +w "$dir" 2>/dev/null || true
-          rm -rf "$dir" 2>/dev/null || true
-        fi
-      done
-      # Also handle any files in current directory that might be readonly
-      find . -path "*/nix/store/*" -type f -exec chmod +w {} \; 2>/dev/null || true
-      find . -path "*/nix/store/*" -type d -exec chmod +w {} \; 2>/dev/null || true
-    }
-    trap cleanup EXIT
+    # Create minimal rootfs structure  
+    mkdir -p rootfs/{bin,sbin,usr/libexec,etc/ssh,etc/ssl/certs,proc,sys,dev,tmp,run,var,workspace}
     
-    mkdir -p rootfs/{bin,sbin,usr/libexec,proc,sys,dev,tmp,run,var,workspace,etc/ssh,etc/ssl/certs}
-    
-    # Copy BusyBox binary
+    # Copy all binaries
+    cp init rootfs/init
     cp ${myBusybox}/bin/busybox rootfs/bin/busybox
-    cp ${compiledInit}/bin/init rootfs/init
-    
-    # Copy OpenSSH binaries to correct locations per Makefile install rules
     cp ${staticOpenSSH}/bin/ssh-keygen rootfs/bin/ssh-keygen
-    cp ${staticOpenSSH}/bin/ssh-agent rootfs/bin/ssh-agent
+    cp ${staticOpenSSH}/bin/ssh-agent rootfs/bin/ssh-agent  
     cp ${staticOpenSSH}/sbin/sshd rootfs/sbin/sshd
     cp ${staticOpenSSH}/sbin/sshd-session rootfs/usr/libexec/sshd-session
     cp ${staticOpenSSH}/sbin/sshd-auth rootfs/usr/libexec/sshd-auth
-    
-    # Copy CA certificates for SSL verification
-    echo "🔒 Adding CA certificates for SSL verification..."
     cp ${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt rootfs/etc/ssl/certs/ca-certificates.crt
     
-     echo "🚫 Keeping rootfs purely static - no dynamic dependencies"    
-    chmod 755 rootfs/bin/busybox rootfs/init rootfs/bin/ssh-keygen rootfs/bin/ssh-agent rootfs/sbin/sshd rootfs/usr/libexec/sshd-session rootfs/usr/libexec/sshd-auth
+    chmod 755 rootfs/init rootfs/bin/* rootfs/sbin/* rootfs/usr/libexec/*
     
-    # Create BusyBox symlinks for common commands
+    # Create BusyBox symlinks
     cd rootfs/bin
-    for cmd in sh ash ls cp mv rm mkdir chmod chown mount umount kill sleep cat echo true false test printf clear reset dmesg ps free uptime whoami id groups which basename dirname head tail wc sort uniq cut tr sed grep find xargs tee yes sync reboot halt poweroff ip; do
-      ln -sf busybox $cmd
+    for cmd in sh ash ls cp mv rm mkdir chmod mount umount kill sleep cat echo true false test printf ps ip; do
+      ln -sf busybox $cmd  
     done
     cd ../..
     
-    # Minimal passwd file with nobody user for SSH privilege separation
+    # Create config files
     cat > rootfs/etc/passwd << 'EOF'
 root::0:0:root:/:/bin/sh
 nobody:x:65534:65534:nobody:/var/empty:/bin/false
 EOF
 
-    cat > rootfs/etc/group << 'EOF'
+    cat > rootfs/etc/group << 'EOF'  
 root:x:0:
 nobody:x:65534:
 EOF
 
-    # Create profile to set PATH for all users
     cat > rootfs/etc/profile << 'EOF'
 export PATH="/bin:/sbin:/usr/bin:/usr/sbin"
 EOF
     
-    # Minimal sshd_config optimized for static build - Option 4: Auto-accept any key
     cat > rootfs/etc/ssh/sshd_config << 'EOF'
 Port 22
 PermitRootLogin yes
-
-# Use password authentication (most reliable for embedded systems)
 PasswordAuthentication yes
 PermitEmptyPasswords yes
 PubkeyAuthentication no
-
-# Disable other auth methods for clarity
-KbdInteractiveAuthentication no
-
 HostKey /etc/ssh/ssh_host_rsa_key
 HostKey /etc/ssh/ssh_host_ed25519_key
-PidFile /var/run/sshd.pid
 StrictModes no
-Subsystem sftp internal-sftp
 EOF
     
-    # Final verification
-    echo "🔍 Verifying binaries..."
-    echo "📋 BusyBox: $(file rootfs/bin/busybox)"
-    echo "📋 Init: $(file rootfs/init)"
-    echo "📋 SSH-keygen: $(file rootfs/bin/ssh-keygen)"
-    echo "📋 SSH-agent: $(file rootfs/bin/ssh-agent)"
-    echo "📋 SSHD: $(file rootfs/sbin/sshd)"
-    echo "📋 SSHD-session: $(file rootfs/usr/libexec/sshd-session)"
-    echo "📋 SSHD-auth: $(file rootfs/usr/libexec/sshd-auth)"
-    echo "📋 Static rootfs: No dynamic dependencies"    
-    # Create CPIO archive
+    # Create initramfs archive
     cd rootfs
     find . | cpio -o -H newc | gzip -9n > $out
-    cd ..
     
-    # Cleanup any temporary directories created during CPIO process
-    find . -name "initramfs_temp" -type d -exec chmod -R +w {} \; 2>/dev/null || true
-    rm -rf initramfs_temp 2>/dev/null || true
-    
-    echo "✅ Minimal static filesystem: $(numfmt --to=iec $(wc -c < $out))"
+    echo "✅ Static initramfs: $(numfmt --to=iec $(wc -c < $out))"
   '';
 
   # Minimal kernel
@@ -956,6 +751,140 @@ EOF
       license = licenses.bsd2;
     };
   };
+  tdx-boot-image = stdenv.mkDerivation {
+    name = "tdx-boot-image";
+    src = ./.;  # Add source
+
+    buildInputs = [
+      mtools 
+      util-linuxMinimal
+      e2fsprogs 
+      dosfstools
+    ];
+    
+    buildPhase = ''
+
+      ESP_SIZE=$((256 * 1024 * 1024))        # 268435456 bytes
+      ROOT_SIZE=$((768 * 1024 * 1024))       # 805306368 bytes
+      TOTAL_SIZE=$((ESP_SIZE + ROOT_SIZE))   # 1073741824 bytes
+      SECTOR_SIZE=512
+
+      ESP_START=2048                         # Start at 1MB
+      ESP_SECTORS=$((ESP_SIZE / SECTOR_SIZE)) # 524288 sectors
+      ROOT_START=$((ESP_START + ESP_SECTORS)) # 526336
+      ROOT_SECTORS=$((ROOT_SIZE / SECTOR_SIZE)) # 1572864 sectors
+
+      ESP_OFFSET=$((ESP_START * SECTOR_SIZE))   # 1048576 bytes
+      ROOT_OFFSET=$((ROOT_START * SECTOR_SIZE)) # 269484032 bytes
+
+      OUTPUT_IMAGE="boot.img"
+    
+      echo "Creating disk image ($(($TOTAL_SIZE / 1024 / 1024))MB)..."
+      dd if=/dev/zero of="$OUTPUT_IMAGE" bs=1M count=$(($TOTAL_SIZE / 1024 / 1024)) status=progress
+      
+
+      echo "Creating GPT partition table..."
+      sfdisk "$OUTPUT_IMAGE" <<EOF
+label: gpt
+start=$ESP_START, size=$ESP_SECTORS, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="EFI System"
+start=$ROOT_START, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="Linux Root"
+EOF
+     
+      echo "Creating FAT32 filesystem for ESP..."
+      mkfs.vfat -F 32 -n "ESP" -S $SECTOR_SIZE --offset $ESP_START "$OUTPUT_IMAGE" $ESP_SECTORS
+
+      echo "Creating ext4 filesystem for root..."
+      mkfs.ext4 -E offset=$ROOT_OFFSET -L "ROOT" -F "$OUTPUT_IMAGE"
+
+      echo "Populating ESP with measured boot components..."
+
+      # Create EFI directory structure using mtools with direct file access
+      mmd -i "$OUTPUT_IMAGE@@$ESP_OFFSET" ::/EFI
+      mmd -i "$OUTPUT_IMAGE@@$ESP_OFFSET" ::/EFI/BOOT
+
+      # Copy kernel and filesystem  (will be measured into RTMR[1])
+      mcopy -i "$OUTPUT_IMAGE@@$ESP_OFFSET" "${guardianKernel}/bzImage" ::/EFI/BOOT/BOOTX64.EFI
+      mcopy -i "$OUTPUT_IMAGE@@$ESP_OFFSET" "${staticInitramfs}" ::/EFI/BOOT/initrd.img
+
+      # Create startup script (will be measured into RTMR[1])
+      echo "Creating measured startup script..."
+    
+      cat > startup.nsh.tmp <<'EOF'
+@echo off
+echo "TDX Measured Boot Starting..."
+echo "All components measured into RTMR registers"
+\EFI\BOOT\BOOTX64.EFI initrd=\EFI\BOOT\initrd.img root=/dev/vda2 console=ttyS0 console=hvc0 rw tdx_disable_filter
+EOF
+      
+      mcopy -i "$OUTPUT_IMAGE@@$ESP_OFFSET" startup.nsh.tmp ::/startup.nsh
+      rm startup.nsh.tmp
+
+      # Create command line file
+      echo "Creating command line..."
+      cat > cmdline.txt.tmp <<'EOF'
+root=/dev/vda2 console=ttyS0 console=hvc0 rw tdx_disable_filter
+EOF
+
+      echo "cmdline.txt.tmp contents:"
+      cat cmdline.txt.tmp
+      ls -la cmdline.txt.tmp
+      
+      mcopy -i "$OUTPUT_IMAGE@@$ESP_OFFSET" cmdline.txt.tmp ::/EFI/BOOT/cmdline.txt
+      rm cmdline.txt.tmp
+
+      # Verify ESP contents
+      echo "Verifying ESP contents..."
+      mdir -i "$OUTPUT_IMAGE@@$ESP_OFFSET" ::/EFI/BOOT/
+
+      echo ""
+      echo "✅ TDX Measured Boot image created successfully"
+      echo ""
+      echo "Image details:"
+      echo "  Size: $((TOTAL_SIZE / 1024 / 1024))MB"
+      echo "  ESP:  $ESP_SIZE bytes (offset: $ESP_OFFSET)"
+      echo "  Root: $ROOT_SIZE bytes (offset: $ROOT_OFFSET)"
+      echo ""
+      echo "Measured components (RTMR[1]):"
+      echo "  ✓ Kernel:     /EFI/BOOT/BOOTX64.EFI"
+      echo "  ✓ Initramfs:  /EFI/BOOT/initrd.img"
+      echo "  ✓ Startup:    /startup.nsh"
+      echo ""
+      echo "Boot with: ./boot-tdx-measured.sh $OUTPUT_IMAGE"
+
+      '';
+
+      installPhase = ''
+        mkdir -p $out
+        cp boot.img $out/boot.img
+
+        echo "✅ TDX Boot Image: $(numfmt --to=iec $(wc -c < $out/boot.img))"
+      '';
+  };
+
+  vm_launch_script = stdenv.mkDerivation {
+    installPhase = ''
+      cat > tdx-vm-launch.sh << EOF
+      #!/usr/bin/env bash
+      exec qemu-system-x86_64 \
+        -accel kvm \
+        -cpu host \
+        -object tdx-guest,id=tdx0 \
+        -machine q35,kernel-irqchip=split,confidential-guest-support=tdx0 \
+        -bios "$OVMF_PATH" \
+        -m 4G \
+        -smp 2 \
+        -drive "file=$IMAGE,format=raw,if=virtio" \
+        -netdev user,id=net0,hostfwd=tcp::2222-:22 \
+        -device virtio-net-pci,netdev=net0 \
+        -serial stdio \
+        -nographic
+
+      EOF
+
+      chmod +x tdx-vm-launch.sh
+      echo "✅ TDX VM Launch Script created: tdx-vm-launch.sh"
+      '';
+  };
 
 in pkgs.stdenv.mkDerivation {
   pname = "tdx-vm-artifacts";
@@ -968,104 +897,28 @@ in pkgs.stdenv.mkDerivation {
     
     mkdir -p $out
     
-    # Copy all artifacts
     cp ${guardianKernel}/bzImage $out/bzImage
-    cp ${minimalFilesystem} $out/rootfs.img
+    cp ${staticInitramfs} $out/rootfs.img
+    cp ${edk2-tdx}/share/edk2-tdx/debug/OVMF.fd $out/OVMF_DEBUG.fd
+    cp ${tdx-boot-image}/boot.img $out/boot.img
     
-    # Copy EDK2 TDX firmware (debug only)
-    cp -r ${edk2-tdx}/share/edk2-tdx $out/
-    # Create symlink for debug firmware only
-    ln -s $out/edk2-tdx/debug/OVMF.fd $out/OVMF_DEBUG.fd
-    
-    # Setup QEMU with symlink to original firmware directory
-    mkdir -p $out/bin
-    
-    # Copy QEMU binary
-    cp ${qemu-tdx}/bin/qemu-system-x86_64 $out/bin/qemu-system-x86_64
-    
-    # Symlink to QEMU's original firmware directory (contains all standard PC firmware)
-    # This way QEMU finds all the standard firmware files it needs
-    ln -s ${qemu-tdx}/share $out/share
-    
-    # Keep our TDX OVMF firmware in the main result directory
-    # Users will specify this explicitly with -bios flag
-    cp ${edk2-tdx}/share/edk2-tdx/debug/OVMF.fd $out/OVMF_TDX.fd
-    
-    # Create simple wrapper script (no -L override needed since we use QEMU's own firmware)
-    cat > $out/bin/qemu-tdx <<'EOF'
-    #!/usr/bin/env bash
-    # QEMU TDX wrapper - uses QEMU's built-in firmware directory
-    SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-    
-    # Just execute QEMU directly - it already knows where its firmware is
-    # Users should specify -bios with absolute path for custom firmware
-    exec "$SCRIPT_DIR/qemu-system-x86_64" "$@"
-    EOF
-    chmod +x $out/bin/qemu-tdx
-    
-    # Create convenience launch script for TDX VMs
-    cat > $out/bin/launch-tdx-vm <<'EOF'
-    #!/usr/bin/env bash
-    # Convenience script to launch TDX VM with proper settings
-    # CRITICAL: TDX requires memory-backend-memfd for guest_memfd support
-    SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-    BASE_DIR="$(dirname "$SCRIPT_DIR")"
-    
-    # TDX requires:
-    # 1. memory-backend-memfd (NOT memory-backend-ram)
-    # 2. share=off (default) for private memory
-    # 3. Memory backend specified in machine options
-    exec "$SCRIPT_DIR/qemu-tdx" \
-      -accel kvm \
-      -cpu host \
-      -smp 4 \
-      -object memory-backend-memfd,id=ram1,size=4G \
-      -machine q35,memory-backend=ram1,kernel-irqchip=split,confidential-guest-support=tdx0 \
-      -object tdx-guest,id=tdx0 \
-      -bios "$BASE_DIR/OVMF_TDX.fd" \
-      -kernel "$BASE_DIR/bzImage" \
-      -initrd "$BASE_DIR/rootfs.img" \
-      -append "console=ttyS0 root=/dev/ram0 rdinit=/init" \
-      -nographic \
-      -serial mon:stdio \
-      "$@"
-    EOF
-    chmod +x $out/bin/launch-tdx-vm
-    
-    cp -r ${rustToolchainBundle} $out/rust-toolchain-bundle
     
     echo ""
-    echo "🎉 TDX VM ARTIFACTS WITH EDK2 TDVF & QEMU 🎉"
+    echo "🎉 TDX VM ARTIFACTS 🎉"
     echo ""
     echo "📦 bzImage: $(numfmt --to=iec $(wc -c < $out/bzImage))"
     echo "📦 rootfs.img: $(numfmt --to=iec $(wc -c < $out/rootfs.img))"
-    echo "📦 OVMF_TDX.fd: $(numfmt --to=iec $(wc -c < $out/OVMF_TDX.fd))"
-    echo "📦 qemu-system-x86_64: $(numfmt --to=iec $(wc -c < $out/bin/qemu-system-x86_64))"
-    echo "📦 rust-toolchain-bundle: $(du -sh $out/rust-toolchain-bundle | cut -f1)"
-    echo ""
-    echo "🚀 Quick Start:"
-    echo "   Direct QEMU:  $out/bin/qemu-tdx [options]"
-    echo "   TDX VM:       $out/bin/launch-tdx-vm"
+    echo "📦 OVMF_DEBUG.fd: $(numfmt --to=iec $(wc -c < $out/OVMF_DEBUG.fd))"
+    echo "📦 boot.img: $(numfmt --to=iec $(wc -c < $out/boot.img))"
     echo ""
     echo "📁 Directory Structure:"
     echo "   $out/"
-    echo "   ├── bin/"
-    echo "   │   ├── qemu-system-x86_64  (QEMU binary)"
-    echo "   │   ├── qemu-tdx            (wrapper script)"
-    echo "   │   └── launch-tdx-vm       (TDX launcher)"
-    echo "   ├── share/ -> ${qemu-tdx}/share  (symlink to QEMU firmware)"
     echo "   ├── OVMF_TDX.fd             (TDX firmware)"
+    echo "   ├── boot.img                (TDX boot image)"
     echo "   ├── bzImage                 (kernel)"
-    echo "   ├── rootfs.img              (initramfs)"
-    echo "   └── rust-toolchain-bundle/  (Rust tools)"
+    echo "   └── rootfs.img              (initramfs)"
     echo ""
     
     runHook postInstall
   '';
-  
-  meta = with pkgs.lib; {
-    description = "Complete TDX VM artifacts with EDK2 TDVF firmware and QEMU";
-    platforms = platforms.linux;
-    license = licenses.mit;
-  };
 }

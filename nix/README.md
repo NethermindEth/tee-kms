@@ -4,10 +4,10 @@ This directory contains versioned, immutable build configurations for the TEE Ke
 
 ## Immutability Principle
 
-**CRITICAL**: Once a version file (e.g., `v0.1.0-snp.nix`) is released and tagged, any changes to anything will be reflected in a new version. This ensures:
+**CRITICAL**: Once a version file (e.g., `v0.1.0-tdx.nix`) is released and tagged, any changes to anything will be reflected in a new version. This ensures:
 
 - **Reproducible Builds**: Anyone can rebuild identical binaries from the same version file
-- **Security Verification**: TPM measurements remain consistent across builds
+- **Security Verification**: RTMR measurements remain consistent across builds
 - **Audit Trail**: Complete history of all build configurations is preserved
 - **Trust**: Users can verify that published binaries match the source
 
@@ -15,11 +15,9 @@ This directory contains versioned, immutable build configurations for the TEE Ke
 
 Each version file produces:
 
-- **guest-image**: Complete TEE guest image with kernel, initrd, and Firecracker config
-- **kernel**: Linux kernel configured for TDX guests
-- **tvsNode**: Statically-linked TEE Verification Service binary
-- **initrd**: Compressed initial root filesystem
-- **verify**: Verification script for build integrity
+- **bzImage**: compressed linux kernel with TDX-Guest support & required drivers
+- **OVMF.fd**: TDX-Enabled firmware for booting the kernel
+- **rootfs.img**: Root filesystem with userspace tools/applications, and the TEE Key Management System Binaries that get executed
 
 ## Installing Nix
 
@@ -50,7 +48,7 @@ nix build nix/v0.1.0-tdx.nix
 
 | Version | Git Tag | Kernel | Rust   | Status | Notes                  |
 |---------|---------|--------|--------|--------|------------------------|
-| 0.1.0   | v0.1.0  | 6.15.4 | 1.67.1 | Draft  |                        |
+| 0.1.0   | v0.1.0  | 6.15.8 | 1.67.1 | Draft  |                        |
 
 ## Security Considerations
 
