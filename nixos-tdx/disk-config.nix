@@ -1,9 +1,12 @@
 {
+  # OVH does not guarantee device enumeration is consistent.  
+  # Need to get the drive IDs for the 2 1TB drives, and then use /dev/disk/by-id/ to reference the correct devices
+  # Run sudo fdisk -l and then copy over the serial numvers for the 2 drives
   disko.devices = {
     disk = {
       nvme0 = {
         type = "disk";
-        device = "/dev/nvme0n1";
+        device = "/dev/disk/by-id/nvme-SAMSUNG_MZQL2960HCJR-00A07_S64FNN0XA20609";
         content = {
           type = "gpt";
           partitions = {
@@ -29,7 +32,7 @@
       };
       nvme3 = {
         type = "disk";
-        device = "/dev/nvme3n1";
+        device = "/dev/disk/by-id/nvme-SAMSUNG_MZQL2960HCJR-00A07_S64FNN0XA20613";
         content = {
           type = "gpt";
           partitions = {

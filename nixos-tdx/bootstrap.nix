@@ -11,6 +11,7 @@
 
   # Basic system
   networking.hostName = "nixos-bootstrap";
+  networking.firewall.enable = false;
   system.stateVersion = "25.05";
 
   # Enable flakes

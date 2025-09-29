@@ -26,9 +26,6 @@
           CRASH_DUMP = lib.mkForce unset;
           PROC_VMCORE = lib.mkForce unset;
 
-          # Hibernation memory snapshotting is incompatible with TDX
-          HIBERNATION = lib.mkForce no;
-
           # INTEL_TDX_HOST & CONTIG_ALLOC dependencies
           CPU_SUP_INTEL = yes;
           X86_X2APIC = yes;
@@ -61,9 +58,8 @@
   # === TDX KERNEL PARAMETERS ===
   boot.kernelParams = [
     "kvm_intel.tdx=1"
-    "intel_iommu=on" 
-    "iommu=pt"
     "loglevel=7"
+    "nohibernate"
   ];
 
   # === DEVELOPMENT TOOLS ===
@@ -122,6 +118,7 @@
   };
 
   nix.settings.experimental-features = [ "nix-command" "flakes" ];
+  networking.firewall.enable = false;
 
   # === VM TESTING VARIANT ===
   virtualisation.vmVariant = {

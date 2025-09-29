@@ -42,12 +42,13 @@ ssh root@localhost -p 2222
 ```bash
 
 # Push flake to remote machine
-rsync -av --exclude result --exclude flake.lock --exclude *.qcow2 ./nixos-tdx root@<remote-machine>:/root/nixos-tdx
+rsync -av --exclude result --exclude flake.lock --exclude *.qcow2 ./nixos-tdx root@<remote-machine>:/root
 
 ssh root@<remote-machine>
-# The nixos-rebuild switch boot command waits until reboot to activate the new config/generation
+cd /root/nixos-tdx
+# The nixos-rebuild boot command waits until reboot to activate the new config/generation
 # Useful if the kernel or kernel params have changed
-nixos-rebuild switch boot --flake .#tdx-development
+nixos-rebuild boot --flake .#tdx-development
 
 # If just userspace apps/packages/config has changed, then regular nixos-rebuild switch works perfectly
 nixos-rebuild switch --flake .#tdx-development
@@ -72,4 +73,3 @@ cat /sys/module/kvm_intel/parameters/tdx
 qemu-system-x86_64 -machine help | grep tdx
 # Should should tdx-guest
 ```
-
