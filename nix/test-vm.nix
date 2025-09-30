@@ -3,6 +3,11 @@
 with pkgs; let
   inherit (pkgs) applyPatches fetchpatch buildPackages;
   
+  # Enable ukify in systemd for proper UKI creation
+  systemdWithUkify = pkgs.systemd.override { 
+    withUkify = true;
+  };
+  
   staticBusybox = pkgs.pkgsStatic.busybox.override {
     enableStatic = true;
   };
@@ -262,67 +267,6 @@ with pkgs; let
     $CC -static -O2 -s init.c -o $out/bin/init
   '';
 
-  # Consolidated initramfs with embedded init (replaces compiledInit + minimalFilesystem)
-  staticInitramfs = pkgs.runCommand "static-initramfs" {
-    nativeBuildInputs = [ pkgs.cpio pkgs.gzip ];
-  } ''
-    
-    # Create minimal rootfs structure  
-    mkdir -p rootfs/{bin,sbin,usr/libexec,etc/ssh,etc/ssl/certs,proc,sys,dev,tmp,run,var}
-    
-    # Copy all binaries
-    cp ${compiledInit}/bin/init rootfs/init
-    cp ${staticBusybox}/bin/busybox rootfs/bin/busybox
-    cp ${staticOpenSSH}/bin/ssh-keygen rootfs/bin/ssh-keygen
-    cp ${staticOpenSSH}/bin/ssh-agent rootfs/bin/ssh-agent  
-    cp ${staticOpenSSH}/sbin/sshd rootfs/sbin/sshd
-    cp ${staticOpenSSH}/sbin/sshd-session rootfs/usr/libexec/sshd-session
-    cp ${staticOpenSSH}/sbin/sshd-auth rootfs/usr/libexec/sshd-auth
-    cp ${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt rootfs/etc/ssl/certs/ca-certificates.crt
-    
-    chmod 755 rootfs/init rootfs/bin/* rootfs/sbin/* rootfs/usr/libexec/*
-    
-    # Create BusyBox symlinks
-    cd rootfs/bin
-    for cmd in sh ash ls cp mv rm mkdir chmod mount umount kill sleep cat echo true false test printf ps ip; do
-      ln -sf busybox $cmd  
-    done
-    cd ../..
-    
-    # Create config files
-    cat > rootfs/etc/passwd << 'EOF'
-root::0:0:root:/:/bin/sh
-nobody:x:65534:65534:nobody:/var/empty:/bin/false
-EOF
-
-    cat > rootfs/etc/group << 'EOF'  
-root:x:0:
-nobody:x:65534:
-EOF
-
-    cat > rootfs/etc/profile << 'EOF'
-export PATH="/bin:/sbin:/usr/bin:/usr/sbin"
-EOF
-    
-    cat > rootfs/etc/ssh/sshd_config << 'EOF'
-Port 22
-PermitRootLogin yes
-PasswordAuthentication yes
-PermitEmptyPasswords yes
-PubkeyAuthentication no
-HostKey /etc/ssh/ssh_host_rsa_key
-HostKey /etc/ssh/ssh_host_ed25519_key
-StrictModes no
-EOF
-    
-    # Create initramfs archive
-    cd rootfs
-    find . | cpio -o -H newc | gzip -9n > $out
-    
-    echo "✅ Static initramfs: $(numfmt --to=iec $(wc -c < $out))"
-  '';
-
-  # Static root filesystem directory (same as staticInitramfs but as directory for disk image)
   staticRootfsDir = pkgs.runCommand "static-rootfs-dir" {
   } ''
     # Create minimal rootfs structure  
@@ -340,10 +284,10 @@ EOF
     
     chmod 755 $out/init $out/bin/* $out/sbin/* $out/usr/libexec/*
     
-    # Create BusyBox symlinks
+    # Create BusyBox symlinks (automatic for all applets, relative paths)
     cd $out/bin
-    for cmd in sh ash ls cp mv rm mkdir chmod mount umount kill sleep cat echo true false test printf ps ip; do
-      ln -sf busybox $cmd  
+    for applet in $(./busybox --list); do
+      ln -sf busybox "$applet"
     done
     cd -
     
@@ -374,6 +318,33 @@ StrictModes no
 EOF
     
     echo "✅ Static rootfs directory: $(find $out -type f | wc -l) files"
+  '';
+
+  staticInitramfs = pkgs.runCommand "static-initramfs" {
+    nativeBuildInputs = [ pkgs.cpio pkgs.gzip ];
+  } ''
+    cd ${staticRootfsDir}
+    find . | cpio -o -H newc | gzip -9n > $out
+    echo "✅ Static initramfs: $(numfmt --to=iec $(wc -c < $out))"
+  '';
+
+  # Unified Kernel Image (UKI) - bundles kernel + initrd + cmdline into single .efi
+  # Uses ukify for proper PE/COFF handling and TDX measured boot compatibility
+  unifiedKernelImage = pkgs.runCommand "unified-kernel-image" {
+    nativeBuildInputs = [ systemdWithUkify ];
+  } ''
+    mkdir -p $out
+    
+    # Use ukify (systemd's UKI builder) - handles all PE/COFF complexity correctly
+    # This ensures proper section alignment, VirtualSize, and PCR measurements for TDX
+    # No root= parameter - initramfs is the permanent root filesystem running from RAM
+    ukify build \
+      --linux=${guardianKernel}/bzImage \
+      --initrd=${staticInitramfs} \
+      --cmdline="init=/init console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 debug ignore_loglevel rw" \
+      --output=$out/BOOTX64.EFI
+    
+    echo "✅ Unified Kernel Image: $(numfmt --to=iec $(wc -c < $out/BOOTX64.EFI))"
   '';
 
   # Minimal kernel with modules disabled - using manual-config.nix directly
@@ -411,10 +382,6 @@ EOF
 
         VIRT_DRIVERS = yes;
         TDX_GUEST_DRIVER = yes;
-
-        # Compiled Kernel Command Line 
-        CMDLINE_BOOL = yes;
-        CMDLINE = lib.kernel.freeform "root=/dev/vda2 init=/init console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 debug ignore_loglevel rw";
        
         MMU = yes;
         PCI = yes;
@@ -432,6 +399,7 @@ EOF
         BLK_DEV = yes;
         BLK_DEV_LOOP = yes;
         BLK_DEV_RAM = yes;
+        BLK_DEV_INITRD = yes;
 
         # Enable Pseudo-filesystems
         DEVTMPFS = yes;
@@ -635,90 +603,67 @@ EOF
     buildInputs = [
       mtools 
       util-linuxMinimal
-      e2fsprogs 
       dosfstools
     ];
     
     buildPhase = ''
 
-      ESP_SIZE=$((256 * 1024 * 1024))        # 268435456 bytes
-      ROOT_SIZE=$((768 * 1024 * 1024))       # 805306368 bytes
-      GPT_OVERHEAD=$((2048 * 512))           # GPT tables overhead
-      TOTAL_SIZE=$((ESP_SIZE + ROOT_SIZE + GPT_OVERHEAD))   # 1074790400 bytes
+      DISK_SIZE=$((32 * 1024 * 1024))         # 32MB
       SECTOR_SIZE=512
-
-      ESP_START=2048                         # Start at 1MB
-      ESP_SECTORS=$((ESP_SIZE / SECTOR_SIZE)) # 524288 sectors
-      ROOT_START=$((ESP_START + ESP_SECTORS)) # 526336
-      # Leave space for backup GPT table at end
-      TOTAL_SECTORS=$((TOTAL_SIZE / SECTOR_SIZE))
-      ROOT_SECTORS=$(($TOTAL_SECTORS - $ROOT_START - 34)) # 34 sectors for backup GPT
-
-      ESP_OFFSET=$((ESP_START * SECTOR_SIZE))   # 1048576 bytes
-      ROOT_OFFSET=$((ROOT_START * SECTOR_SIZE)) # 269484032 bytes
-
-      OUTPUT_IMAGE="boot.img"
-    
-      echo "Creating disk image ($(($TOTAL_SIZE / 1024 / 1024))MB)..."
-      dd if=/dev/zero of="$OUTPUT_IMAGE" bs=1M count=$(($TOTAL_SIZE / 1024 / 1024)) status=progress
       
-
-      echo "Creating GPT partition table..."
+      # GPT uses 1MB at start (LBA 0-2047) + 1MB at end for backup
+      GPT_START=2048                          # Start partition at 1MB
+      TOTAL_SECTORS=$((DISK_SIZE / SECTOR_SIZE))      # 65536 sectors
+      GPT_END_RESERVED=34                     # Sectors reserved for backup GPT
+      USABLE_END=$((TOTAL_SECTORS - GPT_END_RESERVED - 1))  # Last usable sector
+      
+      PART_SECTORS=$((USABLE_END - GPT_START + 1))  # Actual partition size
+      
+      OUTPUT_IMAGE="boot.img"
+      
+      echo "Creating minimal UKI boot disk ($(($DISK_SIZE / 1024 / 1024))MB)..."
+      dd if=/dev/zero of="$OUTPUT_IMAGE" bs=1M count=$(($DISK_SIZE / 1024 / 1024)) status=progress
+      
+      echo "Creating GPT partition table with ESP..."
       sfdisk "$OUTPUT_IMAGE" <<EOF
 label: gpt
-start=$ESP_START, size=$ESP_SECTORS, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="EFI System"
-start=$ROOT_START, size=$ROOT_SECTORS, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="Linux Root"
+start=$GPT_START, size=$PART_SECTORS, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="EFI System"
 EOF
      
-      echo "Creating FAT32 filesystem for ESP..."
-      mkfs.vfat -F 32 -n "ESP" -S $SECTOR_SIZE --offset $ESP_START "$OUTPUT_IMAGE" $ESP_SECTORS
+      echo "Creating FAT32 filesystem in ESP..."
+      mkfs.vfat -F 32 -n "ESP" --offset $GPT_START "$OUTPUT_IMAGE" $PART_SECTORS
 
-      echo "Creating ext4 filesystem for root with static filesystem..."
-      mke2fs -t ext4 -d ${staticRootfsDir} -E offset=$ROOT_OFFSET -L "ROOT" "$OUTPUT_IMAGE" $((ROOT_SECTORS/2))
-
-      echo "Populating ESP with EFI stub kernel and measured boot components..."
-
-      # Create EFI directory structure using mtools with direct file access
+      ESP_OFFSET=$((GPT_START * SECTOR_SIZE))
+      
+      echo "Populating ESP with UKI..."
+      
+      # Create EFI directory structure
       mmd -i "$OUTPUT_IMAGE@@$ESP_OFFSET" ::/EFI
       mmd -i "$OUTPUT_IMAGE@@$ESP_OFFSET" ::/EFI/BOOT
-
-      # Copy kernel with EFI stub as UEFI bootloader (will be measured into RTMR[1])
-      # Kernel now has embedded command line: root=/dev/vda2 console=ttyS0,115200 etc.
-      mcopy -i "$OUTPUT_IMAGE@@$ESP_OFFSET" "${guardianKernel}/bzImage" ::/EFI/BOOT/BOOTX64.EFI
       
-      # Copy initramfs
-      mcopy -i "$OUTPUT_IMAGE@@$ESP_OFFSET" "${staticInitramfs}" ::/EFI/BOOT/initrd.img
-
-
-
-      # Verify ESP contents
+      # Copy unified kernel image - everything measured into RTMR[1] atomically
+      mcopy -i "$OUTPUT_IMAGE@@$ESP_OFFSET" "${unifiedKernelImage}/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
+      
+      # Verify
       echo "Verifying ESP contents..."
       mdir -i "$OUTPUT_IMAGE@@$ESP_OFFSET" ::/EFI/BOOT/
-
+      
       echo ""
-      echo "✅ TDX Measured Boot image created successfully"
+      echo "✅ TDX UKI Boot Image: $(numfmt --to=iec $(wc -c < $OUTPUT_IMAGE))"
       echo ""
-      echo "Image details:"
-      echo "  Size: $((TOTAL_SIZE / 1024 / 1024))MB"
-      echo "  ESP:  $ESP_SIZE bytes (offset: $ESP_OFFSET)"
-      echo "  Root: $ROOT_SIZE bytes (offset: $ROOT_OFFSET)"
+      echo "Components:"
+      echo "  • Unified Kernel Image (kernel + initramfs + cmdline)"
+      echo "  • All components measured atomically into RTMR[1]"
+      echo "  • Initramfs is permanent root filesystem (RAM-only)"
       echo ""
-      echo "Boot components:"
-      echo "  ✓ EFI Stub:   /EFI/BOOT/BOOTX64.EFI (kernel with embedded cmdline)"
-      echo "  ✓ Initramfs:  /EFI/BOOT/initrd.img"
-      echo "  ✓ Root FS:    /dev/vda2 (ext4)"
-      echo ""
-      echo "Command line: root=/dev/vda2 console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 debug ignore_loglevel rw"
-      echo ""
-      echo "Boot with: qemu-system-x86_64 -drive file=boot.img,format=raw,if=virtio"
+      echo "Boot: OVMF → UKI → Extract initramfs → /init"
 
       '';
 
       installPhase = ''
         mkdir -p $out
         cp boot.img $out/boot.img
-
-        echo "✅ TDX Boot Image: $(numfmt --to=iec $(wc -c < $out/boot.img))"
+        echo "✅ Final image: $(numfmt --to=iec $(wc -c < $out/boot.img))"
       '';
   };
 
@@ -772,12 +717,11 @@ in pkgs.stdenv.mkDerivation {
     echo "📦 OVMF_DEBUG.fd: $(numfmt --to=iec $(wc -c < $out/OVMF_DEBUG.fd))"
     echo "📦 boot.img: $(numfmt --to=iec $(wc -c < $out/boot.img))"
     echo ""
-    echo "📁 Directory Structure:"
-    echo "   $out/"
-    echo "   ├── OVMF_TDX.fd             (TDX firmware)"
-    echo "   ├── boot.img                (TDX boot image)"
-    echo "   ├── bzImage                 (kernel)"
-    echo "   └── rootfs.img              (initramfs)"
+    echo "📁 Structure:"
+    echo "   ├── bzImage          (kernel)"
+    echo "   ├── rootfs.img       (initramfs)"
+    echo "   ├── OVMF_DEBUG.fd    (TDX firmware)"
+    echo "   └── boot.img         (GPT disk with UKI)"
     echo ""
     
     runHook postInstall
