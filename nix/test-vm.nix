@@ -335,6 +335,15 @@ EOF
   } ''
     mkdir -p $out
     
+    # Create os-release file for ukify (required for .osrel section in UKI)
+    cat > os-release << 'EOF'
+ID=nixos
+NAME="TDX Guardian"
+VERSION="1.0"
+PRETTY_NAME="TDX Guardian 1.0"
+BUILD_ID="tdx-guardian-1.0"
+EOF
+    
     # Use ukify (systemd's UKI builder) - handles all PE/COFF complexity correctly
     # This ensures proper section alignment, VirtualSize, and PCR measurements for TDX
     # No root= parameter - initramfs is the permanent root filesystem running from RAM
@@ -342,6 +351,7 @@ EOF
       --linux=${guardianKernel}/bzImage \
       --initrd=${staticInitramfs} \
       --cmdline="init=/init console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 debug ignore_loglevel rw" \
+      --os-release=@os-release \
       --output=$out/BOOTX64.EFI
     
     echo "✅ Unified Kernel Image: $(numfmt --to=iec $(wc -c < $out/BOOTX64.EFI))"
