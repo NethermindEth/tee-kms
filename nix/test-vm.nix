@@ -38,6 +38,14 @@ with pkgs; let
     CONFIG_EFI_VARS=y
     CONFIG_EFIVAR_FS=y
     
+    # EFI stub initrd support - allow kernel to load initramfs via EFI
+    CONFIG_EFI_GENERIC_STUB_INITRD_CMDLINE_LOADER=y
+    
+    # Embedded kernel command line for EFI stub boot with initrd parameter
+    CONFIG_CMDLINE_BOOL=y
+    CONFIG_CMDLINE="root=/dev/vda2 console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 debug ignore_loglevel rw initrd=\\EFI\\BOOT\\initrd.img"
+    CONFIG_CMDLINE_OVERRIDE=y
+    
     # QEMU virtualization requirements
     CONFIG_VIRTIO=y
     CONFIG_VIRTIO_MENU=y
@@ -520,6 +528,65 @@ EOF
     echo "✅ Static initramfs: $(numfmt --to=iec $(wc -c < $out))"
   '';
 
+  # Static root filesystem directory (same as staticInitramfs but as directory for disk image)
+  staticRootfsDir = pkgs.runCommand "static-rootfs-dir" {
+    nativeBuildInputs = [ pkgs.pkgsStatic.stdenv.cc ];
+  } ''
+    # Copy and compile init source
+    cp ${initProgram} init.c
+    $CC -Os -s init.c -o init
+    
+    # Create minimal rootfs structure  
+    mkdir -p $out/{bin,sbin,usr/libexec,etc/ssh,etc/ssl/certs,proc,sys,dev,tmp,run,var,workspace}
+    
+    # Copy all binaries
+    cp init $out/init
+    cp ${myBusybox}/bin/busybox $out/bin/busybox
+    cp ${staticOpenSSH}/bin/ssh-keygen $out/bin/ssh-keygen
+    cp ${staticOpenSSH}/bin/ssh-agent $out/bin/ssh-agent  
+    cp ${staticOpenSSH}/sbin/sshd $out/sbin/sshd
+    cp ${staticOpenSSH}/sbin/sshd-session $out/usr/libexec/sshd-session
+    cp ${staticOpenSSH}/sbin/sshd-auth $out/usr/libexec/sshd-auth
+    cp ${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt $out/etc/ssl/certs/ca-certificates.crt
+    
+    chmod 755 $out/init $out/bin/* $out/sbin/* $out/usr/libexec/*
+    
+    # Create BusyBox symlinks
+    cd $out/bin
+    for cmd in sh ash ls cp mv rm mkdir chmod mount umount kill sleep cat echo true false test printf ps ip; do
+      ln -sf busybox $cmd  
+    done
+    cd -
+    
+    # Create config files
+    cat > $out/etc/passwd << 'EOF'
+root::0:0:root:/:/bin/sh
+nobody:x:65534:65534:nobody:/var/empty:/bin/false
+EOF
+
+    cat > $out/etc/group << 'EOF'  
+root:x:0:
+nobody:x:65534:
+EOF
+
+    cat > $out/etc/profile << 'EOF'
+export PATH="/bin:/sbin:/usr/bin:/usr/sbin"
+EOF
+    
+    cat > $out/etc/ssh/sshd_config << 'EOF'
+Port 22
+PermitRootLogin yes
+PasswordAuthentication yes
+PermitEmptyPasswords yes
+PubkeyAuthentication no
+HostKey /etc/ssh/ssh_host_rsa_key
+HostKey /etc/ssh/ssh_host_ed25519_key
+StrictModes no
+EOF
+    
+    echo "✅ Static rootfs directory: $(find $out -type f | wc -l) files"
+  '';
+
   # Minimal kernel
   guardianKernel = pkgs.stdenv.mkDerivation {
     pname = "minimal-tdx-kernel";
@@ -766,13 +833,16 @@ EOF
 
       ESP_SIZE=$((256 * 1024 * 1024))        # 268435456 bytes
       ROOT_SIZE=$((768 * 1024 * 1024))       # 805306368 bytes
-      TOTAL_SIZE=$((ESP_SIZE + ROOT_SIZE))   # 1073741824 bytes
+      GPT_OVERHEAD=$((2048 * 512))           # GPT tables overhead
+      TOTAL_SIZE=$((ESP_SIZE + ROOT_SIZE + GPT_OVERHEAD))   # 1074790400 bytes
       SECTOR_SIZE=512
 
       ESP_START=2048                         # Start at 1MB
       ESP_SECTORS=$((ESP_SIZE / SECTOR_SIZE)) # 524288 sectors
       ROOT_START=$((ESP_START + ESP_SECTORS)) # 526336
-      ROOT_SECTORS=$((ROOT_SIZE / SECTOR_SIZE)) # 1572864 sectors
+      # Leave space for backup GPT table at end
+      TOTAL_SECTORS=$((TOTAL_SIZE / SECTOR_SIZE))
+      ROOT_SECTORS=$(($TOTAL_SECTORS - $ROOT_START - 34)) # 34 sectors for backup GPT
 
       ESP_OFFSET=$((ESP_START * SECTOR_SIZE))   # 1048576 bytes
       ROOT_OFFSET=$((ROOT_START * SECTOR_SIZE)) # 269484032 bytes
@@ -787,50 +857,29 @@ EOF
       sfdisk "$OUTPUT_IMAGE" <<EOF
 label: gpt
 start=$ESP_START, size=$ESP_SECTORS, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="EFI System"
-start=$ROOT_START, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="Linux Root"
+start=$ROOT_START, size=$ROOT_SECTORS, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="Linux Root"
 EOF
      
       echo "Creating FAT32 filesystem for ESP..."
       mkfs.vfat -F 32 -n "ESP" -S $SECTOR_SIZE --offset $ESP_START "$OUTPUT_IMAGE" $ESP_SECTORS
 
-      echo "Creating ext4 filesystem for root..."
-      mkfs.ext4 -E offset=$ROOT_OFFSET -L "ROOT" -F "$OUTPUT_IMAGE"
+      echo "Creating ext4 filesystem for root with static filesystem..."
+      mke2fs -t ext4 -d ${staticRootfsDir} -E offset=$ROOT_OFFSET -L "ROOT" "$OUTPUT_IMAGE" $((ROOT_SECTORS/2))
 
-      echo "Populating ESP with measured boot components..."
+      echo "Populating ESP with EFI stub kernel and measured boot components..."
 
       # Create EFI directory structure using mtools with direct file access
       mmd -i "$OUTPUT_IMAGE@@$ESP_OFFSET" ::/EFI
       mmd -i "$OUTPUT_IMAGE@@$ESP_OFFSET" ::/EFI/BOOT
 
-      # Copy kernel and filesystem  (will be measured into RTMR[1])
+      # Copy kernel with EFI stub as UEFI bootloader (will be measured into RTMR[1])
+      # Kernel now has embedded command line: root=/dev/vda2 console=ttyS0,115200 etc.
       mcopy -i "$OUTPUT_IMAGE@@$ESP_OFFSET" "${guardianKernel}/bzImage" ::/EFI/BOOT/BOOTX64.EFI
+      
+      # Copy initramfs
       mcopy -i "$OUTPUT_IMAGE@@$ESP_OFFSET" "${staticInitramfs}" ::/EFI/BOOT/initrd.img
 
-      # Create startup script (will be measured into RTMR[1])
-      echo "Creating measured startup script..."
-    
-      cat > startup.nsh.tmp <<'EOF'
-@echo off
-echo "TDX Measured Boot Starting..."
-echo "All components measured into RTMR registers"
-\EFI\BOOT\BOOTX64.EFI initrd=\EFI\BOOT\initrd.img root=/dev/vda2 console=ttyS0 console=hvc0 rw tdx_disable_filter
-EOF
-      
-      mcopy -i "$OUTPUT_IMAGE@@$ESP_OFFSET" startup.nsh.tmp ::/startup.nsh
-      rm startup.nsh.tmp
 
-      # Create command line file
-      echo "Creating command line..."
-      cat > cmdline.txt.tmp <<'EOF'
-root=/dev/vda2 console=ttyS0 console=hvc0 rw tdx_disable_filter
-EOF
-
-      echo "cmdline.txt.tmp contents:"
-      cat cmdline.txt.tmp
-      ls -la cmdline.txt.tmp
-      
-      mcopy -i "$OUTPUT_IMAGE@@$ESP_OFFSET" cmdline.txt.tmp ::/EFI/BOOT/cmdline.txt
-      rm cmdline.txt.tmp
 
       # Verify ESP contents
       echo "Verifying ESP contents..."
@@ -844,12 +893,14 @@ EOF
       echo "  ESP:  $ESP_SIZE bytes (offset: $ESP_OFFSET)"
       echo "  Root: $ROOT_SIZE bytes (offset: $ROOT_OFFSET)"
       echo ""
-      echo "Measured components (RTMR[1]):"
-      echo "  ✓ Kernel:     /EFI/BOOT/BOOTX64.EFI"
+      echo "Boot components:"
+      echo "  ✓ EFI Stub:   /EFI/BOOT/BOOTX64.EFI (kernel with embedded cmdline)"
       echo "  ✓ Initramfs:  /EFI/BOOT/initrd.img"
-      echo "  ✓ Startup:    /startup.nsh"
+      echo "  ✓ Root FS:    /dev/vda2 (ext4)"
       echo ""
-      echo "Boot with: ./boot-tdx-measured.sh $OUTPUT_IMAGE"
+      echo "Command line: root=/dev/vda2 console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 debug ignore_loglevel rw"
+      echo ""
+      echo "Boot with: qemu-system-x86_64 -drive file=boot.img,format=raw,if=virtio"
 
       '';
 
