@@ -1,219 +1,11 @@
-# Build with: nix build -f nix/test-vm-fixed.nix --print-build-logs
 { pkgs ? import <nixpkgs> {} }:
 
 with pkgs; let
   inherit (pkgs) applyPatches fetchpatch buildPackages;
   
-  # Kernel version
-  kernelVersion = "6.17";
-  kernelSrc = pkgs.fetchurl {
-    url = "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${kernelVersion}.tar.xz";
-    sha256 = "sha256-m2BxZqHJmdgyYJgSEiL+sICiCjJTl1/N+i3pa6f3V6c=";
+  staticBusybox = pkgs.pkgsStatic.busybox.override {
+    enableStatic = true;
   };
-
-  # Kernel configuration (QEMU TDX optimized)
-  kernelConfig = ''
-    # Architecture basics
-    CONFIG_64BIT=y
-    CONFIG_X86_64=y
-    CONFIG_SMP=y
-    CONFIG_CPU_SUP_INTEL=y
-    CONFIG_X86_LOCAL_APIC=y
-    CONFIG_X86_IO_APIC=y
-    CONFIG_X86_TSC=y
-
-    # RTMR/IMA configuration additions
-    CONFIG_IMA=y
-    CONFIG_IMA_MEASURE_PCR_IDX=2  # Map to RTMR[2] for runtime measurements
-    CONFIG_IMA_TEMPLATE=y         # Enable IMA templates
-    CONFIG_IMA_NG_TEMPLATE=y      # Enable ng template
-    CONFIG_IMA_SIG_TEMPLATE=y     # Enable sig template
-    CONFIG_TCG_TIS=y              # For measurement infrastructure
-    CONFIG_TDX_GUEST=y            # TDX guest support
-    CONFIG_X86_X2APIC=y
-
-    # EFI for TVDF Boot
-    CONFIG_EFI=y
-    CONFIG_EFI_STUB=y
-    CONFIG_EFI_VARS=y
-    CONFIG_EFIVAR_FS=y
-    
-    # EFI stub initrd support - allow kernel to load initramfs via EFI
-    CONFIG_EFI_GENERIC_STUB_INITRD_CMDLINE_LOADER=y
-    
-    # Embedded kernel command line for EFI stub boot with initrd parameter
-    CONFIG_CMDLINE_BOOL=y
-    CONFIG_CMDLINE="root=/dev/vda2 console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 debug ignore_loglevel rw initrd=\\EFI\\BOOT\\initrd.img"
-    CONFIG_CMDLINE_OVERRIDE=y
-    
-    # QEMU virtualization requirements
-    CONFIG_VIRTIO=y
-    CONFIG_VIRTIO_MENU=y
-    CONFIG_VIRTIO_PCI=y
-    CONFIG_VIRTIO_PCI_LEGACY=y
-    CONFIG_VIRTIO_MMIO=y
-    CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
-    CONFIG_VIRTIO_BLK=y
-    CONFIG_VIRTIO_NET=y
-    CONFIG_VIRTIO_CONSOLE=y
-    CONFIG_HW_RANDOM_VIRTIO=y
-    CONFIG_VIRTIO_BALLOON=y
-    CONFIG_VIRTIO_INPUT=y
-    CONFIG_KVM_GUEST=y
-    CONFIG_PARAVIRT=y
-    CONFIG_PARAVIRT_SPINLOCKS=y
-    
-    # QEMU network support
-    CONFIG_NETDEVICES=y
-    CONFIG_NET_CORE=y
-    CONFIG_ETHERNET=y
-    CONFIG_E1000=y
-    CONFIG_E1000E=y
-    CONFIG_PCNET32=y
-
-    # Platform support (QEMU enhanced)
-    CONFIG_ACPI=y
-    CONFIG_ACPI_PROCESSOR=y
-    CONFIG_PCI=y
-    CONFIG_PCI_MSI=y
-    CONFIG_SERIAL_8250=y
-    CONFIG_SERIAL_8250_CONSOLE=y
-    
-    # Crypto subsystem (required for TDX attestation)
-    CONFIG_CRYPTO=y
-    CONFIG_CRYPTO_MANAGER=y
-    CONFIG_CRYPTO_AEAD=y
-    CONFIG_CRYPTO_GCM=y
-    CONFIG_CRYPTO_GHASH=y
-    CONFIG_CRYPTO_SHA256=y
-    CONFIG_CRYPTO_SHA512=y
-    CONFIG_CRYPTO_RSA=y
-    CONFIG_ASYMMETRIC_KEY_TYPE=y
-    CONFIG_ASYMMETRIC_PUBLIC_KEY_SUBTYPE=y
-    CONFIG_X509_CERTIFICATE_PARSER=y
-    CONFIG_PKCS7_MESSAGE_PARSER=y
-
-    # TSM (Trusted Security Module) support for TDX - CRITICAL for RTMR readings
-    CONFIG_TSM_REPORTS=y          # Enable TSM report interface
-    CONFIG_CONFIGFS_FS=y          # Enable configfs filesystem for TSM
-    
-    # Additional TSM and measurement support
-    CONFIG_SYSFS=y                # Required for /sys/kernel/config/tsm
-    CONFIG_TMPFS=y                # Required for configfs mount
-    CONFIG_PROC_FS=y              # Required for proc filesystem
-
-    # Basic security
-    CONFIG_SECURITY=y
-
-    # Networking
-    CONFIG_NET=y
-    CONFIG_INET=y
-    CONFIG_PACKET=y
-    CONFIG_UNIX=y
-
-    # Essential filesystems
-    CONFIG_BINFMT_ELF=y
-    CONFIG_ELF_CORE=y
-    CONFIG_MMU=y
-    CONFIG_PROC_FS=y
-    CONFIG_SYSFS=y
-    CONFIG_DEVTMPFS=y
-    CONFIG_DEVTMPFS_MOUNT=y
-    CONFIG_TMPFS=y
-    CONFIG_BLK_DEV_INITRD=y
-    CONFIG_RD_GZIP=y
-    CONFIG_EXT4_FS=y
-    CONFIG_MISC_FILESYSTEMS=y
-    CONFIG_DEVPTS_FS=y
-
-    # TTY support (required for console)
-    CONFIG_TTY=y
-    CONFIG_VT=y
-    CONFIG_VT_CONSOLE=y
-
-    # Build configuration
-    CONFIG_BUILD_SALT=""
-    CONFIG_LOCALVERSION=""
-    CONFIG_LOCALVERSION_AUTO=n
-    CONFIG_STRIP_ASM_SYMS=y
-
-  '';
-  
-  myBusybox = pkgs.pkgsStatic.busybox.override {
-  enableStatic = true;
-  enableMinimal = true;
-  extraConfig = ''
-    # Mandatory shell configuration
-    CONFIG_SH_IS_ASH y
-    CONFIG_ASH y
-    CONFIG_ASH_OPTIMIZE_FOR_SIZE y
-    
-    # Essential shell features
-    CONFIG_FEATURE_SH_MATH y
-    CONFIG_FEATURE_FANCY_ECHO y
-    
-    # Init system
-    CONFIG_INIT y
-    CONFIG_FEATURE_USE_INITTAB n
-    CONFIG_FEATURE_INIT_SYSLOG n
-    
-    # Core applets only
-    CONFIG_LS y
-    CONFIG_CP y
-    CONFIG_MV y
-    CONFIG_RM y
-    CONFIG_MKDIR y
-    CONFIG_CHMOD y
-    CONFIG_MOUNT y
-    CONFIG_UMOUNT y
-    CONFIG_KILL y
-    CONFIG_SLEEP y
-    CONFIG_CAT y
-    CONFIG_ECHO y
-    CONFIG_TRUE y
-    CONFIG_FALSE y
-    CONFIG_TEST y
-    CONFIG_PRINTF y
-    CONFIG_PS y
-    CONFIG_DMESG y
-    CONFIG_SYNC y
-    CONFIG_REBOOT y
-    CONFIG_HALT y
-    CONFIG_DIRNAME y
-    CONFIG_IP y
-    CONFIG_FEATURE_IP_ADDRESS y
-    CONFIG_FEATURE_IP_LINK y
-    CONFIG_FEATURE_IP_ROUTE y
-    CONFIG_IFCONFIG y
-    CONFIG_FEATURE_IFCONFIG_STATUS y
-    CONFIG_ROUTE y
-    CONFIG_NETSTAT y
-    CONFIG_PING y
-    CONFIG_GREP y
-    CONFIG_HEAD y
-    CONFIG_TAIL y
-    CONFIG_WC y
-    CONFIG_SORT y
-    CONFIG_UNIQ y
-    CONFIG_CUT y
-    CONFIG_TR y
-    CONFIG_SED y
-    CONFIG_FIND y
-    CONFIG_XARGS y
-    CONFIG_TEE y
-    
-    # Size optimizations
-    CONFIG_INSTALL_NO_USR y
-    CONFIG_FEATURE_PREFER_APPLETS y
-    CONFIG_FEATURE_VERBOSE_USAGE n
-    CONFIG_FEATURE_COMPRESS_USAGE n
-    CONFIG_UNICODE_SUPPORT n
-    CONFIG_LOCALE_SUPPORT n
-    CONFIG_FEATURE_EDITING n
-    CONFIG_FEATURE_TAB_COMPLETION n
-    CONFIG_FEATURE_COMMAND_HISTORY n
-  '';
-};
 
   staticZlib = pkgs.pkgsStatic.stdenv.mkDerivation rec {
     pname = "zlib-static";
@@ -478,7 +270,7 @@ with pkgs; let
     
     # Copy all binaries
     cp init rootfs/init
-    cp ${myBusybox}/bin/busybox rootfs/bin/busybox
+    cp ${staticBusybox}/bin/busybox rootfs/bin/busybox
     cp ${staticOpenSSH}/bin/ssh-keygen rootfs/bin/ssh-keygen
     cp ${staticOpenSSH}/bin/ssh-agent rootfs/bin/ssh-agent  
     cp ${staticOpenSSH}/sbin/sshd rootfs/sbin/sshd
@@ -541,7 +333,7 @@ EOF
     
     # Copy all binaries
     cp init $out/init
-    cp ${myBusybox}/bin/busybox $out/bin/busybox
+    cp ${staticBusybox}/bin/busybox $out/bin/busybox
     cp ${staticOpenSSH}/bin/ssh-keygen $out/bin/ssh-keygen
     cp ${staticOpenSSH}/bin/ssh-agent $out/bin/ssh-agent  
     cp ${staticOpenSSH}/sbin/sshd $out/sbin/sshd
@@ -587,84 +379,91 @@ EOF
     echo "✅ Static rootfs directory: $(find $out -type f | wc -l) files"
   '';
 
-  # Minimal kernel
-  guardianKernel = pkgs.stdenv.mkDerivation {
-    pname = "minimal-tdx-kernel";
-    version = kernelVersion;
-    src = kernelSrc;
+  # Minimal kernel with modules disabled - using manual-config.nix directly
+  guardianKernel = let
+    version = "6.17";
+    modDirVersion = "6.17.0-custom";
     
-    nativeBuildInputs = with pkgs; [
-      bc bison flex gmp libmpc mpfr perl python3
-      rsync gnutar gzip bzip2 xz cpio elfutils
-      ncurses pkg-config pahole
-    ];
+    src = pkgs.fetchurl {
+      url = "mirror://kernel/linux/kernel/v6.x/linux-${version}.tar.xz";
+      sha256 = "sha256-m2BxZqHJmdgyYJgSEiL+sICiCjJTl1/N+i3pa6f3V6c=";
+    };
     
-    preConfigure = ''
-      export REAL_OUT="$out"
-      unset out
-      export out=""
-      
-      export TMPDIR="$(mktemp -d)"
-      export HOME="$TMPDIR"
-      export XDG_CONFIG_HOME="$TMPDIR/.config"
-      
-      unset nixpkgs
-      export NIX_CFLAGS_COMPILE=""
-      export NIX_LDFLAGS=""
-      export NIX_CFLAGS_COMPILE_BEFORE=""
-      export NIX_LDFLAGS_BEFORE=""
-      
-      export KBUILD_BUILD_HOST="localhost"
-      export KBUILD_BUILD_USER="nixbld"  
-      export KBUILD_BUILD_TIMESTAMP="1980-01-01T00:00:00"
-      export SOURCE_DATE_EPOCH="315532800"
-      
-      export INSTALL_MOD_PATH="/lib/modules"
-      export MODLIB="/lib/modules/${kernelVersion}"
-      export INSTALL_MOD_STRIP="1"
-      
-      export LC_ALL=C
-      export TZ=UTC
-      
-      cat > .config << 'EOF'
-${kernelConfig}
-EOF
-      
-      make olddefconfig ARCH=x86_64
-    '';
-    
-    buildPhase = ''
-      make -j$(nproc) \
-        ARCH=x86_64 \
-        CROSS_COMPILE="" \
-        HOSTCC=gcc \
-        HOSTCXX=g++ \
-        CC=gcc \
-        LD=ld \
-        AR=ar \
-        NM=nm \
-        STRIP=strip \
-        OBJCOPY=objcopy \
-        OBJDUMP=objdump \
-        READELF=readelf \
-        MODLIB="/lib/modules/${kernelVersion}" \
-        INSTALL_MOD_PATH="/lib/modules" \
-        KBUILD_BUILD_HOST="localhost" \
-        KBUILD_BUILD_USER="nixbld" \
-        KBUILD_BUILD_TIMESTAMP="1980-01-01T00:00:00" \
-        SOURCE_DATE_EPOCH="315532800" \
-        bzImage
-    '';
+    kernelConfig = (buildLinux rec {
+      inherit version modDirVersion src;
 
-    installPhase = ''
-      export out="$REAL_OUT"
-      
-      mkdir -p $out
-      cp arch/x86/boot/bzImage $out/bzImage
-      
-      echo "✅ Source-built kernel: $(numfmt --to=iec $(wc -c < $out/bzImage))"
-    '';
-  };
+      defconfig = "allnoconfig";
+      enableCommonConfig = false;
+
+      structuredExtraConfig = with lib.kernel; {
+        # INTEL_TDX_GUEST Dependencies
+        "64BIT" = yes;
+        X86_64 = yes;
+        CPU_SUP_INTEL = yes;
+        X86_X2APIC = yes;
+
+        HYPERVISOR_GUEST = yes;
+        KVM_GUEST = yes;
+        PARAVIRT = yes;
+
+        ACPI = yes;
+        EFI = yes;
+        EFI_STUB = yes;
+
+        INTEL_TDX_GUEST = yes;
+
+        # Compiled Kernel Command Line 
+        CMDLINE_BOOL = yes;
+        CMDLINE = lib.kernel.freeform "root=/dev/vda2 console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 debug ignore_loglevel rw initrd=\\EFI\\BOOT\\initrd.img";
+       
+        MMU = yes;
+        PCI = yes;
+        NET = yes;
+        NETDEVICES = yes;
+        
+        VIRTIO_MENU = yes;
+        VIRTIO_PCI = yes;
+        VIRTIO_BLK = yes;
+        VIRTIO_NET = yes;
+        VIRTIO_CONSOLE = yes;
+
+        BLK_DEV = yes;
+        BLK_DEV_LOOP = yes;
+        BLK_DEV_RAM = yes;
+
+        BINFMT_ELF = yes;           # Execute ELF binaries
+        BINFMT_SCRIPT = yes;        # Execute shell scripts
+
+        # Console/TTY support (for proper init)
+        SERIAL_8250 = yes;          # Serial console support
+        SERIAL_8250_CONSOLE = yes;  # Console on serial port
+       
+        # Enable Critical Filesystems
+        EXT4_FS = yes;
+        VFAT_FS = yes;
+
+        # Build configuration
+        BUILD_SALT = lib.kernel.freeform "";
+        LOCALVERSION = lib.kernel.freeform "-custom";
+        LOCALVERSION_AUTO = no;
+        STRIP_ASM_SYMS = yes;
+      };
+    }).passthru.configfile;
+  in
+    # This mess is to override the CONFIG_MODULES=y in generic.nix while still enabling the structuredExtraConfig
+    (pkgs.callPackage ../nixpkgs/pkgs/os-specific/linux/kernel/manual-config.nix {}) {
+      inherit version modDirVersion src;
+    
+      configfile = kernelConfig;
+    
+      # Override the forced config to disable modules
+      config = {
+        CONFIG_MODULES = "n";
+        CONFIG_FW_LOADER = "y"; 
+        CONFIG_RUST = "n";
+      };
+    };
+
 
   edk2-tdx = 
   let
