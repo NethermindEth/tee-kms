@@ -210,20 +210,16 @@ with pkgs; let
 
     int main() {
         printf("🚀 TDX Static Userspace starting...\n");
-        
-        // Mount essential filesystems
+         
+        // Mount essential filesystems (/dev is mounted by kernel)
         mount("proc", "/proc", "proc", 0, NULL);
         mount("sysfs", "/sys", "sysfs", 0, NULL);
-        mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
         mount("tmpfs", "/tmp", "tmpfs", 0, NULL);
         mount("tmpfs", "/run", "tmpfs", 0, NULL);
         mount("tmpfs", "/var", "tmpfs", 0, NULL);
-        
+         
         // Create required directories
-        system("/bin/mkdir -p /workspace /var/run /var/empty /etc/ssh");
-        
-        // Mount workspace drive
-        mount("/dev/vda", "/workspace", "ext4", 0, NULL);
+        system("/bin/mkdir -p /var/run /var/empty /etc/ssh");
         
         // Generate SSH host keys and start daemon
         printf("🔑 Setting up SSH...\n");
@@ -257,19 +253,25 @@ with pkgs; let
     }
   '';
 
+  # Static init program compilation using nixpkgs patterns
+  compiledInit = pkgs.runCommand "static-init" {
+    nativeBuildInputs = [ pkgs.pkgsStatic.stdenv.cc ];
+  } ''
+    mkdir -p $out/bin
+    cp ${initProgram} init.c
+    $CC -static -O2 -s init.c -o $out/bin/init
+  '';
+
   # Consolidated initramfs with embedded init (replaces compiledInit + minimalFilesystem)
   staticInitramfs = pkgs.runCommand "static-initramfs" {
-    nativeBuildInputs = [ pkgs.pkgsStatic.stdenv.cc pkgs.cpio pkgs.gzip ];
+    nativeBuildInputs = [ pkgs.cpio pkgs.gzip ];
   } ''
-    # Copy and compile init source
-    cp ${initProgram} init.c
-    $CC -Os -s init.c -o init
     
     # Create minimal rootfs structure  
-    mkdir -p rootfs/{bin,sbin,usr/libexec,etc/ssh,etc/ssl/certs,proc,sys,dev,tmp,run,var,workspace}
+    mkdir -p rootfs/{bin,sbin,usr/libexec,etc/ssh,etc/ssl/certs,proc,sys,dev,tmp,run,var}
     
     # Copy all binaries
-    cp init rootfs/init
+    cp ${compiledInit}/bin/init rootfs/init
     cp ${staticBusybox}/bin/busybox rootfs/bin/busybox
     cp ${staticOpenSSH}/bin/ssh-keygen rootfs/bin/ssh-keygen
     cp ${staticOpenSSH}/bin/ssh-agent rootfs/bin/ssh-agent  
@@ -322,17 +324,12 @@ EOF
 
   # Static root filesystem directory (same as staticInitramfs but as directory for disk image)
   staticRootfsDir = pkgs.runCommand "static-rootfs-dir" {
-    nativeBuildInputs = [ pkgs.pkgsStatic.stdenv.cc ];
   } ''
-    # Copy and compile init source
-    cp ${initProgram} init.c
-    $CC -Os -s init.c -o init
-    
     # Create minimal rootfs structure  
-    mkdir -p $out/{bin,sbin,usr/libexec,etc/ssh,etc/ssl/certs,proc,sys,dev,tmp,run,var,workspace}
+    mkdir -p $out/{bin,sbin,usr/libexec,etc/ssh,etc/ssl/certs,proc,sys,dev,tmp,run,var}
     
     # Copy all binaries
-    cp init $out/init
+    cp ${compiledInit}/bin/init $out/init
     cp ${staticBusybox}/bin/busybox $out/bin/busybox
     cp ${staticOpenSSH}/bin/ssh-keygen $out/bin/ssh-keygen
     cp ${staticOpenSSH}/bin/ssh-agent $out/bin/ssh-agent  
@@ -414,10 +411,11 @@ EOF
 
         # Compiled Kernel Command Line 
         CMDLINE_BOOL = yes;
-        CMDLINE = lib.kernel.freeform "root=/dev/vda2 console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 debug ignore_loglevel rw initrd=\\EFI\\BOOT\\initrd.img";
+        CMDLINE = lib.kernel.freeform "root=/dev/vda2 init=/init console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 debug ignore_loglevel rw";
        
         MMU = yes;
         PCI = yes;
+        PCI_MSI = yes;
         NET = yes;
         NETDEVICES = yes;
         
@@ -427,14 +425,24 @@ EOF
         VIRTIO_NET = yes;
         VIRTIO_CONSOLE = yes;
 
+        BLOCK = yes;
         BLK_DEV = yes;
         BLK_DEV_LOOP = yes;
         BLK_DEV_RAM = yes;
+
+        # Enable Pseudo-filesystems
+        DEVTMPFS = yes;
+        DEVTMPFS_MOUNT = yes;
+        TMPFS = yes;
+        PROC_FS = yes;
+        SYSFS = yes;
 
         BINFMT_ELF = yes;           # Execute ELF binaries
         BINFMT_SCRIPT = yes;        # Execute shell scripts
 
         # Console/TTY support (for proper init)
+        PRINTK = yes;
+        TTY = yes;
         SERIAL_8250 = yes;          # Serial console support
         SERIAL_8250_CONSOLE = yes;  # Console on serial port
        
