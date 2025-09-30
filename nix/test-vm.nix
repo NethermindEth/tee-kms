@@ -451,7 +451,7 @@ EOF
     }).passthru.configfile;
   in
     # This mess is to override the CONFIG_MODULES=y in generic.nix while still enabling the structuredExtraConfig
-    (pkgs.callPackage ../nixpkgs/pkgs/os-specific/linux/kernel/manual-config.nix {}) {
+    (pkgs.callPackage "${pkgs.path}/pkgs/os-specific/linux/kernel/manual-config.nix" {}) {
       inherit version modDirVersion src;
     
       configfile = kernelConfig;
