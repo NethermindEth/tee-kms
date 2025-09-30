@@ -409,6 +409,9 @@ EOF
 
         INTEL_TDX_GUEST = yes;
 
+        VIRT_DRIVERS = yes;
+        TDX_GUEST_DRIVER = yes;
+
         # Compiled Kernel Command Line 
         CMDLINE_BOOL = yes;
         CMDLINE = lib.kernel.freeform "root=/dev/vda2 init=/init console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 debug ignore_loglevel rw";
