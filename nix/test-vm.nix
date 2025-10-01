@@ -3,6 +3,9 @@
 with pkgs; let
   inherit (pkgs) applyPatches fetchpatch buildPackages;
   
+  toolsDir = ../vm-tools;
+  hasTools = builtins.pathExists toolsDir;
+  
   # Enable ukify in systemd for proper UKI creation
   systemdWithUkify = pkgs.systemd.override { 
     withUkify = true;
@@ -48,16 +51,7 @@ with pkgs; let
     '';
     
     configurePhase = ''
-      # Configure OpenSSL with root prefix to avoid /nix/store in ENGINESDIR
-      ./config \
-        --prefix=/ \
-        --libdir=lib \
-        --openssldir=/ssl \
-        no-shared \
-        no-tests \
-        no-comp \
-        no-engine \
-        -Os
+      ./config --prefix=/ --libdir=lib --openssldir=/ssl no-shared no-tests no-comp no-engine -Os
     '';
     
     buildPhase = ''
@@ -224,7 +218,18 @@ with pkgs; let
         mount("tmpfs", "/var", "tmpfs", 0, NULL);
          
         // Create required directories
-        system("/bin/mkdir -p /var/run /var/empty /etc/ssh");
+        system("/bin/mkdir -p /var/run /var/empty /etc/ssh /tools");
+        
+        // Mount tools disk if available
+        if (system("test -e /dev/vdb") == 0) {
+            printf("🔧 Mounting tools disk...\n");
+            if (mount("/dev/vdb", "/tools", "ext4", 0, NULL) == 0) {
+                printf("✅ Tools disk mounted at /tools\n");
+                system("export PATH=$PATH:/tools/bin");
+            } else {
+                printf("⚠️  Failed to mount tools disk\n");
+            }
+        }
         
         // Generate SSH host keys and start daemon
         printf("🔑 Setting up SSH...\n");
@@ -436,6 +441,13 @@ EOF
         LOCALVERSION = lib.kernel.freeform "-custom";
         LOCALVERSION_AUTO = no;
         STRIP_ASM_SYMS = yes;
+
+        # Development & Testing Configs
+        NAMESPACES = yes;  # Namespaces needed by nix bundles
+        UTS_NS = yes;
+        PID_NS = yes;
+        NET_NS = yes;
+        USER_NS = yes;
       };
     }).passthru.configfile;
   in
@@ -608,7 +620,7 @@ EOF
   };
   tdx-boot-image = stdenv.mkDerivation {
     name = "tdx-boot-image";
-    src = ./.;  # Add source
+    src = ./.;
 
     buildInputs = [
       mtools 
@@ -617,17 +629,15 @@ EOF
     ];
     
     buildPhase = ''
-
-      DISK_SIZE=$((32 * 1024 * 1024))         # 32MB
+      DISK_SIZE=$((32 * 1024 * 1024))
       SECTOR_SIZE=512
       
-      # GPT uses 1MB at start (LBA 0-2047) + 1MB at end for backup
-      GPT_START=2048                          # Start partition at 1MB
-      TOTAL_SECTORS=$((DISK_SIZE / SECTOR_SIZE))      # 65536 sectors
-      GPT_END_RESERVED=34                     # Sectors reserved for backup GPT
-      USABLE_END=$((TOTAL_SECTORS - GPT_END_RESERVED - 1))  # Last usable sector
+      GPT_START=2048
+      TOTAL_SECTORS=$((DISK_SIZE / SECTOR_SIZE))
+      GPT_END_RESERVED=34
+      USABLE_END=$((TOTAL_SECTORS - GPT_END_RESERVED - 1))
       
-      PART_SECTORS=$((USABLE_END - GPT_START + 1))  # Actual partition size
+      PART_SECTORS=$((USABLE_END - GPT_START + 1))
       
       OUTPUT_IMAGE="boot.img"
       
@@ -647,14 +657,11 @@ EOF
       
       echo "Populating ESP with UKI..."
       
-      # Create EFI directory structure
       mmd -i "$OUTPUT_IMAGE@@$ESP_OFFSET" ::/EFI
       mmd -i "$OUTPUT_IMAGE@@$ESP_OFFSET" ::/EFI/BOOT
       
-      # Copy unified kernel image - everything measured into RTMR[1] atomically
       mcopy -i "$OUTPUT_IMAGE@@$ESP_OFFSET" "${unifiedKernelImage}/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
       
-      # Verify
       echo "Verifying ESP contents..."
       mdir -i "$OUTPUT_IMAGE@@$ESP_OFFSET" ::/EFI/BOOT/
       
@@ -667,7 +674,6 @@ EOF
       echo "  • Initramfs is permanent root filesystem (RAM-only)"
       echo ""
       echo "Boot: OVMF → UKI → Extract initramfs → /init"
-
       '';
 
       installPhase = ''
@@ -675,6 +681,74 @@ EOF
         cp boot.img $out/boot.img
         echo "✅ Final image: $(numfmt --to=iec $(wc -c < $out/boot.img))"
       '';
+  };
+
+  toolsDiskImage = stdenv.mkDerivation {
+      name = "tools-disk-image";
+      src = if hasTools then toolsDir else ./.;
+
+      buildInputs = [ 
+        mtools 
+        util-linuxMinimal
+        dosfstools
+        e2fsprogs
+      ];
+      
+      buildPhase = ''
+        mkdir -p tools/bin
+        
+        ${if hasTools then ''
+          echo "📦 Found vm-tools directory, copying bundles..."
+          cp -rL ${toolsDir}/* tools/bin/ || true
+          chmod -R +x tools/bin/* 2>/dev/null || true
+          
+          echo "✅ Bundled tools:"
+          ls -lh tools/bin/
+        '' else ''
+          echo "⚠️  No vm-tools/ directory found."
+          echo ""
+          echo "To add development tools to your VM:"
+          echo "  1. mkdir vm-tools"
+          echo "  2. nix bundle nixpkgs#cargo -o vm-tools/cargo"
+          echo "  3. nix bundle nixpkgs#rustc -o vm-tools/rustc"
+          echo "  4. nix bundle nixpkgs#rust-analyzer -o vm-tools/rust-analyzer"
+          echo "  5. Rebuild: nix build -f nix/test-vm.nix"
+          echo ""
+          echo "Creating empty tools disk..."
+        ''}
+      
+      echo ""
+      echo "🔧 Creating tools disk image..."
+      
+      DISK_SIZE=$((1024 * 1024 * 1024))  # 1 GB
+      SECTOR_SIZE=512
+      
+      GPT_START=2048
+      TOTAL_SECTORS=$((DISK_SIZE / SECTOR_SIZE))
+      GPT_END_RESERVED=34
+      USABLE_END=$((TOTAL_SECTORS - GPT_END_RESERVED - 1))
+      
+      PART_SECTORS=$((USABLE_END - GPT_START + 1))
+      
+      OUTPUT_IMAGE="tools.img"
+      
+      dd if=/dev/zero of="$OUTPUT_IMAGE" bs=1M count=$(($DISK_SIZE / 1024 / 1024)) status=progress
+      
+      sfdisk "$OUTPUT_IMAGE" <<EOF
+label: gpt
+start=$GPT_START, size=$PART_SECTORS, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="TOOLS"
+EOF
+      
+      mkfs.ext4 -L "TOOLS" -d tools -E offset=$((GPT_START * SECTOR_SIZE)) "$OUTPUT_IMAGE" $(($PART_SECTORS * SECTOR_SIZE / 1024))k
+      
+      echo "✅ Tools disk image: $(numfmt --to=iec $(wc -c < $OUTPUT_IMAGE))"
+    '';
+
+    installPhase = ''
+      mkdir -p $out
+      cp tools.img $out/tools.img
+      echo "✅ Final tools image: $(numfmt --to=iec $(wc -c < $out/tools.img))"
+    '';
   };
 
   vm_launch_script = stdenv.mkDerivation {
@@ -718,6 +792,9 @@ in pkgs.stdenv.mkDerivation {
     cp ${edk2-tdx}/share/edk2-tdx/debug/OVMF.fd $out/OVMF_DEBUG.fd
     cp ${tdx-boot-image}/boot.img $out/boot.img
     
+    ${lib.optionalString hasTools ''
+      cp ${toolsDiskImage}/tools.img $out/tools.img
+    ''}
     
     echo ""
     echo "🎉 TDX VM ARTIFACTS 🎉"
@@ -726,12 +803,23 @@ in pkgs.stdenv.mkDerivation {
     echo "📦 rootfs.img: $(numfmt --to=iec $(wc -c < $out/rootfs.img))"
     echo "📦 OVMF_DEBUG.fd: $(numfmt --to=iec $(wc -c < $out/OVMF_DEBUG.fd))"
     echo "📦 boot.img: $(numfmt --to=iec $(wc -c < $out/boot.img))"
+    
+    ${lib.optionalString hasTools ''
+      echo "📦 tools.img: $(numfmt --to=iec $(wc -c < $out/tools.img))"
+    ''}
+    
     echo ""
     echo "📁 Structure:"
     echo "   ├── bzImage          (kernel)"
     echo "   ├── rootfs.img       (initramfs)"
     echo "   ├── OVMF_DEBUG.fd    (TDX firmware)"
     echo "   └── boot.img         (GPT disk with UKI)"
+    
+    ${lib.optionalString hasTools ''
+      echo "   └── tools.img        (Development tools: cargo, rustc, rust-analyzer)"
+      echo ""
+      echo "🚀 Mount tools.img as second virtio disk: -drive file=result/tools.img,format=raw,if=virtio"
+    ''}
     echo ""
     
     runHook postInstall

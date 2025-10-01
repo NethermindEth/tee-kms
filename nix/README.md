@@ -117,3 +117,44 @@ nix build nix/v0.1.0-snp.nix --keep-failed --rebuild
 # Check for non-deterministic elements
 diffoscope /nix/store/...-linux-6.15.4/ /nix/store/...-linux-6.15.4.check/
 ```
+
+
+
+## Development Tools in VM
+
+The test VM can include development tools (cargo, rustc, rust-analyzer) via Nix bundles. These are self-contained executables that work without `/nix/store`.
+
+### Setup (One-time)
+
+```bash
+# Create vm-tools directory
+mkdir vm-tools
+
+# Bundle development tools
+nix bundle nixpkgs#cargo -o vm-tools/cargo
+nix bundle nixpkgs#rustc -o vm-tools/rustc
+nix bundle nixpkgs#gcc -o vm-tools/gcc
+nix bundle nixpkgs#stress-ng -o vm-tools/stress-ng
+```
+
+### Build VM with Tools
+
+```bash
+# Build test VM (will include tools from vm-tools/ if present)
+nix build -f nix/test-vm.nix --print-build-logs
+
+```
+
+### Inside the VM
+
+Tools are automatically mounted at `/tools/bin`:
+
+```bash
+# SSH into VM
+guardian ssh
+
+# Use tools
+cargo --version
+```
+
+
