@@ -6,12 +6,17 @@ COMMAND=${1:-verify}
 case "$COMMAND" in
 "uefi-image")
   BOOT_IMG=${2:-result/boot.img}
+  TOOLS_IMG=${3:-result/tools.img}
   TMP_IMG="/tmp/$(basename $BOOT_IMG)"
+  TMP_TOOLS="/tmp/$(basename $TOOLS_IMG)"
   echo "🖥️ Booting UEFI image: $BOOT_IMG"
   echo "📁 Copying to temporary location: $TMP_IMG"
+  echo "📁 Copying tools image: $TOOLS_IMG"
   cp "$BOOT_IMG" "$TMP_IMG"
+  [ -f "$TOOLS_IMG" ] && cp "$TOOLS_IMG" "$TMP_TOOLS"
   chmod +rwx "$TMP_IMG"
-  qemu-system-x86_64 -accel kvm -cpu host -bios result/OVMF_DEBUG.fd -m 4G -smp 2 -drive "file=$TMP_IMG,format=raw,if=virtio" -serial stdio -display none
+  [ -f "$TMP_TOOLS" ] && chmod +rwx "$TMP_TOOLS"
+  qemu-system-x86_64 -accel kvm -cpu host -bios result/OVMF_DEBUG.fd -m 8G -smp 4 -drive "file=$TMP_IMG,format=raw,if=virtio" $(if [ -f "$TMP_TOOLS" ]; then echo "-drive file=$TMP_TOOLS,format=raw,if=virtio"; fi)
   ;;
 "verify")
   SYMLINK=${2:-result}

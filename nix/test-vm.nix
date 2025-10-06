@@ -3,9 +3,6 @@
 with pkgs; let
   inherit (pkgs) applyPatches fetchpatch buildPackages;
   
-  toolsDir = ../vm-tools;
-  hasTools = builtins.pathExists toolsDir;
-  
   # Enable ukify in systemd for proper UKI creation
   systemdWithUkify = pkgs.systemd.override { 
     withUkify = true;
@@ -210,9 +207,10 @@ with pkgs; let
     int main() {
         printf("🚀 TDX Static Userspace starting...\n");
          
-        // Mount essential filesystems (/dev is mounted by kernel)
+        // Mount essential filesystems
         mount("proc", "/proc", "proc", 0, NULL);
         mount("sysfs", "/sys", "sysfs", 0, NULL);
+        mount("dev", "/dev", "devtmpfs", 0, NULL);
         mount("tmpfs", "/tmp", "tmpfs", 0, NULL);
         mount("tmpfs", "/run", "tmpfs", 0, NULL);
         mount("tmpfs", "/var", "tmpfs", 0, NULL);
@@ -418,7 +416,6 @@ EOF
 
         # Enable Pseudo-filesystems
         DEVTMPFS = yes;
-        DEVTMPFS_MOUNT = yes;
         TMPFS = yes;
         PROC_FS = yes;
         SYSFS = yes;
@@ -436,6 +433,26 @@ EOF
         EXT4_FS = yes;
         VFAT_FS = yes;
 
+        # Multicore & Optimizations
+        SMP = yes;
+        NR_CPUS = lib.kernel.freeform "64";  # Limit to 64 CPUs
+        SCHED_MC = yes;
+        SCHED_SMT = yes;
+        SCHED_CORE = yes;
+        
+        QUEUED_SPINLOCKS = yes;
+        QUEUED_RWLOCKS = yes;
+        TREE_RCU = yes;  # RCU for better SMP scalability
+
+        IRQ_TIME_ACCOUNTING = yes;
+        PREEMPT = yes;
+        HZ_1000 = yes;
+        NO_HZ_IDLE = yes;
+        NUMA = yes;
+
+        TRANSPARENT_HUGEPAGE = yes;
+        COMPACTION = yes;
+        
         # Build configuration
         BUILD_SALT = lib.kernel.freeform "";
         LOCALVERSION = lib.kernel.freeform "-custom";
@@ -448,6 +465,7 @@ EOF
         PID_NS = yes;
         NET_NS = yes;
         USER_NS = yes;
+        PERF_EVENTS = yes;
       };
     }).passthru.configfile;
   in
@@ -620,8 +638,7 @@ EOF
   };
   tdx-boot-image = stdenv.mkDerivation {
     name = "tdx-boot-image";
-    src = ./.;
-
+    dontUnpack = true;
     buildInputs = [
       mtools 
       util-linuxMinimal
@@ -684,62 +701,46 @@ EOF
   };
 
   toolsDiskImage = stdenv.mkDerivation {
-      name = "tools-disk-image";
-      src = if hasTools then toolsDir else ./.;
-
-      buildInputs = [ 
-        mtools 
-        util-linuxMinimal
-        dosfstools
-        e2fsprogs
-      ];
+    name = "tools-disk-image";
+    
+    # vm-tools directory contains dereferenced binaries (not symlinks)
+    # Created by: ./dereference-bundles.sh
+    src = ../vm-tools;
+    
+    nativeBuildInputs = [ e2fsprogs ];
+    
+    dontUnpack = true;
+    
+    buildPhase = ''
+      mkdir -p tools/bin
       
-      buildPhase = ''
-        mkdir -p tools/bin
-        
-        ${if hasTools then ''
-          echo "📦 Found vm-tools directory, copying bundles..."
-          cp -rL ${toolsDir}/* tools/bin/ || true
-          chmod -R +x tools/bin/* 2>/dev/null || true
-          
-          echo "✅ Bundled tools:"
-          ls -lh tools/bin/
-        '' else ''
-          echo "⚠️  No vm-tools/ directory found."
-          echo ""
-          echo "To add development tools to your VM:"
-          echo "  1. mkdir vm-tools"
-          echo "  2. nix bundle nixpkgs#cargo -o vm-tools/cargo"
-          echo "  3. nix bundle nixpkgs#rustc -o vm-tools/rustc"
-          echo "  4. nix bundle nixpkgs#rust-analyzer -o vm-tools/rust-analyzer"
-          echo "  5. Rebuild: nix build -f nix/test-vm.nix"
-          echo ""
-          echo "Creating empty tools disk..."
-        ''}
+      echo "📦 Copying pre-bundled tools from vm-tools/"
+      
+      # Copy all executables from vm-tools/
+      for tool in $src/*; do
+        if [ -f "$tool" ]; then
+          basename=$(basename "$tool")
+          # Skip README files
+          if [[ ! "$basename" =~ \.(md|txt|rst)$ ]]; then
+            echo "  Copying $basename..."
+            cp -v "$tool" tools/bin/"$basename"
+            chmod +x tools/bin/"$basename"
+            echo "  ✅ $basename: $(numfmt --to=iec $(stat -c%s tools/bin/$basename))"
+          fi
+        fi
+      done
       
       echo ""
+      echo "✅ Bundled tools ready:"
+      ls -lh tools/bin/
+      echo ""
+      
       echo "🔧 Creating tools disk image..."
-      
-      DISK_SIZE=$((1024 * 1024 * 1024))  # 1 GB
-      SECTOR_SIZE=512
-      
-      GPT_START=2048
-      TOTAL_SECTORS=$((DISK_SIZE / SECTOR_SIZE))
-      GPT_END_RESERVED=34
-      USABLE_END=$((TOTAL_SECTORS - GPT_END_RESERVED - 1))
-      
-      PART_SECTORS=$((USABLE_END - GPT_START + 1))
-      
+      DISK_SIZE=$((2 * 1024 * 1024 * 1024))  # 2 GB for bundles
       OUTPUT_IMAGE="tools.img"
       
       dd if=/dev/zero of="$OUTPUT_IMAGE" bs=1M count=$(($DISK_SIZE / 1024 / 1024)) status=progress
-      
-      sfdisk "$OUTPUT_IMAGE" <<EOF
-label: gpt
-start=$GPT_START, size=$PART_SECTORS, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="TOOLS"
-EOF
-      
-      mkfs.ext4 -L "TOOLS" -d tools -E offset=$((GPT_START * SECTOR_SIZE)) "$OUTPUT_IMAGE" $(($PART_SECTORS * SECTOR_SIZE / 1024))k
+      mkfs.ext4 -L "TOOLS" -d tools "$OUTPUT_IMAGE"
       
       echo "✅ Tools disk image: $(numfmt --to=iec $(wc -c < $OUTPUT_IMAGE))"
     '';
@@ -791,10 +792,7 @@ in pkgs.stdenv.mkDerivation {
     cp ${staticInitramfs} $out/rootfs.img
     cp ${edk2-tdx}/share/edk2-tdx/debug/OVMF.fd $out/OVMF_DEBUG.fd
     cp ${tdx-boot-image}/boot.img $out/boot.img
-    
-    ${lib.optionalString hasTools ''
-      cp ${toolsDiskImage}/tools.img $out/tools.img
-    ''}
+    cp ${toolsDiskImage}/tools.img $out/tools.img
     
     echo ""
     echo "🎉 TDX VM ARTIFACTS 🎉"
@@ -803,23 +801,17 @@ in pkgs.stdenv.mkDerivation {
     echo "📦 rootfs.img: $(numfmt --to=iec $(wc -c < $out/rootfs.img))"
     echo "📦 OVMF_DEBUG.fd: $(numfmt --to=iec $(wc -c < $out/OVMF_DEBUG.fd))"
     echo "📦 boot.img: $(numfmt --to=iec $(wc -c < $out/boot.img))"
-    
-    ${lib.optionalString hasTools ''
-      echo "📦 tools.img: $(numfmt --to=iec $(wc -c < $out/tools.img))"
-    ''}
+    echo "📦 tools.img: $(numfmt --to=iec $(wc -c < $out/tools.img))"
     
     echo ""
     echo "📁 Structure:"
     echo "   ├── bzImage          (kernel)"
     echo "   ├── rootfs.img       (initramfs)"
     echo "   ├── OVMF_DEBUG.fd    (TDX firmware)"
-    echo "   └── boot.img         (GPT disk with UKI)"
-    
-    ${lib.optionalString hasTools ''
-      echo "   └── tools.img        (Development tools: cargo, rustc, rust-analyzer)"
-      echo ""
-      echo "🚀 Mount tools.img as second virtio disk: -drive file=result/tools.img,format=raw,if=virtio"
-    ''}
+    echo "   ├── boot.img         (GPT disk with UKI)"
+    echo "   └── tools.img        (Development tools)"
+    echo ""
+    echo "🚀 Mount tools.img as second virtio disk: -drive file=result/tools.img,format=raw,if=virtio"
     echo ""
     
     runHook postInstall

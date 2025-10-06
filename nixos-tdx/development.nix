@@ -60,7 +60,22 @@
     "kvm_intel.tdx=1"
     "loglevel=7"
     "nohibernate"
+    
+    # 2M Hugepages for TDX guest performance
+    "hugepagesz=2M" 
+    "hugepages=32768"  # Allocate 64GB for hugepages
+    "default_hugepagesz=2M"
   ];
+
+  # Performance CPU governor for consistent TDX guest performance
+  powerManagement.cpuFreqGovernor = "performance";
+
+  # Mount 2M hugepages
+  fileSystems."/dev/hugepages" = {
+    device = "hugetlbfs";
+    fsType = "hugetlbfs";
+    options = [ "pagesize=2M" ];
+  };
 
   # === DEVELOPMENT TOOLS ===
   environment.systemPackages = with pkgs; [
@@ -78,6 +93,13 @@
     nmap
     openssl
     socat 
+    numactl
+
+    # Benchmarking
+    stress-ng
+    sysbench
+    iperf3
+    linuxPackages_latest.perf
 
     # Development Tools
     neovim

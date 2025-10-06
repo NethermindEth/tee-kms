@@ -54,3 +54,6 @@ pcr-*
 # Temporary files
 *.tmp
 *.temp
+
+# VM tools (machine-specific bundles)
+vm-tools/

@@ -97,10 +97,11 @@ pkgs.stdenv.mkDerivation rec {
     
     # PERFORMANCE & COROUTINES
     "--with-coroutine=ucontext"       # ✓ coroutine backend to use
-    "--disable-coroutine-pool"        # ✓ FIXED: this was wrong, pool is disabled for simplicity
+    "--enable-malloc-trim"            # ✓ malloc_trim() support
+    "--enable-coroutine-pool"         # ✓ coroutine pool support
     
     # MINIMAL BUILD - DISABLE EVERYTHING ELSE
-    "--without-default-features"      # ✓ default all --enable-* options to "disabled"
+    # "--without-default-features"      # ✓ default all --enable-* options to "disabled"
     
     # USER EMULATION (disable all)
     "--disable-user"                  # ✓ supported user emulation targets
