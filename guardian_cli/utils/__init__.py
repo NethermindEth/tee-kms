@@ -136,122 +136,86 @@ def remote_interactive_ssh(config: dict, target_command: Optional[str] = None):
     return subprocess.run(cmd, shell=True)
 
 
-def sync_current_state(display):
-    """Sync current git state to remote host"""
+def sync_to_guest_vm(display):
+    """Sync local workspace directly to guest VM via ProxyJump"""
     import subprocess
-    import tempfile
-    import os
-
     config = load_config()
-    workspace = config["paths"]["workspace"]
-
+    remote = config["remote"]
+    
     try:
-        if subprocess.run(["git", "rev-parse", "--git-dir"], capture_output=True).returncode != 0:
-            display.add_output("❌ Not in a git repository")
-            return False
-
-        # Get current branch name
-        current_branch_result = subprocess.run(
-            ["git", "rev-parse", "--abbrev-ref", "HEAD"], capture_output=True, text=True
+        display.add_output("📤 Syncing to guest VM via ProxyJump...")
+        
+        rsync_cmd = f"""
+        rsync -avz --delete \
+          -e "ssh -i {remote['ssh_key']} -o StrictHostKeyChecking=no -o ProxyJump={remote['username']}@{remote['host']} -p 2222" \
+          ./ root@localhost:/workspace/ 2>&1 | sed 's/^/[dim]/' | sed 's|$|[/dim]|'
+        """
+        
+        process = subprocess.Popen(
+            rsync_cmd,
+            shell=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1
         )
-        if current_branch_result.returncode != 0:
-            display.add_output("❌ Failed to get current branch")
+        
+        assert process.stdout is not None
+        for line in iter(process.stdout.readline, ""):
+            if line:
+                display.add_output(line.rstrip())
+        
+        process.wait(timeout=300)
+        
+        if process.returncode != 0:
+            display.add_output(f"❌ Sync failed")
             return False
         
-        current_branch = current_branch_result.stdout.strip()
-        display.add_output(f"📊 Current branch: {current_branch}")
-
-        display.add_output("📊 Checking for local changes...")
-
-        has_changes = bool(
-            subprocess.run(["git", "status", "--porcelain"], capture_output=True, text=True).stdout.strip()
-        )
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            bundle_path = os.path.join(temp_dir, "sync.bundle")
-
-            if has_changes:
-                display.add_output("📦 Creating stash...")
-                result = subprocess.run(["git", "stash", "push", "-u", "-m", "sync"], capture_output=True, text=True)
-                if result.returncode != 0:
-                    return False
-
-                display.add_output("📦 Creating git bundle...")
-                result = subprocess.run(
-                    ["git", "bundle", "create", bundle_path, "HEAD", "refs/stash"], capture_output=True, text=True
-                )
-
-                display.add_output("🔄 Restoring working tree...")
-                subprocess.run(["git", "stash", "pop"], capture_output=True)
-            else:
-                display.add_output("📦 Creating git bundle...")
-                result = subprocess.run(
-                    ["git", "bundle", "create", bundle_path, "HEAD"], capture_output=True, text=True
-                )
-
-            if result.returncode != 0:
-                display.add_output(f"❌ Bundle creation failed: {result.stderr}")
-                return False
-
-            display.add_output("📤 Transferring bundle to remote host...")
-
-            remote = config["remote"]
-            scp_result = subprocess.run(
-                [
-                    "scp",
-                    "-i",
-                    remote["ssh_key"],
-                    bundle_path,
-                    f"{remote['username']}@{remote['host']}:/tmp/sync.bundle",
-                ],
-                capture_output=True,
-            )
-
-            if scp_result.returncode != 0:
-                display.add_output("❌ Transfer failed")
-                return False
-
-            display.add_output("🏗️ Initializing remote workspace...")
-
-            init_cmd = f"mkdir -p {workspace} && cd {workspace} && (git status >/dev/null 2>&1 || (git init && git config user.email guardian@localhost && git config user.name Guardian))"
-            remote_execute(config, init_cmd)
-
-            if has_changes:
-                display.add_output("🔀 Applying changes...")
-                apply_cmd = f"""cd {workspace} &&
-                    git checkout -B temp-sync &&
-                    git fetch --force /tmp/sync.bundle HEAD:{current_branch} refs/stash:refs/stash &&
-                    git checkout -B {current_branch} {current_branch} &&
-                    git diff refs/stash^1 refs/stash | git apply --whitespace=fix &&
-                    git branch -D temp-sync 2>/dev/null || true &&
-                    rm /tmp/sync.bundle"""
-            else:
-                display.add_output("🔀 Applying changes...")
-                apply_cmd = f"""cd {workspace} &&
-                    git checkout -B temp-sync &&
-                    git fetch --force /tmp/sync.bundle HEAD:{current_branch} &&
-                    git checkout -B {current_branch} {current_branch} &&
-                    git branch -D temp-sync 2>/dev/null || true &&
-                    rm /tmp/sync.bundle"""
-
-            result = remote_execute(config, apply_cmd)
-            if result.returncode != 0:
-                error_msg = result.stderr or result.stdout or "Unknown error"
-                display.add_output(f"❌ Apply failed: {error_msg}")
-                return False
-
-            display.add_output("✅ Sync completed successfully")
-
-            return True
-
-    except subprocess.CalledProcessError as e:
-        error_msg = f"❌ Git operation failed: {e}"
-        display.add_output(error_msg)
+        display.add_output("✅ Code synced to guest VM")
+        return True
+        
+    except subprocess.TimeoutExpired:
+        display.add_output("❌ Sync timeout")
         return False
     except Exception as e:
-        error_msg = f"❌ Sync failed: {e}"
-        display.add_output(error_msg)
+        display.add_output(f"❌ Sync failed: {e}")
         return False
+
+
+def sync_nixos_tdx_to_remote(display, config):
+    """Sync nixos-tdx directory to remote host"""
+    import subprocess
+    remote = config["remote"]
+    
+    display.add_output("📤 Syncing nixos-tdx to remote host...")
+    
+    rsync_cmd = f"""
+    rsync -avz --delete \
+      --exclude result* --exclude guest-vm-result \
+      -e "ssh -i {remote['ssh_key']}" \
+      ./nixos-tdx/ {remote['username']}@{remote['host']}:~/nixos-tdx/ 2>&1 | sed 's/^/[dim]/' | sed 's|$|[/dim]|'
+    """
+    
+    process = subprocess.Popen(
+        rsync_cmd,
+        shell=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1
+    )
+    
+    assert process.stdout is not None
+    for line in iter(process.stdout.readline, ""):
+        if line:
+            display.add_output(line.rstrip())
+    
+    process.wait(timeout=300)
+    
+    if process.returncode != 0:
+        raise Exception("Sync failed")
+    
+    display.add_output("✅ nixos-tdx synced")
 
 
 def format_table(rows, headers=None):

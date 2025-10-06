@@ -1,7 +1,7 @@
 import click
-from .utils import remote_execute, TeeLogger, load_config, sync_current_state
+from .utils import remote_execute, TeeLogger, load_config, sync_to_guest_vm, sync_nixos_tdx_to_remote
 from .textual_display import launch_tui
-from .vm import is_running, launch_tdx_vm
+from .vm import is_vm_running_and_ready, launch_tdx_vm, wait_for_vm_ready
 
 
 @click.group()
@@ -14,72 +14,48 @@ def test():
 def unit():
     """Run Rust unit tests in TDX test VM"""
     config = load_config()
-    workspace = config["paths"]["workspace"]
-
     logger = TeeLogger("logs/guardian_test_unit.log")
 
     try:
         display = launch_tui(logger, "guardian test unit")
 
         def work_function(display):
-            # Simplified linear flow - no cleanup, just ensure readiness
-            
-            display.set_current_step("sync", "Syncing code to remote host")
-            if not sync_current_state(display):
+            display.set_current_step("vm_check", "Checking guest VM status")
+
+            if not is_vm_running_and_ready(config):
+                display.add_output("🚀 Guest VM not ready, launching...")
+                try:
+                    ensure_guest_vm_running(display, config)
+                except Exception as e:
+                    display.add_output(f"❌ Failed to launch guest VM: {e}")
+                    raise e
+            else:
+                display.add_output("✅ Guest VM already running")
+
+            display.set_current_step("sync", "Syncing code to guest VM")
+            if not sync_to_guest_vm(display):
                 display.add_output("❌ Failed to sync code")
-                return False
-            display.add_output("✓ Code synced successfully")
+                raise Exception("Failed to sync code")
 
-            # Idempotent operations - only do work if needed
-            try:
-                artifacts_changed = ensure_artifacts_built(display)
-                
-                # If artifacts changed, restart VM; otherwise just ensure it's running
-                if artifacts_changed:
-                    display.add_output("🔄 Restarting VM due to artifact changes...")
-                    from .vm import stop_vm, is_running
-                    if is_running():
-                        stop_vm(display)
-                    ensure_vm_running(display)
-                else:
-                    ensure_vm_running(display)
-                    
-                display.add_output("✅ TDX VM ready with Rust toolchain")
-            except Exception as e:
-                display.add_output(f"❌ Setup failed: {e}")
-                return False
+            display.set_current_step("unit_tests", "Running cargo test in guest VM")
+            test_cmd = "cd /workspace && cargo test"
 
-            display.set_current_step("unit_tests", "Running cargo test in TDX VM")
-            test_cmd = f"""
-            cd {workspace} &&
-            echo "🧪 Running cargo test in QEMU TDX VM..." &&
-            ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p 2222 root@localhost "
-echo '🦀 Activating Rust toolchain...' &&
-source /opt/rust/activate &&
-echo '📁 Changing to workspace...' &&
-cd /workspace &&
-echo '🧪 Running cargo test...' &&
-cargo test
-            "
-            """
+            ssh_cmd = (
+                f'ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p 2222 root@localhost "{test_cmd}"'
+            )
 
             try:
-                for line in remote_execute(config, test_cmd.strip(), streaming=True):
+                for line in remote_execute(config, ssh_cmd, streaming=True):
                     display.add_output(line)
                 display.clear_current_step()
-                display.add_output("✅ Unit tests completed successfully")
-                return True
+                display.add_output("✅ Unit tests completed")
             except Exception as e:
                 display.add_output(f"❌ Unit tests failed: {e}")
                 display.clear_current_step()
-                return False
+                raise e
 
-        result = None
         with display.live_display() as execute_work:
-            result = execute_work(work_function)
-
-        if not result:
-            click.echo("❌ Failed to setup test VM. Cannot run unit tests.")
+            execute_work(work_function)
 
     finally:
         logger.close()
@@ -89,7 +65,6 @@ cargo test
 def integration():
     """Run Python integration tests against production cluster"""
     config = load_config()
-    workspace = config["paths"]["workspace"]
 
     logger = TeeLogger("logs/guardian_test_integration.log")
 
@@ -97,27 +72,22 @@ def integration():
         display = launch_tui(logger, "guardian test integration")
 
         def work_function(display):
-            display.set_current_step("sync", "Syncing code to remote host")
+            display.set_current_step("sync", "Syncing code to guest VM")
 
-            if not sync_current_state(display):
+            if not sync_to_guest_vm(display):
                 display.add_output("❌ Failed to sync code")
                 display.clear_current_step()
                 return
 
-            display.add_output("✓ Code synced successfully")
+            cmd = 'cd /workspace && python3 -m pytest tests/ -v -k "not test_chaos"'
+            ssh_cmd = f'ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p 2222 root@localhost "{cmd}"'
 
-            cmd = f"""
-            cd {workspace} &&
-            echo "🧪 Running integration tests..." &&
-            python3 -m pytest tests/ -v -k "not test_chaos"
-            """
-
-            display.set_current_step("integration_tests", "Running Python integration tests")
+            display.set_current_step("integration_tests", "Running integration tests")
             try:
-                for line in remote_execute(config, cmd.strip(), streaming=True):
+                for line in remote_execute(config, ssh_cmd, streaming=True):
                     display.add_output(line)
                 display.clear_current_step()
-                display.add_output("✓ Integration tests completed successfully")
+                display.add_output("✓ Integration tests completed")
             except Exception as e:
                 display.add_output(f"❌ Integration tests failed: {e}")
                 display.clear_current_step()
@@ -129,91 +99,43 @@ def integration():
         logger.close()
 
 
-# Helper functions for simplified test flow
-def ensure_artifacts_built(display):
-    """Build Nix artifacts with proper change detection"""
-    from .utils import remote_execute, load_config
+def ensure_guest_vm_running(display, config):
+    """Ensure guest VM is running and ready"""
     
-    config = load_config()
-    workspace = config["paths"]["workspace"]
+    display.set_current_step("sync-nixos", "Syncing nixos-tdx to remote host")
+    sync_nixos_tdx_to_remote(display, config)
     
-    display.set_current_step("artifacts", "Ensuring test artifacts are built")
+    display.set_current_step("build-vm", "Building guest VM image")
+    display.add_output("🔨 Running nix build (this may take a while)...")
     
-    # 1. Hash the current test-vm dir (if exists)
-    old_hash_cmd = f"cd {workspace} && test -L test-vm && find test-vm -type f -exec sha256sum {{}} \\; | sort | sha256sum | cut -d' ' -f1 || echo 'null'"
-    old_hash_result = remote_execute(config, old_hash_cmd)
-    old_hash = old_hash_result.stdout.strip()
+    build_cmd = "cd ~/nixos-tdx && nix build -f guest-vm.nix -L -o guest-vm-result 2>&1"
     
-    display.add_output(f"🔍 Current artifacts hash: {old_hash}")
-    
-    # 2. Always run nix-build (let Nix handle caching)
-    display.add_output("🔨 Building test artifacts...")
-    build_cmd = f"""cd {workspace} && 
-        /nix/var/nix/profiles/default/bin/nix-build nix/test-vm.nix -o test-vm"""
-    
+    build_failed = False
     for line in remote_execute(config, build_cmd, streaming=True):
         if line:
-            display.add_output(line)
+            if "error:" in line.lower():
+                build_failed = True
+                display.add_output(line)
+            elif not line.startswith("copying path") and not line.startswith("Warning:"):
+                display.add_output(f"[dim]{line}[/dim]")
     
-    # 3. Hash the new test-vm dir
-    new_hash_cmd = f"cd {workspace} && find test-vm -type f -exec sha256sum {{}} \\; | sort | sha256sum | cut -d' ' -f1"
-    new_hash_result = remote_execute(config, new_hash_cmd)
-    new_hash = new_hash_result.stdout.strip()
+    if build_failed:
+        raise Exception("Nix build failed")
     
-    display.add_output(f"🔍 New artifacts hash: {new_hash}")
-    
-    # 4. Check if artifacts changed
-    if old_hash != new_hash:
-        display.add_output("🔄 Artifacts changed - VM restart required")
-        return True  # Indicates VM needs restart
-    else:
-        display.add_output("✅ Artifacts unchanged")
-        return False  # No VM restart needed
-
-
-def ensure_vm_running(display):
-    """Start VM only if not running - idempotent"""
-    from .utils import load_config
-    from .vm import is_running, launch_tdx_vm
-    
-    config = load_config()
-    workspace = config["paths"]["workspace"]
-    
-    display.set_current_step("vm_ready", "Ensuring TDX VM is running")
-    
-    if is_running(config):
-        display.add_output("✅ VM is already running")
-        return
-    
-    display.add_output("🚀 Starting TDX VM...")
-    success, message = launch_tdx_vm(config, workspace)
-    
-    if not success:
-        display.add_output(f"❌ VM launch failed: {message}")
-        raise Exception(f"VM launch failed: {message}")
-    
-    display.add_output(f"✅ {message}")
-    wait_for_ssh(display)
-
-
-def wait_for_ssh(display):
-    """Wait for SSH to be ready - single implementation"""
-    from .utils import remote_execute, load_config
-    
-    config = load_config()
-    
-    display.set_current_step("ssh_ready", "Waiting for SSH to be ready")
-    
-    ssh_cmd = f"""
-    for i in {{1..30}}; do
-        if ssh -o ConnectTimeout=3 -o StrictHostKeyChecking=no -p 2222 root@localhost "echo ready" 2>/dev/null | grep -q ready; then
-            echo "✅ SSH ready"; break
-        fi
-        [ $i -eq 30 ] && echo "❌ SSH timeout" && exit 1
-        echo "SSH wait ($i/30)"; sleep 5
-    done
-    """
-    
-    for line in remote_execute(config, ssh_cmd.strip(), streaming=True):
+    verify_cmd = 'cd ~/nixos-tdx && ls -lh guest-vm-result/ 2>&1 | sed "s/^/[dim]/" | sed "s|$|[/dim]|"'
+    display.add_output("[dim]Verifying build output:[/dim]")
+    for line in remote_execute(config, verify_cmd, streaming=True):
         if line:
             display.add_output(line)
+    
+    display.add_output("✅ Guest VM image built")
+    
+    display.set_current_step("launch-vm", "Launching guest VM")
+    success, msg = launch_tdx_vm(config)
+    if not success:
+        raise Exception(msg)
+    display.add_output(f"✅ {msg}")
+    
+    display.set_current_step("wait-vm", "Waiting for guest VM SSH")
+    wait_for_vm_ready(display, config, timeout=60)
+    display.add_output("✅ Guest VM ready")

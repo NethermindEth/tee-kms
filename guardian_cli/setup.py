@@ -46,17 +46,14 @@ class GuardianSetup:
             client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
             client.connect(hostname=host, username=username, key_filename=ssh_key, timeout=10)
 
-            setup_cmd = f"""
-            mkdir -p {workspace}/{{tests,logs}} &&
-            python3 -m pip install --user pytest pytest-asyncio aiohttp requests
-            """
+            setup_cmd = f"mkdir -p {workspace}/{{tests,logs}}"
 
             click.echo("📦 Setting up workspace...")
             stdin, stdout, stderr = client.exec_command(setup_cmd)
             exit_status = stdout.channel.recv_exit_status()
 
             if exit_status != 0:
-                raise Exception("Setup failed")
+                raise Exception("Workspace creation failed")
 
             click.echo("✅ Setup complete")
             client.close()
@@ -77,53 +74,16 @@ class GuardianSetup:
             click.echo(f"👤 Username: {config['remote']['username']}")
             click.echo(f"📁 Workspace: {config['paths']['workspace']}")
 
-            click.echo("\n🌐 Network Configuration:")
-            click.echo("Network setup will be handled automatically on the remote host when needed.")
-            click.echo("No local network configuration required.")
-
-            click.echo("")
-            click.echo("Next steps:")
+            click.echo("\n💡 Next steps:")
             click.echo("  guardian test unit    # Run Rust tests in TDX VM")
             click.echo("  guardian ssh          # SSH into test VM")
             click.echo("  guardian config       # Show current config")
+            click.echo("")
+            click.echo("🎯 Your Nix system handles all dependencies automatically!")
 
         except Exception as e:
             click.echo(f"❌ Setup failed: {e}")
             raise click.Abort()
 
 
-def setup_host():
-    """Setup TDX host using Canonical's official method"""
-    from .utils import remote_execute, TeeLogger, load_config
-    from .textual_display import launch_tui
 
-    config = load_config()
-    logger = TeeLogger("logs/guardian_setup_host.log")
-
-    try:
-        display = launch_tui(logger, "Guardian TDX Host Setup")
-        with display.live_display() as execute_work:
-
-            def work_func(display):
-                # Clone Canonical TDX repository
-                display.set_current_step("clone", "Cloning Canonical TDX repository")
-                for line in remote_execute(config, """
-                    cd /tmp && rm -rf tdx &&
-                    git clone https://github.com/canonical/tdx.git
-                """.strip(), streaming=True):
-                    display.add_output(line)
-
-                # Run Canonical setup script
-                display.set_current_step("install", "Installing TDX stack")
-                for line in remote_execute(config, """
-                    cd /tmp/tdx && sudo ./setup-tdx-host.sh
-                """.strip(), streaming=True):
-                    display.add_output(line)
-
-                display.clear_current_step()
-                display.add_output("✅ TDX host setup complete!")
-                display.add_output("🔄 Reboot required: sudo reboot")
-
-            execute_work(work_func)
-    finally:
-        logger.close()
