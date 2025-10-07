@@ -142,6 +142,8 @@
   nix.settings.experimental-features = [ "nix-command" "flakes" ];
   networking.firewall.enable = false;
 
+  services.openssh.settings.AllowTcpForwarding = true;  # Allow SSH Proxy-Hop into development guest-vm
+
   # === VM TESTING VARIANT ===
   virtualisation.vmVariant = {
     virtualisation = {

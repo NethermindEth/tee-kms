@@ -40,6 +40,7 @@ with pkgs; let
         # Use systemd-boot for UEFI boot
         boot.loader.grub.enable = false;
         boot.loader.systemd-boot.enable = true;
+        boot.loader.timeout = 0;
         boot.loader.efi.canTouchEfiVariables = false;
 
         # Root filesystem on disk partition 2

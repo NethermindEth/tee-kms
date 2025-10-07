@@ -40,7 +40,6 @@
       KbdInteractiveAuthentication = false;
       PermitRootLogin = "prohibit-password";
       X11Forwarding = false;
-      AllowTcpForwarding = false;
       GatewayPorts = "no";
       MaxAuthTries = 2;
       MaxStartups = "2:30:10";
