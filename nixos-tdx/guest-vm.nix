@@ -11,6 +11,7 @@ with pkgs; let
   nixosConfig = import "${pkgs.path}/nixos/lib/eval-config.nix" {
     inherit (pkgs) system;
     modules = [
+      ./common.nix
       ({ config, pkgs, lib, modulesPath, ... }: {
         imports = [
           "${modulesPath}/profiles/minimal.nix"
@@ -41,7 +42,7 @@ with pkgs; let
         boot.loader.grub.enable = false;
         boot.loader.systemd-boot.enable = true;
         boot.loader.timeout = 0;
-        boot.loader.efi.canTouchEfiVariables = false;
+        boot.loader.efi.canTouchEfiVariables = lib.mkForce false;
 
         # Root filesystem on disk partition 2
         fileSystems."/" = {
@@ -57,19 +58,45 @@ with pkgs; let
 
         # System packages
         environment.systemPackages = with pkgs; [
+          # Dev & Utils
           neovim
+          cargo
+          rustc
+          gcc
+          rsync
+          tmux
+          pkg-config
+          openssl.dev
+
+          # Perf & Monitoring
           btop
           stress-ng
           iperf3
           sysbench
-          cargo
-          rustc
           numactl
-          tmux
           linuxPackages_latest.perf
           fio
-          openssl
         ];
+
+        # add dynamic system libs for compiling rust test quickly
+        programs.nix-ld = {
+          enable = true;
+          libraries = with pkgs; [
+            stdenv.cc.cc.lib
+            zlib
+            openssl.dev
+            curl
+            libz
+            glibc
+          ];
+        };
+
+        # Set PKG_CONFIG_PATH so pkg-config can find openssl.pc
+        environment.variables = {
+          PKG_CONFIG_PATH = lib.makeSearchPath "lib/pkgconfig" [
+            pkgs.openssl.dev
+          ];
+        };
 
         # Network configuration
         networking = {
@@ -78,21 +105,8 @@ with pkgs; let
           firewall.enable = false;
         };
 
-        # SSH access
-        services.openssh = {
-          enable = true;
-          settings = {
-            PasswordAuthentication = true;
-            PermitRootLogin = "yes";
-            PermitEmptyPasswords = true;
-          };
-        };
-
-        # Root user with no password
-        users.users.root = {
-          password = "";
-          shell = pkgs.bash;
-        };
+        # SSH access - common.nix provides base config, we just need to allow TCP forwarding
+        services.openssh.settings.AllowTcpForwarding = true;
 
         # Minimal services
         services.getty.autologinUser = "root";

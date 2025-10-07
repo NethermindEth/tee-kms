@@ -11,29 +11,28 @@ VM_CONSOLE_LOG = "/tmp/guardian-console.log"
 
 
 def is_vm_running_and_ready(config):
-    """Check if VM is running and SSH is ready"""
-    check = remote_execute(config, "pgrep -f 'guardian-tdx-vm'")
-    if check.returncode != 0:
-        return False
+    """Check if guest VM SSH is ready (via ProxyJump with multiplexing)"""
+    from .utils import guest_execute
     
-    result = remote_execute(
-        config,
-        'ssh -o ConnectTimeout=2 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p 2222 root@localhost "echo ready" 2>/dev/null',
-    )
-    return "ready" in result.stdout
+    try:
+        result = guest_execute(config, "echo ready", streaming=False, timeout=10)
+        return result.returncode == 0 and "ready" in result.stdout  # type: ignore[union-attr]
+    except Exception:
+        return False
 
 
 def wait_for_vm_ready(display, config, timeout=60):
-    """Wait for VM to be SSH-ready"""
+    """Wait for guest VM SSH to be ready"""
     import time
+    from .utils import guest_execute
     
     for i in range(timeout // 2):
-        result = remote_execute(
-            config,
-            'ssh -o ConnectTimeout=2 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p 2222 root@localhost "echo ready" 2>/dev/null'
-        )
-        if "ready" in result.stdout:
-            return
+        try:
+            result = guest_execute(config, "echo ready", streaming=False, timeout=10)  # type: ignore[misc]
+            if result.returncode == 0 and "ready" in result.stdout:  # type: ignore[misc]
+                return
+        except Exception:
+            pass
         
         if i % 5 == 0:
             display.add_output(f"⏳ Waiting... ({i*2}s)")
@@ -62,7 +61,7 @@ def launch_tdx_vm(config):
 cd ~/nixos-tdx &&
 qemu-system-x86_64 \\
   -name guardian-tdx-vm \\
-  -machine q35,accel=kvm,kernel-irqchip=split,confidential-guest-support=tdx \\
+  -machine q35,accel=kvm,kernel-irqchip=split,confidential-guest-support=tdx0 \\
   -cpu host \\
   -smp 8 \\
   -m 16G \\
@@ -71,7 +70,8 @@ qemu-system-x86_64 \\
   -drive file=boot.img,format=raw,if=virtio \\
   -netdev user,id=net0,hostfwd=tcp::{SSH_PORT}-:22 \\
   -device virtio-net-pci,netdev=net0 \\
-  -nographic \\
+  -display none \\
+  -serial file:{VM_CONSOLE_LOG} \\
   -daemonize
 """
 

@@ -78,13 +78,16 @@ def remote_execute(
     port = remote.get("port", 22)
     ssh_key = remote["ssh_key"]
 
-    # Build simplified SSH command
+    # Build SSH command with connection multiplexing
     ssh_args = [
         "ssh",
         "-o", "ConnectTimeout=10",
         "-o", "StrictHostKeyChecking=accept-new",
         "-o", "BatchMode=yes",
         "-o", "RemoteCommand=none",
+        "-o", "ControlMaster=auto",
+        "-o", "ControlPath=~/.ssh/guardian-control-%r@%h:%p",
+        "-o", "ControlPersist=10m",
     ]
 
     if ssh_key:
@@ -119,21 +122,64 @@ def _stream_command(ssh_args, timeout):
         process.wait(timeout=timeout)
 
 
-def remote_interactive_ssh(config: dict, target_command: Optional[str] = None):
-    """Interactive SSH to QEMU VM through remote host"""
-    remote = config["remote"]
-    host = remote["host"]
-    user = remote["username"]
-    port = remote.get("port", 22)
-    ssh_key = remote["ssh_key"]
+def get_ssh_control_options():
+    """Get SSH ControlMaster options for connection multiplexing"""
+    return [
+        "-o", "ControlMaster=auto",
+        "-o", "ControlPath=~/.ssh/guardian-control-%r@%h:%p",
+        "-o", "ControlPersist=10m",
+    ]
 
-    # SSH to remote host, then SSH to QEMU VM
-    if target_command:
-        cmd = f'ssh -i {ssh_key} -p {port} {user}@{host} "ssh -o StrictHostKeyChecking=no -p 2222 root@localhost \\"{target_command}\\""'
-    else:
-        cmd = f'ssh -i {ssh_key} -p {port} -t {user}@{host} "ssh -o StrictHostKeyChecking=no -p 2222 -t root@localhost"'
+
+def build_guest_ssh_command(config: dict, command: str, interactive: bool = False) -> list:
+    """Build SSH command to connect to guest VM via ProxyJump with multiplexing"""
+    remote = config["remote"]
     
-    return subprocess.run(cmd, shell=True)
+    ssh_args = ["ssh"]
+    ssh_args.extend(["-i", remote["ssh_key"]])
+    ssh_args.extend(["-o", "StrictHostKeyChecking=no"])
+    ssh_args.extend(["-o", "UserKnownHostsFile=/dev/null"])
+    ssh_args.extend(get_ssh_control_options())
+    ssh_args.extend(["-o", f"ProxyJump={remote['username']}@{remote['host']}"])
+    ssh_args.extend(["-p", "2222"])
+    
+    if interactive:
+        ssh_args.append("-t")
+    
+    ssh_args.append("root@localhost")
+    ssh_args.append(command)
+    
+    return ssh_args
+
+
+def guest_execute(config: dict, command: str, streaming: bool = False, timeout: int = 300) -> Union[SSHResult, Generator[str, None, None]]:
+    """Execute command in guest VM via ProxyJump"""
+    start_time = time.time()
+    ssh_args = build_guest_ssh_command(config, command)
+    
+    if streaming:
+        return _stream_command(ssh_args, timeout)
+    else:
+        return _run_command(ssh_args, timeout, start_time)
+
+
+def remote_interactive_ssh(config: dict, target_command: Optional[str] = None):
+    """Interactive SSH to guest VM through ProxyJump"""
+    remote = config["remote"]
+    
+    ssh_cmd = ["ssh"]
+    ssh_cmd.extend(["-i", remote["ssh_key"]])
+    ssh_cmd.extend(["-o", "StrictHostKeyChecking=no"])
+    ssh_cmd.extend(get_ssh_control_options())
+    ssh_cmd.extend(["-o", f"ProxyJump={remote['username']}@{remote['host']}"])
+    ssh_cmd.extend(["-p", "2222"])
+    ssh_cmd.append("-t")
+    ssh_cmd.append("root@localhost")
+    
+    if target_command:
+        ssh_cmd.append(target_command)
+    
+    return subprocess.run(ssh_cmd)
 
 
 def sync_to_guest_vm(display):
@@ -147,7 +193,14 @@ def sync_to_guest_vm(display):
         
         rsync_cmd = f"""
         rsync -avz --delete \
-          -e "ssh -i {remote['ssh_key']} -o StrictHostKeyChecking=no -o ProxyJump={remote['username']}@{remote['host']} -p 2222" \
+          -e "ssh -i {remote['ssh_key']} -o StrictHostKeyChecking=no -o ControlMaster=auto -o ControlPath=~/.ssh/guardian-control-%r@%h:%p -o ControlPersist=10m -o ProxyJump={remote['username']}@{remote['host']} -p 2222" \
+          --include='crates/***' \
+          --include='tests/***' \
+          --include='Cargo.toml' \
+          --include='Cargo.lock' \
+          --include='rust-toolchain.toml' \
+          --include='pyproject.toml' \
+          --exclude='*' \
           ./ root@localhost:/workspace/ 2>&1 | sed 's/^/[dim]/' | sed 's|$|[/dim]|'
         """
         

@@ -1,5 +1,5 @@
 import click
-from .utils import remote_execute, TeeLogger, load_config, sync_to_guest_vm, sync_nixos_tdx_to_remote
+from .utils import remote_execute, TeeLogger, load_config, sync_to_guest_vm, sync_nixos_tdx_to_remote, guest_execute
 from .textual_display import launch_tui
 from .vm import is_vm_running_and_ready, launch_tdx_vm, wait_for_vm_ready
 
@@ -40,12 +40,8 @@ def unit():
             display.set_current_step("unit_tests", "Running cargo test in guest VM")
             test_cmd = "cd /workspace && cargo test"
 
-            ssh_cmd = (
-                f'ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p 2222 root@localhost "{test_cmd}"'
-            )
-
             try:
-                for line in remote_execute(config, ssh_cmd, streaming=True):
+                for line in guest_execute(config, test_cmd, streaming=True):  # type: ignore[misc]
                     display.add_output(line)
                 display.clear_current_step()
                 display.add_output("✅ Unit tests completed")
@@ -80,11 +76,10 @@ def integration():
                 return
 
             cmd = 'cd /workspace && python3 -m pytest tests/ -v -k "not test_chaos"'
-            ssh_cmd = f'ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p 2222 root@localhost "{cmd}"'
 
             display.set_current_step("integration_tests", "Running integration tests")
             try:
-                for line in remote_execute(config, ssh_cmd, streaming=True):
+                for line in guest_execute(config, cmd, streaming=True):  # type: ignore[misc]
                     display.add_output(line)
                 display.clear_current_step()
                 display.add_output("✓ Integration tests completed")
