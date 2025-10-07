@@ -1,10 +1,8 @@
 import click
-from .utils import remote_execute, load_config
 
-TAP_NAME = "tap0"
-TAP_IP = "172.16.0.1"
-GUEST_IP = "172.16.0.2"
-SUBNET_MASK = "/30"
+# QEMU user networking constants
+GUEST_IP = "10.0.2.15"  # QEMU default guest IP
+HOST_SSH_PORT = 2222    # Host port forwarded to guest SSH
 
 
 @click.group()
@@ -15,187 +13,82 @@ def network():
 
 @network.command()
 def setup():
-    """Setup host networking for TDX VMs"""
-    if setup_host_networking():
-        click.echo("🎉 Network setup completed successfully on remote host!")
-    else:
-        click.echo("❌ Network setup failed on remote host")
+    """Setup host networking for QEMU TDX VMs"""
+    click.echo("✅ QEMU user networking ready (no setup required)")
 
 
 @network.command()
 def status():
     """Check network status"""
-    if verify_network_ready():
-        click.echo("🎉 Network is ready for VM launch on remote host")
-    else:
-        click.echo("❌ Network is not ready on remote host")
-        click.echo("Run 'guardian network setup' to configure networking")
+    click.echo("✅ QEMU user networking always ready")
+    click.echo(f"✅ SSH available on localhost:{HOST_SSH_PORT}")
 
 
 @network.command()
 def show():
     """Show network configuration"""
-    from .utils import format_table
-    
-    config = load_config()
-
-    try:
-        result = remote_execute(config, f"ip addr show {TAP_NAME}")
-        tap_status = "✅ UP" if result.returncode == 0 and "state UP" in result.stdout else "❌ Down"
-    except:
-        tap_status = "❌ Not found"
-
-    table_rows = [
-        ["TAP Interface", TAP_NAME, f"{TAP_IP}{SUBNET_MASK}"],
-        ["Guest IP", GUEST_IP, "VM network address"],
-        ["TAP Status", tap_status, "Interface state"]
-    ]
-
-    headers = ["🌐 Network Configuration", "Value", "Description"]
-    click.echo(format_table(table_rows, headers))
+    click.echo("🌐 QEMU User Networking Configuration:")
+    click.echo(f"  Guest IP: {GUEST_IP}")
+    click.echo(f"  SSH Access: localhost:{HOST_SSH_PORT}")
+    click.echo("  Status: Always Ready")
 
 
 @network.command()
 def cleanup():
-    """Network configuration cleanup"""
+    """Kill QEMU processes and cleanup sockets"""
+    from .utils import remote_execute, load_config
+    
     config = load_config()
-
-    click.echo("🌐 Network cleanup...")
-
-    cleanup_script = f"""
-    echo "🔥 Killing processes using TAP interface..."
-    lsof /dev/net/tun 2>/dev/null | grep firecracker | awk '{{print $2}}' | xargs -r kill -9 2>/dev/null || true
+    cleanup_cmd = "pkill -f qemu-system-x86_64 2>/dev/null || true; rm -f /tmp/qemu-monitor.sock"
     
-    echo "🛡️  Removing firewall rules..."
-    sudo nft delete table firecracker 2>/dev/null || true
-    
-    echo "🌐 Deleting TAP interface..."
-    sudo ip link delete {TAP_NAME} 2>/dev/null || true
-    
-    echo "🧹 Cleaning up Firecracker sockets..."
-    rm -f /tmp/firecracker-*.socket
-    
-    echo "✅ Network cleanup complete"
-    """
-
     try:
-        result = remote_execute(config, cleanup_script)
-        if "Network cleanup complete" in result.stdout:
-            click.echo("✅ Network cleanup completed")
-        else:
-            click.echo("⚠️  Network cleanup may have had issues")
-            if result.stderr:
-                click.echo(f"Error details: {result.stderr}")
+        remote_execute(config, cleanup_cmd)
+        click.echo("✅ QEMU processes and sockets cleaned up")
     except Exception as e:
-        click.echo(f"❌ Network cleanup failed: {e}")
+        click.echo(f"❌ Cleanup failed: {e}")
 
 
 @network.command()
 def diagnose():
-    from .utils import format_table
+    """Basic QEMU and TDX diagnostics"""
+    from .utils import remote_execute, load_config
+    from .vm import get_qemu_binary_path
     
     config = load_config()
-
-    diagnostics = [
-        ("systemd-detect-virt", "Virtualization"),
-        ("test -e /dev/net/tun && echo 'exists' || echo 'missing'", "TUN device"),
-        ("cat /proc/sys/net/ipv4/ip_forward", "IP forwarding"),
-        ("id -u", "User ID"),
-    ]
-
-    table_rows = []
-    for cmd, description in diagnostics:
-        try:
-            result = remote_execute(config, cmd)
-            stdout = result.stdout.strip() if result.stdout else ""
-            
-            if cmd == "systemd-detect-virt":
-                if stdout == "none":
-                    table_rows.append([description, "✅ Bare metal"])
-                else:
-                    table_rows.append([description, f"⚠️ {stdout or 'unknown'}"])
-            elif stdout:
-                table_rows.append([description, f"✅ {stdout}"])
-            else:
-                table_rows.append([description, "❌ Failed"])
-        except Exception:
-            table_rows.append([description, "❌ Failed"])
-
-    headers = ["🔍 Network Diagnostics", "Status"]
-    click.echo(format_table(table_rows, headers))
-
-    click.echo()
+    
+    # Check nix QEMU
     try:
-        result = remote_execute(config, "lsmod | grep tun || echo 'not loaded'")
-        click.echo(f"TUN module: {result.stdout.strip()}")
-    except Exception:
-        click.echo("TUN module: ❌ Failed to check")
-
+        qemu_binary = get_qemu_binary_path(config)
+        click.echo(f"✅ Nix QEMU available: {qemu_binary}")
+    except Exception as e:
+        click.echo(f"❌ Nix QEMU not found: {e}")
+    
+    # Check TDX
     try:
-        result = remote_execute(config, f"ip link show {TAP_NAME} 2>/dev/null || echo 'not found'")
-        click.echo(f"TAP {TAP_NAME}: {result.stdout.strip()}")
-    except Exception:
-        click.echo(f"TAP {TAP_NAME}: ❌ Failed to check")
-
-    try:
-        result = remote_execute(config, "sudo nft list table firecracker 2>/dev/null || echo 'not found'")
-        if result.stdout.strip() and "not found" not in result.stdout:
-            click.echo()
-            click.echo("Firewall rules:")
-            click.echo(result.stdout)
+        result = remote_execute(config, "grep -q tdx /proc/cpuinfo && echo 'yes' || echo 'no'")
+        if "yes" in result.stdout:
+            click.echo("✅ TDX support detected")
         else:
-            click.echo("Firewall: ❌ Not configured")
-    except Exception:
-        click.echo("Firewall: ❌ Failed to check")
+            click.echo("❌ No TDX support")
+    except:
+        click.echo("❌ TDX check failed")
+    
+    # Check port
+    try:
+        result = remote_execute(config, f"netstat -tlnp 2>/dev/null | grep :{HOST_SSH_PORT} || echo 'available'")
+        if "available" in result.stdout:
+            click.echo(f"✅ Port {HOST_SSH_PORT} available")
+        else:
+            click.echo(f"⚠️ Port {HOST_SSH_PORT} in use")
+    except:
+        click.echo(f"❌ Port {HOST_SSH_PORT} check failed")
 
 
 def setup_host_networking():
-    config = load_config()
-    
-    click.echo("🌐 Setting up networking...")
-
-    setup_script = f"""
-    sudo modprobe tun
-    
-    sudo ip link delete {TAP_NAME} 2>/dev/null || true
-    sudo ip tuntap add {TAP_NAME} mode tap
-    sudo ip addr add {TAP_IP}{SUBNET_MASK} dev {TAP_NAME}
-    sudo ip link set {TAP_NAME} up
-    
-    sudo sysctl -w net.ipv4.ip_forward=1
-    
-    MAIN_IF=$(ip route get 8.8.8.8 | grep -oP 'dev \\K\\S+')
-    
-    sudo nft delete table firecracker 2>/dev/null || true
-    sudo nft add table firecracker
-    sudo nft 'add chain firecracker postrouting {{ type nat hook postrouting priority srcnat; policy accept; }}'
-    sudo nft 'add chain firecracker filter {{ type filter hook forward priority filter; policy accept; }}'
-    sudo nft add rule firecracker postrouting ip saddr {GUEST_IP} oifname $MAIN_IF counter masquerade
-    sudo nft add rule firecracker filter iifname {TAP_NAME} oifname $MAIN_IF accept
-    
-    echo "Setup complete"
-    """
-
-    try:
-        result = remote_execute(config, setup_script)
-        stdout, stderr = result.stdout, result.stderr
-        if "Setup complete" in stdout:
-            click.echo("✅ Network setup completed")
-            return True
-        else:
-            click.echo(f"❌ Setup failed: {stderr}")
-            return False
-    except Exception as e:
-        click.echo(f"❌ Setup failed: {e}")
-        return False
+    """QEMU user networking requires no setup"""
+    return True
 
 
 def verify_network_ready():
-    config = load_config()
-    
-    try:
-        result = remote_execute(config, f"ip addr show {TAP_NAME}")
-        stdout, stderr = result.stdout, result.stderr
-        return not stderr and "state UP" in stdout and TAP_IP in stdout
-    except Exception:
-        return False
+    """QEMU user networking is always ready"""
+    return True

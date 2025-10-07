@@ -1,7 +1,6 @@
 import click
-import subprocess
-import os
-from .utils import load_config
+from .vm import vm
+from .test import test
 
 
 @click.group()
@@ -10,19 +9,8 @@ def cli():
     pass
 
 
-def _register_command_groups():
-    # ruff: noqa: E402
-    from .network import network
-    from .vm import vm
-    from .test import test
-
-    cli.add_command(network)
-    cli.add_command(vm)
-    cli.add_command(test)
-
-
-# Register command groups on first access
-_register_command_groups()
+cli.add_command(vm)
+cli.add_command(test)
 
 
 @cli.command()
@@ -38,7 +26,7 @@ def setup():
 @cli.command()
 def config():
     """Show current configuration"""
-    from .utils import format_table
+    from .utils import format_table, load_config
 
     config = load_config()
 
@@ -55,85 +43,88 @@ def config():
 @cli.command()
 @click.argument("command", nargs=-1)
 def ssh(command):
-    """SSH into test VM for debugging"""
-    # ruff: noqa: E402
-    from .utils import remote_execute, TeeLogger
-    from .textual_display import launch_tui
-    from .vm import is_vm_running_and_ready
+    """SSH directly into guest VM via ProxyJump"""
+    from .utils import load_config
+    import subprocess
 
     config = load_config()
-    workspace = config["paths"]["workspace"]
+    remote = config["remote"]
 
     if command:
-        logger = TeeLogger("logs/guardian_ssh.log")
-
-        try:
-            cmd_str = " ".join(command)
-            logger.write(f"Starting guardian ssh command: {cmd_str}")
-
-            ssh_cmd = f"""
-            cd {workspace}/test-vm-instance &&
-            ssh -o ConnectTimeout=10 -o StrictHostKeyChecking=no root@172.16.0.2 "{cmd_str}"
-            """
-
-            if is_vm_running_and_ready():
-                logger.write("✓ VM already running and ready - connecting directly")
-                display = launch_tui(logger, f"guardian ssh {cmd_str}")
-                with display.live_display() as execute_work:
-
-                    def work_func(display):
-                        display.set_current_step("sync", "Syncing code to remote host")
-                        try:
-                            sync_result = True
-                            if sync_result:
-                                display.add_output("✓ Code synced successfully", important=True)
-                            else:
-                                display.add_output("⚠️ Code sync skipped (no changes)", important=True)
-                        except Exception as e:
-                            display.add_output(f"❌ Code sync failed: {e}", important=True)
-                            display.clear_current_step()
-                            return
-
-                        display.set_current_step("execute", f"Executing command: {cmd_str}")
-                        try:
-                            for line in remote_execute(config, ssh_cmd.strip(), streaming=True):
-                                if line is None:  # Heartbeat signal
-                                    display.send_heartbeat()
-                                else:
-                                    display.add_output(line)
-                            display.clear_current_step()
-                            display.add_output("✓ Command completed successfully", important=True)
-                            display.add_output(f"📝 Full log saved to: {log_file_path}", important=True)
-                        except Exception as e:
-                            display.add_output(f"❌ Command failed: {e}", important=True)
-                            display.add_output(f"📝 Full log saved to: {log_file_path}", important=True)
-                            display.clear_current_step()
-
-                    execute_work(work_func)
-        finally:
-            logger.close()
+        cmd_str = " ".join(command)
+        ssh_cmd = f'ssh -i {remote["ssh_key"]} -o StrictHostKeyChecking=no -o ProxyJump={remote["username"]}@{remote["host"]} -p 2222 root@localhost "{cmd_str}"'
+        result = subprocess.run(ssh_cmd, shell=True)
+        if result.returncode != 0:
+            click.echo(f"❌ Command failed")
     else:
-        click.echo("🔗 Starting interactive SSH session...")
+        click.echo("🔗 Connecting to guest VM...")
+        ssh_cmd = f"ssh -i {remote['ssh_key']} -o StrictHostKeyChecking=no -o ProxyJump={remote['username']}@{remote['host']} -p 2222 -t root@localhost"
+        subprocess.run(ssh_cmd, shell=True)
 
-        if is_vm_running_and_ready():
-            click.echo("✓ VM already running and ready - connecting directly")
-        else:
-            # ruff: noqa: E402
-            from .vm import sync_and_ensure_test_vm
 
-            click.echo("VM not ready - performing setup...")
-            if not sync_and_ensure_test_vm():
-                click.echo("❌ Failed to setup test VM")
-                return
-
-        try:
-            from .utils import remote_interactive_ssh
-
-            result = remote_interactive_ssh(config)
-            if result.returncode != 0:
-                click.echo(f"❌ SSH session failed")
-        except Exception as e:
-            click.echo(f"❌ SSH failed: {e}")
+@cli.command()
+def diagnose():
+    """Diagnose SSH connectivity to guest VM"""
+    from .utils import load_config, remote_execute
+    import subprocess
+    
+    config = load_config()
+    remote = config["remote"]
+    
+    click.echo("🔍 Testing connectivity chain...")
+    
+    click.echo("\n1️⃣ Testing remote host SSH...")
+    result = remote_execute(config, "echo 'connected'")
+    if result.returncode == 0 and "connected" in result.stdout:
+        click.echo("   ✅ Remote host reachable")
+    else:
+        click.echo("   ❌ Remote host unreachable")
+        return
+    
+    click.echo("\n2️⃣ Checking QEMU process...")
+    result = remote_execute(config, "pgrep -f 'guardian-tdx-vm' && echo 'running' || echo 'not running'")
+    if "running" in result.stdout:
+        click.echo("   ✅ Guest VM process running")
+    else:
+        click.echo("   ❌ Guest VM not running")
+        return
+    
+    click.echo("\n3️⃣ Testing guest VM SSH (port 2222)...")
+    result = remote_execute(config, 'ssh -o ConnectTimeout=5 -o StrictHostKeyChecking=no -p 2222 root@localhost "echo connected" 2>/dev/null')
+    if "connected" in result.stdout:
+        click.echo("   ✅ Guest VM SSH responding")
+    else:
+        click.echo("   ❌ Guest VM SSH not responding")
+        return
+    
+    click.echo("\n4️⃣ Testing ProxyJump from local...")
+    ssh_cmd = f'ssh -i {remote["ssh_key"]} -o ConnectTimeout=5 -o StrictHostKeyChecking=no -o ProxyJump={remote["username"]}@{remote["host"]} -p 2222 root@localhost "echo connected"'
+    result = subprocess.run(ssh_cmd, shell=True, capture_output=True, text=True)
+    if result.returncode == 0 and "connected" in result.stdout:
+        click.echo("   ✅ ProxyJump working")
+    else:
+        click.echo("   ❌ ProxyJump failed")
+        return
+    
+    click.echo("\n5️⃣ Checking /workspace directory...")
+    ssh_cmd = f'ssh -i {remote["ssh_key"]} -o ConnectTimeout=5 -o StrictHostKeyChecking=no -o ProxyJump={remote["username"]}@{remote["host"]} -p 2222 root@localhost "ls -la /workspace"'
+    result = subprocess.run(ssh_cmd, shell=True, capture_output=True, text=True)
+    if result.returncode == 0:
+        click.echo("   ✅ /workspace exists")
+    else:
+        click.echo("   ❌ /workspace missing")
+        return
+    
+    click.echo("\n6️⃣ Checking Rust toolchain...")
+    ssh_cmd = f'ssh -i {remote["ssh_key"]} -o ConnectTimeout=5 -o StrictHostKeyChecking=no -o ProxyJump={remote["username"]}@{remote["host"]} -p 2222 root@localhost "cargo --version && rustc --version"'
+    result = subprocess.run(ssh_cmd, shell=True, capture_output=True, text=True)
+    if result.returncode == 0 and "cargo" in result.stdout:
+        click.echo("   ✅ Rust toolchain available")
+    else:
+        click.echo("   ❌ Rust toolchain missing")
+        return
+    
+    click.echo("\n✅ All connectivity and environment tests passed!")
 
 
 if __name__ == "__main__":

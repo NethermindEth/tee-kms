@@ -1,169 +1,16 @@
-{ pkgs ? import <nixpkgs> { config.allowBroken = true; } }:
+{ pkgs ? import <nixpkgs> {} }:
 
-let
-  cargoToolchain = import ./cargo-toolchain.nix { inherit pkgs; };
+with pkgs; let
+  inherit (pkgs) applyPatches fetchpatch buildPackages;
   
-  # Kernel version
-  kernelVersion = "6.15.4";
-  kernelSrc = pkgs.fetchurl {
-    url = "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${kernelVersion}.tar.xz";
-    sha256 = "sha256-Dq/WJ7YC9Y1zkX0A5PwxlroYy6Z99plaQqp0dE2O+hY=";
+  # Enable ukify in systemd for proper UKI creation
+  systemdWithUkify = pkgs.systemd.override { 
+    withUkify = true;
   };
-
-  # Kernel configuration (minimal)
-  kernelConfig = ''
-    # Architecture basics
-    CONFIG_64BIT=y
-    CONFIG_X86_64=y
-    CONFIG_SMP=y
-    CONFIG_CPU_SUP_INTEL=y
-    CONFIG_X86_LOCAL_APIC=y
-    CONFIG_X86_IO_APIC=y
-    CONFIG_X86_TSC=y
-
-    # TDX Guest Support (core requirement)
-    CONFIG_INTEL_TDX_GUEST=y
-    CONFIG_TDX_GUEST_DRIVER=y
-    CONFIG_CC_PLATFORM=y
-    CONFIG_ARCH_HAS_CC_PLATFORM=y
-
-    # Firecracker virtualization requirements
-    CONFIG_VIRTIO=y
-    CONFIG_VIRTIO_MENU=y
-    CONFIG_VIRTIO_MMIO=y
-    CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y
-    CONFIG_VIRTIO_BLK=y
-    CONFIG_VIRTIO_NET=y
-    CONFIG_VIRTIO_CONSOLE=y
-    CONFIG_HW_RANDOM_VIRTIO=y
-    CONFIG_VIRTIO_BALLOON=y
-    CONFIG_KVM_GUEST=y
-    CONFIG_PARAVIRT=y
-    CONFIG_PARAVIRT_SPINLOCKS=y
-    
-    # Additional network support for virtio
-    CONFIG_NETDEVICES=y
-    CONFIG_NET_CORE=y
-    CONFIG_ETHERNET=y
-
-    # Platform support (minimal)
-    CONFIG_ACPI=y
-    CONFIG_PCI=y
-    CONFIG_SERIAL_8250=y
-    CONFIG_SERIAL_8250_CONSOLE=y
-
-    # Basic security
-    CONFIG_SECURITY=y
-
-    # Minimal networking
-    CONFIG_NET=y
-    CONFIG_INET=y
-    CONFIG_PACKET=y
-    CONFIG_UNIX=y
-
-    # Essential filesystems
-    CONFIG_BINFMT_ELF=y
-    CONFIG_ELF_CORE=y
-    CONFIG_MMU=y
-    CONFIG_PROC_FS=y
-    CONFIG_SYSFS=y
-    CONFIG_DEVTMPFS=y
-    CONFIG_DEVTMPFS_MOUNT=y
-    CONFIG_TMPFS=y
-    CONFIG_BLK_DEV_INITRD=y
-    CONFIG_RD_GZIP=y
-    CONFIG_EXT4_FS=y
-
-    # TTY support (required for console)
-    CONFIG_TTY=y
-    CONFIG_VT=y
-    CONFIG_VT_CONSOLE=y
-
-    # Build configuration
-    CONFIG_BUILD_SALT=""
-    CONFIG_LOCALVERSION=""
-    CONFIG_LOCALVERSION_AUTO=n
-    CONFIG_STRIP_ASM_SYMS=y
-
-    # Disable everything else
-    # CONFIG_MODULES is not set
-    # CONFIG_DEBUG_INFO is not set
-    # CONFIG_BRIDGE is not set
-    # CONFIG_NETFILTER is not set
-    # CONFIG_NF_CONNTRACK is not set
-    # CONFIG_IP_NF_IPTABLES is not set
-    # CONFIG_TUN is not set
-    # CONFIG_NET_NS is not set
-    # CONFIG_UTS_NS is not set
-    # CONFIG_IPC_NS is not set
-    # CONFIG_USER_NS is not set
-    # CONFIG_PID_NS is not set
-    # CONFIG_SECCOMP is not set
-  '';
   
-  myBusybox = pkgs.pkgsStatic.busybox.override {
-  enableStatic = true;
-  enableMinimal = true;
-  extraConfig = ''
-    # Mandatory shell configuration
-    CONFIG_SH_IS_ASH y
-    CONFIG_ASH y
-    CONFIG_ASH_OPTIMIZE_FOR_SIZE y
-    
-    # Essential shell features
-    CONFIG_FEATURE_SH_MATH y
-    CONFIG_FEATURE_FANCY_ECHO y
-    
-    # Init system
-    CONFIG_INIT y
-    CONFIG_FEATURE_USE_INITTAB n
-    CONFIG_FEATURE_INIT_SYSLOG n
-    
-    # Core applets only
-    CONFIG_LS y
-    CONFIG_CP y
-    CONFIG_MV y
-    CONFIG_RM y
-    CONFIG_MKDIR y
-    CONFIG_CHMOD y
-    CONFIG_MOUNT y
-    CONFIG_UMOUNT y
-    CONFIG_KILL y
-    CONFIG_SLEEP y
-    CONFIG_CAT y
-    CONFIG_ECHO y
-    CONFIG_TRUE y
-    CONFIG_FALSE y
-    CONFIG_TEST y
-    CONFIG_PRINTF y
-    CONFIG_PS y
-    CONFIG_DMESG y
-    CONFIG_SYNC y
-    CONFIG_REBOOT y
-    CONFIG_HALT y
-    CONFIG_DIRNAME y
-    CONFIG_IP y
-    CONFIG_FEATURE_IP_ADDRESS y
-    CONFIG_FEATURE_IP_LINK y
-    CONFIG_FEATURE_IP_ROUTE y
-    CONFIG_IFCONFIG y
-    CONFIG_FEATURE_IFCONFIG_STATUS y
-    CONFIG_ROUTE y
-    CONFIG_NETSTAT y
-    CONFIG_PING y
-    
-    # Size optimizations
-    CONFIG_INSTALL_NO_USR y
-    CONFIG_FEATURE_PREFER_APPLETS y
-    CONFIG_FEATURE_VERBOSE_USAGE n
-    CONFIG_FEATURE_COMPRESS_USAGE n
-    CONFIG_UNICODE_SUPPORT n
-    CONFIG_LOCALE_SUPPORT n
-    CONFIG_FEATURE_EDITING n
-    CONFIG_FEATURE_TAB_COMPLETION n
-    CONFIG_FEATURE_COMMAND_HISTORY n
-  '';
-};
+  staticBusybox = pkgs.pkgsStatic.busybox.override {
+    enableStatic = true;
+  };
 
   staticZlib = pkgs.pkgsStatic.stdenv.mkDerivation rec {
     pname = "zlib-static";
@@ -201,16 +48,7 @@ let
     '';
     
     configurePhase = ''
-      # Configure OpenSSL with root prefix to avoid /nix/store in ENGINESDIR
-      ./config \
-        --prefix=/ \
-        --libdir=lib \
-        --openssldir=/ssl \
-        no-shared \
-        no-tests \
-        no-comp \
-        no-engine \
-        -Os
+      ./config --prefix=/ --libdir=lib --openssldir=/ssl no-shared no-tests no-comp no-engine -Os
     '';
     
     buildPhase = ''
@@ -244,7 +82,6 @@ let
       staticOpenSSL
     ];
     
-    # CRITICAL: Fumiyas exact method - complete isolation from Nix dependency system
     preConfigure = ''
       # Copy static libraries (zlib and OpenSSL separately since they're in different store paths)
       cp ${staticZlib}/lib/libz.a .
@@ -255,25 +92,9 @@ let
       cp -r ${staticZlib}/include .
       chmod -R u+w include/  # Make writable immediately
       
-      # Debug: Show what's in zlib include
-      echo "🔍 After zlib copy:"
-      find include -type f | head -10
-      
       # Then merge OpenSSL headers (this will add openssl/ subdirectory)
       cp -r ${staticOpenSSL}/include/* include/
       chmod -R u+w include/  # Ensure all merged headers are writable
-      
-      # Debug: Show final include structure
-      echo "🔍 After OpenSSL merge:"
-      find include -type f | head -20
-      echo "🔍 Looking for openssl directory:"
-      ls -la include/ | grep openssl || echo "No openssl directory found"
-      echo "🔍 Specifically looking for opensslv.h:"
-      ls -la include/openssl/opensslv.h || echo "opensslv.h NOT FOUND"
-      echo "🔍 All openssl headers:"
-      ls -la include/openssl/ | wc -l
-      echo "🔍 Current working directory during configure:"
-      pwd
       
       # CRITICAL: Clear ALL Nix environment variables that inject /nix/store paths
       unset NIX_CFLAGS_COMPILE
@@ -336,9 +157,6 @@ let
     '';
     
     installPhase = ''
-      runHook preInstall
-      
-      # Create output directories
       mkdir -p $out/bin $out/sbin
       
       # Copy client binaries to bin/
@@ -350,18 +168,10 @@ let
       for binary in sshd sshd-session sshd-auth; do
         [ -f "$binary" ] && cp "$binary" "$out/sbin/"
       done
-      
-      runHook postInstall
     '';
     
     phases = [ "unpackPhase" "patchPhase" "configurePhase" "buildPhase" "installPhase" ];
     
-    # CRITICAL: Explicitly prevent installPhase skipping
-    dontInstall = false;
-    buildCommand = null;
-    buildCommandPath = null;
-    
-    # Additional verification
     doCheck = true;
     checkPhase = ''
       echo "🧪 Final verification tests..."
@@ -382,398 +192,628 @@ let
     '';
     
     meta = with pkgs.lib; {
-      description = "Static OpenSSH built with Fumiyas proven approach";
+      description = "Static OpenSSH";
       platforms = platforms.linux;
       license = licenses.bsd2;
     };
   };
-
-
-  linuxHeaders = pkgs.stdenv.mkDerivation {
-    pname = "linux-headers";
-    version = kernelVersion;
-    src = kernelSrc;
-    
-    nativeBuildInputs = with pkgs; [ rsync ];
-    
-    preConfigure = ''
-      export REAL_OUT="$out"
-      unset out
-      export out=""
-      
-      export TMPDIR="$(mktemp -d)"
-      export HOME="$TMPDIR"
-      export XDG_CONFIG_HOME="$TMPDIR/.config"
-      
-      unset nixpkgs
-      export NIX_CFLAGS_COMPILE=""
-      export NIX_LDFLAGS=""
-      export NIX_CFLAGS_COMPILE_BEFORE=""
-      export NIX_LDFLAGS_BEFORE=""
-      
-      export KBUILD_BUILD_HOST="localhost"
-      export KBUILD_BUILD_USER="nixbld"  
-      export KBUILD_BUILD_TIMESTAMP="1980-01-01T00:00:00"
-      export SOURCE_DATE_EPOCH="315532800"
-      
-      export LC_ALL=C
-      export TZ=UTC
-    '';
-    
-    buildPhase = ''
-      make -j$(nproc)
-    '';
-    
-    installPhase = ''
-      runHook preInstall
-      
-      export out="$REAL_OUT"
-      echo "✅ Source-built Linux headers: $(du -sh $out | cut -f1)"
-      
-      runHook postInstall
-    '';
-  };
-
-  # Minimal kernel
-  minimalKernel = pkgs.stdenv.mkDerivation {
-    pname = "minimal-tdx-kernel";
-    version = kernelVersion;
-    src = kernelSrc;
-    
-    nativeBuildInputs = with pkgs; [
-      bc bison flex gmp libmpc mpfr perl python3
-      rsync gnutar gzip bzip2 xz cpio elfutils
-      ncurses pkg-config pahole
-    ];
-    
-    preConfigure = ''
-      export REAL_OUT="$out"
-      unset out
-      export out=""
-      
-      export TMPDIR="$(mktemp -d)"
-      export HOME="$TMPDIR"
-      export XDG_CONFIG_HOME="$TMPDIR/.config"
-      
-      unset nixpkgs
-      export NIX_CFLAGS_COMPILE=""
-      export NIX_LDFLAGS=""
-      export NIX_CFLAGS_COMPILE_BEFORE=""
-      export NIX_LDFLAGS_BEFORE=""
-      
-      export KBUILD_BUILD_HOST="localhost"
-      export KBUILD_BUILD_USER="nixbld"  
-      export KBUILD_BUILD_TIMESTAMP="1980-01-01T00:00:00"
-      export SOURCE_DATE_EPOCH="315532800"
-      
-      export INSTALL_MOD_PATH="/lib/modules"
-      export MODLIB="/lib/modules/${kernelVersion}"
-      export INSTALL_MOD_STRIP="1"
-      
-      export LC_ALL=C
-      export TZ=UTC
-      
-      cat > .config << 'EOF'
-${kernelConfig}
-EOF
-      
-      make olddefconfig ARCH=x86_64
-    '';
-    
-    buildPhase = ''
-      make -j$(nproc) \
-        ARCH=x86_64 \
-        CROSS_COMPILE="" \
-        HOSTCC=gcc \
-        HOSTCXX=g++ \
-        CC=gcc \
-        LD=ld \
-        AR=ar \
-        NM=nm \
-        STRIP=strip \
-        OBJCOPY=objcopy \
-        OBJDUMP=objdump \
-        READELF=readelf \
-        MODLIB="/lib/modules/${kernelVersion}" \
-        INSTALL_MOD_PATH="/lib/modules" \
-        KBUILD_BUILD_HOST="localhost" \
-        KBUILD_BUILD_USER="nixbld" \
-        KBUILD_BUILD_TIMESTAMP="1980-01-01T00:00:00" \
-        SOURCE_DATE_EPOCH="315532800" \
-        vmlinux
-    '';
-
-    installPhase = ''
-      export out="$REAL_OUT"
-      
-      mkdir -p $out
-      cp vmlinux $out/vmlinux
-      
-      echo "✅ Source-built kernel: $(numfmt --to=iec $(wc -c < $out/vmlinux))"
-    '';
-  };
-
-  # Enhanced init program with SSH support
+  
   initProgram = pkgs.writeText "init.c" ''
     #include <sys/mount.h>
-    #include <sys/wait.h>
-    #include <sys/time.h>
     #include <unistd.h>
     #include <stdlib.h>
     #include <stdio.h>
-    #include <time.h>
 
     int main() {
-        printf("🚀 Minimal TDX Static Userspace starting...\n");
-        
+        printf("🚀 TDX Static Userspace starting...\n");
+         
         // Mount essential filesystems
         mount("proc", "/proc", "proc", 0, NULL);
         mount("sysfs", "/sys", "sysfs", 0, NULL);
-        mount("devtmpfs", "/dev", "devtmpfs", 0, NULL);
+        mount("dev", "/dev", "devtmpfs", 0, NULL);
         mount("tmpfs", "/tmp", "tmpfs", 0, NULL);
         mount("tmpfs", "/run", "tmpfs", 0, NULL);
         mount("tmpfs", "/var", "tmpfs", 0, NULL);
-        
+         
         // Create required directories
-        system("/bin/mkdir -p /workspace");
-        system("/bin/mkdir -p /opt/runtime");
-        system("/bin/mkdir -p /tests");
-        system("/bin/mkdir -p /var/run");
-        system("/bin/mkdir -p /var/empty");
-        system("/bin/mkdir -p /etc/ssh");
+        system("/bin/mkdir -p /var/run /var/empty /etc/ssh /tools");
         
-        // Configure DNS resolution
-        printf("🌐 Configuring DNS resolution...\n");
-        system("/bin/echo 'nameserver 8.8.8.8' > /etc/resolv.conf");
-        system("/bin/echo 'nameserver 1.1.1.1' >> /etc/resolv.conf");
-        
-        // Configure SSL certificates for HTTPS
-        printf("🔒 Configuring SSL certificates...\n");
-        system("/bin/echo 'export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt' >> /etc/profile");
-        system("/bin/echo 'export SSL_CERT_DIR=/etc/ssl/certs' >> /etc/profile");
-        system("/bin/echo 'export CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt' >> /etc/profile");
-        
-        // Set system time to current time (approximate)
-        printf("🕐 Setting system time...\n");
-        struct timeval tv;
-        // Set to a reasonable current time (July 2025)
-        tv.tv_sec = 1753920000; // Approximately July 30, 2025
-        tv.tv_usec = 0;
-        if (settimeofday(&tv, NULL) == 0) {
-            printf("✅ System time set successfully\n");
-        } else {
-            printf("⚠️ Failed to set system time, continuing...\n");
+        // Mount tools disk if available
+        if (system("test -e /dev/vdb") == 0) {
+            printf("🔧 Mounting tools disk...\n");
+            if (mount("/dev/vdb", "/tools", "ext4", 0, NULL) == 0) {
+                printf("✅ Tools disk mounted at /tools\n");
+                system("export PATH=$PATH:/tools/bin");
+            } else {
+                printf("⚠️  Failed to mount tools disk\n");
+            }
         }
         
-        // Mount drives
-        printf("📁 Mounting code drive...\n");
-        mount("/dev/vda", "/workspace", "ext4", 0, NULL);
-        
-        printf("🦀 Mounting runtime libraries...\n");
-        mount("/dev/vdb", "/opt/runtime", "ext4", MS_RDONLY, NULL);
-        
-        // Generate ephemeral host keys
-        printf("🔑 Generating ephemeral SSH host keys...\n");
-        system("/bin/ssh-keygen -t rsa -b 2048 -f /etc/ssh/ssh_host_rsa_key -N \"\"");
-        system("/bin/ssh-keygen -t ed25519 -f /etc/ssh/ssh_host_ed25519_key -N \"\"");
-        
-        // Start SSH daemon
-        printf("🔌 Starting SSH daemon...\n");
+        // Generate SSH host keys and start daemon
+        printf("🔑 Setting up SSH...\n");
+        system("/bin/ssh-keygen -t rsa -b 2048 -f /etc/ssh/ssh_host_rsa_key -N \"\" >/dev/null");
+        system("/bin/ssh-keygen -t ed25519 -f /etc/ssh/ssh_host_ed25519_key -N \"\" >/dev/null");
         system("/sbin/sshd -f /etc/ssh/sshd_config");
         
-        // Configure and bring up the network interface
-        printf("🔌 Configuring network interface...\n");
-        
-        // Check what interfaces exist
-        printf("Checking for network interfaces...\n");
-        system("ls -la /sys/class/net/ || echo 'No /sys/class/net/'");
-        
-        // Try to bring up loopback first
-        printf("Bringing up loopback...\n");
-        system("ip link set dev lo up || echo 'Failed to bring up lo'");
-        
-        // Check if eth0 exists before trying to configure it
-        printf("Looking for eth0...\n");
+        // Configure network
+        printf("🔌 Configuring network...\n");
+        system("ip link set dev lo up");
         if (system("test -e /sys/class/net/eth0") == 0) {
-            printf("✅ eth0 interface found\n");
-            
-            // Use direct sysfs approach - most reliable method
-            printf("Configuring eth0 via sysfs...\n");
-            
-            // Bring up interface via sysfs
-            system("echo 1 > /sys/class/net/eth0/operstate 2>/dev/null || echo 'operstate failed'");
-            system("echo up > /sys/class/net/eth0/operstate 2>/dev/null || echo 'operstate up failed'");
-            
-            // Try the traditional approach
-            printf("Trying traditional network configuration...\n");
-            system("ip link set eth0 up 2>/dev/null || echo 'ip link failed'");
-            system("ip addr add 172.16.0.2/30 dev eth0 2>/dev/null || echo 'ip addr failed'");
-            system("ip route add default via 172.16.0.1 2>/dev/null || echo 'ip route failed'");
-            
-            printf("✅ Network configuration attempted\n");
-            
-        } else {
-            printf("❌ eth0 interface not found - virtio network driver issue\n");
-            printf("Available interfaces in /sys/class/net/:\n");
-            system("ls /sys/class/net/ || echo 'Cannot list interfaces'");
+            system("ip link set eth0 up");
+            system("ip addr add 10.0.2.15/24 dev eth0 2>/dev/null");
+            system("ip route add default via 10.0.2.2 2>/dev/null");
+            printf("✅ Network configured\n");
         }
         
-         printf("🔌 SSH: Port 22 (root, any public key accepted)\n");
-         printf("🐚 Dropping to BusyBox shell...\n");        
+        // Check TDX environment
+        if (system("test -e /sys/firmware/tdx_guest") == 0) {
+            printf("✅ TDX guest environment detected\n");
+        } else {
+            printf("❌ TDX not detected\n");
+        }
+        
+        printf("🔌 SSH: Port 22 (root, empty password)\n");
+        printf("🐚 Dropping to shell...\n");
+        
         // Drop to BusyBox shell
         execl("/bin/sh", "sh", NULL);
         return 0;
     }
   '';
 
-  compiledInit = pkgs.pkgsStatic.stdenv.mkDerivation {
-    pname = "compiled-init";
-    version = "1.0.0";
-    src = initProgram;
-    
-    unpackPhase = ''
-      runHook preUnpack
-      cp $src init.c
-      runHook postUnpack
-    '';
-    
-    buildPhase = ''
-      runHook preBuild
-      
-      $CC -Os -s init.c -o init
-      
-      runHook postBuild
-    '';
-    
-    installPhase = ''
-      runHook preInstall
-      
-      mkdir -p $out/bin
-      cp init $out/bin/init
-      
-      echo "✅ Source-built init: $(numfmt --to=iec $(wc -c < $out/bin/init))"
-      
-      runHook postInstall
-    '';
-  };
-
-  # Minimal filesystem with BusyBox and OpenSSH
-  minimalFilesystem = pkgs.runCommand "minimal-filesystem" {
-    nativeBuildInputs = [ pkgs.cpio pkgs.gzip ];
+  # Static init program compilation using nixpkgs patterns
+  compiledInit = pkgs.runCommand "static-init" {
+    nativeBuildInputs = [ pkgs.pkgsStatic.stdenv.cc ];
   } ''
-    echo "🏗️ Creating minimal static filesystem with SSH..."
+    mkdir -p $out/bin
+    cp ${initProgram} init.c
+    $CC -static -O2 -s init.c -o $out/bin/init
+  '';
+
+  staticRootfsDir = pkgs.runCommand "static-rootfs-dir" {
+  } ''
+    # Create minimal rootfs structure  
+    mkdir -p $out/{bin,sbin,usr/libexec,etc/ssh,etc/ssl/certs,proc,sys,dev,tmp,run,var}
     
-    mkdir -p rootfs/{bin,sbin,usr/libexec,proc,sys,dev,tmp,run,var,workspace,etc/ssh,etc/ssl/certs}
+    # Copy all binaries
+    cp ${compiledInit}/bin/init $out/init
+    cp ${staticBusybox}/bin/busybox $out/bin/busybox
+    cp ${staticOpenSSH}/bin/ssh-keygen $out/bin/ssh-keygen
+    cp ${staticOpenSSH}/bin/ssh-agent $out/bin/ssh-agent  
+    cp ${staticOpenSSH}/sbin/sshd $out/sbin/sshd
+    cp ${staticOpenSSH}/sbin/sshd-session $out/usr/libexec/sshd-session
+    cp ${staticOpenSSH}/sbin/sshd-auth $out/usr/libexec/sshd-auth
+    cp ${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt $out/etc/ssl/certs/ca-certificates.crt
     
-    # Copy BusyBox binary
-    cp ${myBusybox}/bin/busybox rootfs/bin/busybox
-    cp ${compiledInit}/bin/init rootfs/init
+    chmod 755 $out/init $out/bin/* $out/sbin/* $out/usr/libexec/*
     
-    # Copy OpenSSH binaries to correct locations per Makefile install rules
-    cp ${staticOpenSSH}/bin/ssh-keygen rootfs/bin/ssh-keygen
-    cp ${staticOpenSSH}/bin/ssh-agent rootfs/bin/ssh-agent
-    cp ${staticOpenSSH}/sbin/sshd rootfs/sbin/sshd
-    cp ${staticOpenSSH}/sbin/sshd-session rootfs/usr/libexec/sshd-session
-    cp ${staticOpenSSH}/sbin/sshd-auth rootfs/usr/libexec/sshd-auth
-    
-    # Copy CA certificates for SSL verification
-    echo "🔒 Adding CA certificates for SSL verification..."
-    cp ${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt rootfs/etc/ssl/certs/ca-certificates.crt
-    
-     echo "🚫 Keeping rootfs purely static - no dynamic dependencies"    
-    chmod 755 rootfs/bin/busybox rootfs/init rootfs/bin/ssh-keygen rootfs/bin/ssh-agent rootfs/sbin/sshd rootfs/usr/libexec/sshd-session rootfs/usr/libexec/sshd-auth
-    
-    # Create BusyBox symlinks for common commands
-    cd rootfs/bin
-    for cmd in sh ash ls cp mv rm mkdir chmod chown mount umount kill sleep cat echo true false test printf clear reset dmesg ps free uptime whoami id groups which basename dirname head tail wc sort uniq cut tr sed grep find xargs tee yes sync reboot halt poweroff ip; do
-      ln -sf busybox $cmd
+    # Create BusyBox symlinks (automatic for all applets, relative paths)
+    cd $out/bin
+    for applet in $(./busybox --list); do
+      ln -sf busybox "$applet"
     done
-    cd ../..
+    cd -
     
-    # Minimal passwd file with nobody user for SSH privilege separation
-    cat > rootfs/etc/passwd << 'EOF'
+    # Create config files
+    cat > $out/etc/passwd << 'EOF'
 root::0:0:root:/:/bin/sh
 nobody:x:65534:65534:nobody:/var/empty:/bin/false
 EOF
 
-    cat > rootfs/etc/group << 'EOF'
+    cat > $out/etc/group << 'EOF'  
 root:x:0:
 nobody:x:65534:
 EOF
 
-    # Create profile to set PATH for all users
-    cat > rootfs/etc/profile << 'EOF'
+    cat > $out/etc/profile << 'EOF'
 export PATH="/bin:/sbin:/usr/bin:/usr/sbin"
 EOF
     
-    # Minimal sshd_config optimized for static build - Option 4: Auto-accept any key
-    cat > rootfs/etc/ssh/sshd_config << 'EOF'
+    cat > $out/etc/ssh/sshd_config << 'EOF'
 Port 22
 PermitRootLogin yes
-
-# Use password authentication (most reliable for embedded systems)
 PasswordAuthentication yes
 PermitEmptyPasswords yes
 PubkeyAuthentication no
-
-# Disable other auth methods for clarity
-KbdInteractiveAuthentication no
-
 HostKey /etc/ssh/ssh_host_rsa_key
 HostKey /etc/ssh/ssh_host_ed25519_key
-PidFile /var/run/sshd.pid
 StrictModes no
-Subsystem sftp internal-sftp
 EOF
     
-    # Final verification
-    echo "🔍 Verifying binaries..."
-    echo "📋 BusyBox: $(file rootfs/bin/busybox)"
-    echo "📋 Init: $(file rootfs/init)"
-    echo "📋 SSH-keygen: $(file rootfs/bin/ssh-keygen)"
-    echo "📋 SSH-agent: $(file rootfs/bin/ssh-agent)"
-    echo "📋 SSHD: $(file rootfs/sbin/sshd)"
-    echo "📋 SSHD-session: $(file rootfs/usr/libexec/sshd-session)"
-    echo "📋 SSHD-auth: $(file rootfs/usr/libexec/sshd-auth)"
-    echo "📋 Static rootfs: No dynamic dependencies"    
-    # Create CPIO archive
-    cd rootfs
-    find . | cpio -o -H newc | gzip -9n > $out
-    
-    echo "✅ Minimal static filesystem with SSH: $(numfmt --to=iec $(wc -c < $out))"
+    echo "✅ Static rootfs directory: $(find $out -type f | wc -l) files"
   '';
+
+  staticInitramfs = pkgs.runCommand "static-initramfs" {
+    nativeBuildInputs = [ pkgs.cpio pkgs.gzip ];
+  } ''
+    cd ${staticRootfsDir}
+    find . | cpio -o -H newc | gzip -9n > $out
+    echo "✅ Static initramfs: $(numfmt --to=iec $(wc -c < $out))"
+  '';
+
+  # Unified Kernel Image (UKI) - bundles kernel + initrd + cmdline into single .efi
+  # Uses ukify for proper PE/COFF handling and TDX measured boot compatibility
+  unifiedKernelImage = pkgs.runCommand "unified-kernel-image" {
+    nativeBuildInputs = [ systemdWithUkify ];
+  } ''
+    mkdir -p $out
+    
+    # Create os-release file for ukify (required for .osrel section in UKI)
+    cat > os-release << 'EOF'
+ID=nixos
+NAME="TDX Guardian"
+VERSION="1.0"
+PRETTY_NAME="TDX Guardian 1.0"
+BUILD_ID="tdx-guardian-1.0"
+EOF
+    
+    # Use ukify (systemd's UKI builder) - handles all PE/COFF complexity correctly
+    # This ensures proper section alignment, VirtualSize, and PCR measurements for TDX
+    # No root= parameter - initramfs is the permanent root filesystem running from RAM
+    ukify build \
+      --linux=${guardianKernel}/bzImage \
+      --initrd=${staticInitramfs} \
+      --cmdline="init=/init console=ttyS0,115200 earlyprintk=serial,ttyS0,115200 debug ignore_loglevel rw" \
+      --os-release=@os-release \
+      --output=$out/BOOTX64.EFI
+    
+    echo "✅ Unified Kernel Image: $(numfmt --to=iec $(wc -c < $out/BOOTX64.EFI))"
+  '';
+
+  # Minimal kernel with modules disabled - using manual-config.nix directly
+  guardianKernel = let
+    version = "6.17";
+    modDirVersion = "6.17.0-custom";
+    
+    src = pkgs.fetchurl {
+      url = "mirror://kernel/linux/kernel/v6.x/linux-${version}.tar.xz";
+      sha256 = "sha256-m2BxZqHJmdgyYJgSEiL+sICiCjJTl1/N+i3pa6f3V6c=";
+    };
+    
+    kernelConfig = (buildLinux rec {
+      inherit version modDirVersion src;
+
+      defconfig = "allnoconfig";
+      enableCommonConfig = false;
+
+      structuredExtraConfig = with lib.kernel; {
+        # INTEL_TDX_GUEST Dependencies
+        "64BIT" = yes;
+        X86_64 = yes;
+        CPU_SUP_INTEL = yes;
+        X86_X2APIC = yes;
+
+        HYPERVISOR_GUEST = yes;
+        KVM_GUEST = yes;
+        PARAVIRT = yes;
+
+        ACPI = yes;
+        EFI = yes;
+        EFI_STUB = yes;
+
+        INTEL_TDX_GUEST = yes;
+
+        VIRT_DRIVERS = yes;
+        TDX_GUEST_DRIVER = yes;
+       
+        MMU = yes;
+        PCI = yes;
+        PCI_MSI = yes;
+        NET = yes;
+        NETDEVICES = yes;
+        
+        VIRTIO_MENU = yes;
+        VIRTIO_PCI = yes;
+        VIRTIO_BLK = yes;
+        VIRTIO_NET = yes;
+        VIRTIO_CONSOLE = yes;
+
+        BLOCK = yes;
+        BLK_DEV = yes;
+        BLK_DEV_LOOP = yes;
+        BLK_DEV_RAM = yes;
+        BLK_DEV_INITRD = yes;
+
+        # Enable Pseudo-filesystems
+        DEVTMPFS = yes;
+        TMPFS = yes;
+        PROC_FS = yes;
+        SYSFS = yes;
+
+        BINFMT_ELF = yes;           # Execute ELF binaries
+        BINFMT_SCRIPT = yes;        # Execute shell scripts
+
+        # Console/TTY support (for proper init)
+        PRINTK = yes;
+        TTY = yes;
+        SERIAL_8250 = yes;          # Serial console support
+        SERIAL_8250_CONSOLE = yes;  # Console on serial port
+       
+        # Enable Critical Filesystems
+        EXT4_FS = yes;
+        VFAT_FS = yes;
+
+        # Multicore & Optimizations
+        SMP = yes;
+        NR_CPUS = lib.kernel.freeform "64";  # Limit to 64 CPUs
+        SCHED_MC = yes;
+        SCHED_SMT = yes;
+        SCHED_CORE = yes;
+        
+        QUEUED_SPINLOCKS = yes;
+        QUEUED_RWLOCKS = yes;
+        TREE_RCU = yes;  # RCU for better SMP scalability
+
+        IRQ_TIME_ACCOUNTING = yes;
+        PREEMPT = yes;
+        HZ_1000 = yes;
+        NO_HZ_IDLE = yes;
+        NUMA = yes;
+
+        TRANSPARENT_HUGEPAGE = yes;
+        COMPACTION = yes;
+        
+        # Build configuration
+        BUILD_SALT = lib.kernel.freeform "";
+        LOCALVERSION = lib.kernel.freeform "-custom";
+        LOCALVERSION_AUTO = no;
+        STRIP_ASM_SYMS = yes;
+
+        # Development & Testing Configs
+        NAMESPACES = yes;  # Namespaces needed by nix bundles
+        UTS_NS = yes;
+        PID_NS = yes;
+        NET_NS = yes;
+        USER_NS = yes;
+        PERF_EVENTS = yes;
+      };
+    }).passthru.configfile;
+  in
+    # This mess is to override the CONFIG_MODULES=y in generic.nix while still enabling the structuredExtraConfig
+    (pkgs.callPackage "${pkgs.path}/pkgs/os-specific/linux/kernel/manual-config.nix" {}) {
+      inherit version modDirVersion src;
+    
+      configfile = kernelConfig;
+    
+      # Override the forced config to disable modules
+      config = {
+        CONFIG_MODULES = "n";
+        CONFIG_FW_LOADER = "y"; 
+        CONFIG_RUST = "n";
+      };
+    };
+
+
+  edk2-tdx = 
+  let
+    srcWithVendoring = fetchFromGitHub {
+      owner = "tianocore";
+      repo = "edk2";
+      rev = "edk2-stable202505";
+      fetchSubmodules = true;
+      hash = "sha256-VuiEqVpG/k7pfy0cOC6XmY+8NBtU/OHdDB9Y52tyNe8=";
+    };
+  in
+  stdenv.mkDerivation {
+    name = "edk2-tdx-debug";
+
+    # Step 2: Apply patches while preserving submodules (same pattern as nixpkgs)
+    src = applyPatches {
+      name = "edk2-tdx-202505-unvendored-src";
+      src = srcWithVendoring;
+      
+      patches = [
+        # Apply cross-compilation patches from nixpkgs
+        (fetchpatch {
+          url = "https://src.fedoraproject.org/rpms/edk2/raw/08f2354cd280b4ce5a7888aa85cf520e042955c3/f/0021-Tweak-the-tools_def-to-support-cross-compiling.patch";
+          hash = "sha256-E1/fiFNVx0aB1kOej2DJ2DlBIs9tAAcxoedym2Zhjxw=";
+        })
+        (fetchpatch {
+          name = "fix-cross-compilation-antlr-dlg.patch";
+          url = "https://github.com/tianocore/edk2/commit/a34ff4a8f69a7b8a52b9b299153a8fac702c7df1.patch";
+          hash = "sha256-u+niqwjuLV5tNPykW4xhb7PW2XvUmXhx5uvftG1UIbU=";
+        })
+      ];
+
+      # Apply nixpkgs clang fix
+      postPatch = ''
+        substituteInPlace BaseTools/Conf/tools_def.template --replace-fail \
+          'DEFINE CLANGPDB_WARNING_OVERRIDES    = ' \
+          'DEFINE CLANGPDB_WARNING_OVERRIDES    = -Wno-unneeded-internal-declaration '
+      '';
+    };
+
+    nativeBuildInputs = [ 
+      python3 nasm perl bc acpica-tools
+    ];
+    buildInputs = [ util-linuxMinimal util-linuxMinimal.dev ];
+    
+    # Follow nixpkgs pattern for cross-compilation
+    depsBuildBuild = [ buildPackages.stdenv.cc buildPackages.bash ];
+    depsHostHost = [ ];  # No host dependencies needed for firmware
+    strictDeps = true;
+    
+    # Set the GCC prefix for cross-compilation (critical for deterministic builds)
+    GCC5_X64_PREFIX = stdenv.cc.targetPrefix;
+    
+    # Ensure Python uses the build platform's interpreter
+    PYTHON_COMMAND = "${buildPackages.python3}/bin/python3";
+
+    # Enable same compiler flags as nixpkgs
+    env.NIX_CFLAGS_COMPILE = 
+      "-Wno-return-type" + 
+      lib.optionalString (stdenv.cc.isGNU) " -Wno-error=stringop-truncation";
+
+    hardeningDisable = [
+      "format"
+      "fortify"
+    ];
+
+    preConfigure = ''
+      export WORKSPACE="$PWD"
+      export PACKAGES_PATH="$WORKSPACE"
+      export EDK_TOOLS_PATH="$WORKSPACE/BaseTools"
+      
+      # Set build environment for deterministic cross-compilation
+      export BUILD_CC="${buildPackages.stdenv.cc}/bin/gcc"
+      export CC="${stdenv.cc}/bin/${stdenv.cc.targetPrefix}gcc"
+      export CXX="${stdenv.cc}/bin/${stdenv.cc.targetPrefix}g++"
+      export AR="${stdenv.cc.bintools.bintools}/bin/${stdenv.cc.targetPrefix}ar"
+      export LD="${stdenv.cc.bintools.bintools}/bin/${stdenv.cc.targetPrefix}ld"
+      
+      # Verify submodules are present
+      if [ ! -f CryptoPkg/Library/OpensslLib/openssl/README.md ]; then
+        echo "❌ OpenSSL submodule missing!"
+        echo "Available files in openssl directory:"
+        ls -la CryptoPkg/Library/OpensslLib/openssl/ || echo "Directory doesn't exist"
+        exit 1
+      fi
+      
+      echo "✅ OpenSSL submodule verified"
+    '';
+
+    buildPhase = ''
+      runHook preBuild
+      
+      # Build BaseTools with proper cross-compilation support
+      make -C BaseTools \
+        CC="${buildPackages.stdenv.cc}/bin/gcc" \
+        CXX="${buildPackages.stdenv.cc}/bin/g++" \
+        AS="${buildPackages.stdenv.cc}/bin/as" \
+        AR="${buildPackages.stdenv.cc.bintools.bintools}/bin/ar" \
+        LD="${buildPackages.stdenv.cc.bintools.bintools}/bin/ld" \
+        -j$(nproc)
+      
+      # CRITICAL: Patch the BaseTools wrapper scripts for Nix environment
+      # This fixes the "cannot execute: required file not found" error
+      for i in BaseTools/BinWrappers/PosixLike/*; do
+        if [ -f "$i" ]; then
+          chmod +x "$i"
+          patchShebangs --build "$i"
+        fi
+      done
+      
+      # Also patch any Python scripts in BaseTools
+      patchShebangs --build BaseTools/BinPipWrappers/PosixLike/* || true
+      patchShebangs --build BaseTools/Source/Python/* || true
+      
+      source ./edksetup.sh BaseTools
+      
+      echo "🔧 Building TDX Debug firmware using IntelTdx platform..."
+      
+      # Use proper build flags with parallelization  
+      build -a X64 -b DEBUG -t GCC5 -p OvmfPkg/IntelTdx/IntelTdxX64.dsc -n $(nproc) \
+        -D SECURE_BOOT_ENABLE=FALSE \
+        -D BUILD_SHELL=TRUE
+        
+      runHook postBuild
+    '';
+
+    installPhase = ''
+      runHook preInstall
+      
+      mkdir -p $out/share/edk2-tdx/debug
+      
+      # Copy from CORRECT output directory (Build/IntelTdx, not Build/OvmfX64)
+      if [ -f Build/IntelTdx/DEBUG_GCC5/FV/OVMF.fd ]; then
+        cp Build/IntelTdx/DEBUG_GCC5/FV/OVMF.fd $out/share/edk2-tdx/debug/
+        echo "✅ TDX Debug firmware: $(numfmt --to=iec $(wc -c < $out/share/edk2-tdx/debug/OVMF.fd))"
+      else
+        echo "❌ TDX Debug firmware not found at Build/IntelTdx/DEBUG_GCC5/FV/OVMF.fd"
+        echo "Available files in Build/:"
+        find Build -name "*.fd" 2>/dev/null || echo "No .fd files found"
+        exit 1
+      fi
+      
+      runHook postInstall
+    '';
+    
+    enableParallelBuilding = true;
+    
+    meta = with lib; {
+      description = "EDK2 TDX Debug firmware with proper submodule handling";
+      platforms = platforms.linux;
+      license = licenses.bsd2;
+    };
+  };
+  tdx-boot-image = stdenv.mkDerivation {
+    name = "tdx-boot-image";
+    dontUnpack = true;
+    buildInputs = [
+      mtools 
+      util-linuxMinimal
+      dosfstools
+    ];
+    
+    buildPhase = ''
+      DISK_SIZE=$((32 * 1024 * 1024))
+      SECTOR_SIZE=512
+      
+      GPT_START=2048
+      TOTAL_SECTORS=$((DISK_SIZE / SECTOR_SIZE))
+      GPT_END_RESERVED=34
+      USABLE_END=$((TOTAL_SECTORS - GPT_END_RESERVED - 1))
+      
+      PART_SECTORS=$((USABLE_END - GPT_START + 1))
+      
+      OUTPUT_IMAGE="boot.img"
+      
+      echo "Creating minimal UKI boot disk ($(($DISK_SIZE / 1024 / 1024))MB)..."
+      dd if=/dev/zero of="$OUTPUT_IMAGE" bs=1M count=$(($DISK_SIZE / 1024 / 1024)) status=progress
+      
+      echo "Creating GPT partition table with ESP..."
+      sfdisk "$OUTPUT_IMAGE" <<EOF
+label: gpt
+start=$GPT_START, size=$PART_SECTORS, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="EFI System"
+EOF
+     
+      echo "Creating FAT32 filesystem in ESP..."
+      mkfs.vfat -F 32 -n "ESP" --offset $GPT_START "$OUTPUT_IMAGE" $PART_SECTORS
+
+      ESP_OFFSET=$((GPT_START * SECTOR_SIZE))
+      
+      echo "Populating ESP with UKI..."
+      
+      mmd -i "$OUTPUT_IMAGE@@$ESP_OFFSET" ::/EFI
+      mmd -i "$OUTPUT_IMAGE@@$ESP_OFFSET" ::/EFI/BOOT
+      
+      mcopy -i "$OUTPUT_IMAGE@@$ESP_OFFSET" "${unifiedKernelImage}/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
+      
+      echo "Verifying ESP contents..."
+      mdir -i "$OUTPUT_IMAGE@@$ESP_OFFSET" ::/EFI/BOOT/
+      
+      echo ""
+      echo "✅ TDX UKI Boot Image: $(numfmt --to=iec $(wc -c < $OUTPUT_IMAGE))"
+      echo ""
+      echo "Components:"
+      echo "  • Unified Kernel Image (kernel + initramfs + cmdline)"
+      echo "  • All components measured atomically into RTMR[1]"
+      echo "  • Initramfs is permanent root filesystem (RAM-only)"
+      echo ""
+      echo "Boot: OVMF → UKI → Extract initramfs → /init"
+      '';
+
+      installPhase = ''
+        mkdir -p $out
+        cp boot.img $out/boot.img
+        echo "✅ Final image: $(numfmt --to=iec $(wc -c < $out/boot.img))"
+      '';
+  };
+
+  toolsDiskImage = stdenv.mkDerivation {
+    name = "tools-disk-image";
+    
+    # vm-tools directory contains dereferenced binaries (not symlinks)
+    # Created by: ./dereference-bundles.sh
+    src = ../vm-tools;
+    
+    nativeBuildInputs = [ e2fsprogs ];
+    
+    dontUnpack = true;
+    
+    buildPhase = ''
+      mkdir -p tools/bin
+      
+      echo "📦 Copying pre-bundled tools from vm-tools/"
+      
+      # Copy all executables from vm-tools/
+      for tool in $src/*; do
+        if [ -f "$tool" ]; then
+          basename=$(basename "$tool")
+          # Skip README files
+          if [[ ! "$basename" =~ \.(md|txt|rst)$ ]]; then
+            echo "  Copying $basename..."
+            cp -v "$tool" tools/bin/"$basename"
+            chmod +x tools/bin/"$basename"
+            echo "  ✅ $basename: $(numfmt --to=iec $(stat -c%s tools/bin/$basename))"
+          fi
+        fi
+      done
+      
+      echo ""
+      echo "✅ Bundled tools ready:"
+      ls -lh tools/bin/
+      echo ""
+      
+      echo "🔧 Creating tools disk image..."
+      DISK_SIZE=$((2 * 1024 * 1024 * 1024))  # 2 GB for bundles
+      OUTPUT_IMAGE="tools.img"
+      
+      dd if=/dev/zero of="$OUTPUT_IMAGE" bs=1M count=$(($DISK_SIZE / 1024 / 1024)) status=progress
+      mkfs.ext4 -L "TOOLS" -d tools "$OUTPUT_IMAGE"
+      
+      echo "✅ Tools disk image: $(numfmt --to=iec $(wc -c < $OUTPUT_IMAGE))"
+    '';
+
+    installPhase = ''
+      mkdir -p $out
+      cp tools.img $out/tools.img
+      echo "✅ Final tools image: $(numfmt --to=iec $(wc -c < $out/tools.img))"
+    '';
+  };
+
+  vm_launch_script = stdenv.mkDerivation {
+    installPhase = ''
+      cat > tdx-vm-launch.sh << EOF
+      #!/usr/bin/env bash
+      exec qemu-system-x86_64 \
+        -accel kvm \
+        -cpu host \
+        -object tdx-guest,id=tdx0 \
+        -machine q35,kernel-irqchip=split,confidential-guest-support=tdx0 \
+        -bios "$OVMF_PATH" \
+        -m 4G \
+        -smp 2 \
+        -drive "file=$IMAGE,format=raw,if=virtio" \
+        -netdev user,id=net0,hostfwd=tcp::2222-:22 \
+        -device virtio-net-pci,netdev=net0 \
+        -serial stdio \
+        -nographic
+
+      EOF
+
+      chmod +x tdx-vm-launch.sh
+      echo "✅ TDX VM Launch Script created: tdx-vm-launch.sh"
+      '';
+  };
 
 in pkgs.stdenv.mkDerivation {
   pname = "tdx-vm-artifacts";
-  version = "1.0.0";
+  version = "1.0.3";
   
-  buildCommand = ''
+  dontUnpack = true;
+  
+  installPhase = ''
+    runHook preInstall
+    
     mkdir -p $out
     
-    # Copy 3 core artifacts
-    cp ${minimalKernel}/vmlinux $out/vmlinux
-    cp ${minimalFilesystem} $out/rootfs.img
-    cp ${cargoToolchain} $out/cargo-toolchain.ext4
+    cp ${guardianKernel}/bzImage $out/bzImage
+    cp ${staticInitramfs} $out/rootfs.img
+    cp ${edk2-tdx}/share/edk2-tdx/debug/OVMF.fd $out/OVMF_DEBUG.fd
+    cp ${tdx-boot-image}/boot.img $out/boot.img
+    cp ${toolsDiskImage}/tools.img $out/tools.img
     
     echo ""
     echo "🎉 TDX VM ARTIFACTS 🎉"
     echo ""
-    echo "📦 vmlinux: $(numfmt --to=iec $(wc -c < $out/vmlinux))"
+    echo "📦 bzImage: $(numfmt --to=iec $(wc -c < $out/bzImage))"
     echo "📦 rootfs.img: $(numfmt --to=iec $(wc -c < $out/rootfs.img))"
-    echo "📦 cargo-toolchain.ext4: $(numfmt --to=iec $(wc -c < $out/cargo-toolchain.ext4))"
-    echo "📦 Total: $(numfmt --to=iec $(($(wc -c < $out/vmlinux) + $(wc -c < $out/rootfs.img) + $(wc -c < $out/cargo-toolchain.ext4))))"
+    echo "📦 OVMF_DEBUG.fd: $(numfmt --to=iec $(wc -c < $out/OVMF_DEBUG.fd))"
+    echo "📦 boot.img: $(numfmt --to=iec $(wc -c < $out/boot.img))"
+    echo "📦 tools.img: $(numfmt --to=iec $(wc -c < $out/tools.img))"
+    
     echo ""
-    echo "✅ Static kernel (vmlinux)"
-    echo "✅ Pure static userspace (rootfs.img)"
-    echo "✅ Runtime-only filesystem (cargo-toolchain.ext4)"
+    echo "📁 Structure:"
+    echo "   ├── bzImage          (kernel)"
+    echo "   ├── rootfs.img       (initramfs)"
+    echo "   ├── OVMF_DEBUG.fd    (TDX firmware)"
+    echo "   ├── boot.img         (GPT disk with UKI)"
+    echo "   └── tools.img        (Development tools)"
     echo ""
-    echo "🚀 Boot with: vmlinux + rootfs.img + cargo-toolchain.ext4"
-    echo "🔌 SSH: root@<ip> (empty password - just press Enter)"
+    echo "🚀 Mount tools.img as second virtio disk: -drive file=result/tools.img,format=raw,if=virtio"
+    echo ""
+    
+    runHook postInstall
   '';
-  
-  meta = with pkgs.lib; {
-    description = "Minimal TDX static userspace with working OpenSSH and runtime libraries";
-    platforms = platforms.linux;
-    license = licenses.mit;
-  };
 }

@@ -3,7 +3,7 @@ import os
 import time
 import yaml
 from pathlib import Path
-from typing import Generator, Union, Dict
+from typing import Generator, Union, Dict, overload, Literal, Optional
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -51,9 +51,25 @@ class TeeLogger:
             self.log_file = None
 
 
+@overload
+def remote_execute(
+    config: dict, 
+    command: str, 
+    streaming: Literal[False] = False, 
+    timeout: int = 300
+) -> SSHResult: ...
+
+@overload  
+def remote_execute(
+    config: dict,
+    command: str, 
+    streaming: Literal[True], 
+    timeout: int = 300
+) -> Generator[str, None, None]: ...
+
 def remote_execute(
     config: dict, command: str, streaming: bool = False, timeout: int = 300
-) -> Union[SSHResult, Generator[str, None, int]]:
+) -> Union[SSHResult, Generator[str, None, None]]:
     start_time = time.time()
     remote = config["remote"]
 
@@ -62,30 +78,16 @@ def remote_execute(
     port = remote.get("port", 22)
     ssh_key = remote["ssh_key"]
 
-    # Create socket path
-    socket_dir = Path.home() / ".ssh" / "masters"
-    socket_dir.mkdir(exist_ok=True)
-    socket_path = socket_dir / f"{user}@{host}-{port}"
-
-    # Build SSH command
+    # Build SSH command with connection multiplexing
     ssh_args = [
         "ssh",
-        "-o",
-        "ControlMaster=auto",
-        "-o",
-        f"ControlPath={socket_path}",
-        "-o",
-        "ControlPersist=10m",
-        "-o",
-        "ConnectTimeout=10",
-        "-o",
-        "StrictHostKeyChecking=accept-new",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "RemoteCommand=none",  # Override any RemoteCommand in SSH config
-        "-o",
-        "RequestTTY=no",  # Override RequestTTY
+        "-o", "ConnectTimeout=10",
+        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "BatchMode=yes",
+        "-o", "RemoteCommand=none",
+        "-o", "ControlMaster=auto",
+        "-o", "ControlPath=~/.ssh/guardian-control-%r@%h:%p",
+        "-o", "ControlPersist=10m",
     ]
 
     if ssh_key:
@@ -110,160 +112,163 @@ def _run_command(ssh_args, timeout, start_time):
 
 def _stream_command(ssh_args, timeout):
     process = subprocess.Popen(ssh_args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+    
+    try:
+        if process.stdout:
+            for line in iter(process.stdout.readline, ""):
+                if line:
+                    yield line.rstrip()
+    finally:
+        process.wait(timeout=timeout)
 
-    for line in iter(process.stdout.readline, ""):
-        if line:
-            yield line.rstrip()
 
-    return process.wait(timeout=timeout)
-
-
-def remote_interactive_ssh(config: dict, target_command: str = None):
-    """Interactive SSH - direct connection to VM through ProxyCommand"""
-    remote = config["remote"]
-    host = remote["host"]
-    user = remote["username"]
-    port = remote.get("port", 22)
-    ssh_key = remote["ssh_key"]
-
-    # Build SSH command with ProxyCommand to tunnel through remote host
-    ssh_args = [
-        "ssh",
-        "-o",
-        "StrictHostKeyChecking=no",
-        "-o",
-        "UserKnownHostsFile=/dev/null",
-        "-o",
-        "ConnectTimeout=10",
-        "-o",
-        "PubkeyAuthentication=no",  # VM disables pubkey auth
-        "-o",
-        "PasswordAuthentication=yes",  # VM uses password auth
-        "-o",
-        "PreferredAuthentications=password",  # Force password auth
+def get_ssh_control_options():
+    """Get SSH ControlMaster options for connection multiplexing"""
+    return [
+        "-o", "ControlMaster=auto",
+        "-o", "ControlPath=~/.ssh/guardian-control-%r@%h:%p",
+        "-o", "ControlPersist=10m",
     ]
 
-    # Request TTY for interactive sessions
-    if not target_command:
-        ssh_args.extend(["-t"])
 
-    # Add ProxyCommand to tunnel through remote host
-    proxy_cmd = f"ssh -i {ssh_key} -o StrictHostKeyChecking=accept-new -W %h:%p {user}@{host}"
-    if port != 22:
-        proxy_cmd = f"ssh -i {ssh_key} -p {port} -o StrictHostKeyChecking=accept-new -W %h:%p {user}@{host}"
+def build_guest_ssh_command(config: dict, command: str, interactive: bool = False) -> list:
+    """Build SSH command to connect to guest VM via ProxyJump with multiplexing"""
+    remote = config["remote"]
+    
+    ssh_args = ["ssh"]
+    ssh_args.extend(["-i", remote["ssh_key"]])
+    ssh_args.extend(["-o", "StrictHostKeyChecking=no"])
+    ssh_args.extend(["-o", "UserKnownHostsFile=/dev/null"])
+    ssh_args.extend(get_ssh_control_options())
+    ssh_args.extend(["-o", f"ProxyJump={remote['username']}@{remote['host']}"])
+    ssh_args.extend(["-p", "2222"])
+    
+    if interactive:
+        ssh_args.append("-t")
+    
+    ssh_args.append("root@localhost")
+    ssh_args.append(command)
+    
+    return ssh_args
 
-    ssh_args.extend(["-o", f"ProxyCommand={proxy_cmd}"])
 
-    if target_command:
-        ssh_args.extend(["root@172.16.0.2", target_command])
+def guest_execute(config: dict, command: str, streaming: bool = False, timeout: int = 300) -> Union[SSHResult, Generator[str, None, None]]:
+    """Execute command in guest VM via ProxyJump"""
+    start_time = time.time()
+    ssh_args = build_guest_ssh_command(config, command)
+    
+    if streaming:
+        return _stream_command(ssh_args, timeout)
     else:
-        # Direct interactive session to VM
-        ssh_args.append("root@172.16.0.2")
-
-    return subprocess.run(ssh_args)
+        return _run_command(ssh_args, timeout, start_time)
 
 
-def sync_current_state(display):
-    """Sync current git state to remote host"""
+def remote_interactive_ssh(config: dict, target_command: Optional[str] = None):
+    """Interactive SSH to guest VM through ProxyJump"""
+    remote = config["remote"]
+    
+    ssh_cmd = ["ssh"]
+    ssh_cmd.extend(["-i", remote["ssh_key"]])
+    ssh_cmd.extend(["-o", "StrictHostKeyChecking=no"])
+    ssh_cmd.extend(get_ssh_control_options())
+    ssh_cmd.extend(["-o", f"ProxyJump={remote['username']}@{remote['host']}"])
+    ssh_cmd.extend(["-p", "2222"])
+    ssh_cmd.append("-t")
+    ssh_cmd.append("root@localhost")
+    
+    if target_command:
+        ssh_cmd.append(target_command)
+    
+    return subprocess.run(ssh_cmd)
+
+
+def sync_to_guest_vm(display):
+    """Sync local workspace directly to guest VM via ProxyJump"""
     import subprocess
-    import tempfile
-    import os
-
     config = load_config()
-    workspace = config["paths"]["workspace"]
-
+    remote = config["remote"]
+    
     try:
-        if subprocess.run(["git", "rev-parse", "--git-dir"], capture_output=True).returncode != 0:
-            display.add_output("❌ Not in a git repository", important=True)
-            return False
-
-        display.add_output("📊 Checking for local changes...")
-
-        has_changes = bool(
-            subprocess.run(["git", "status", "--porcelain"], capture_output=True, text=True).stdout.strip()
+        display.add_output("📤 Syncing to guest VM via ProxyJump...")
+        
+        rsync_cmd = f"""
+        rsync -avz --delete \
+          -e "ssh -i {remote['ssh_key']} -o StrictHostKeyChecking=no -o ControlMaster=auto -o ControlPath=~/.ssh/guardian-control-%r@%h:%p -o ControlPersist=10m -o ProxyJump={remote['username']}@{remote['host']} -p 2222" \
+          --include='crates/***' \
+          --include='tests/***' \
+          --include='Cargo.toml' \
+          --include='Cargo.lock' \
+          --include='rust-toolchain.toml' \
+          --include='pyproject.toml' \
+          --exclude='*' \
+          ./ root@localhost:/workspace/ 2>&1 | sed 's/^/[dim]/' | sed 's|$|[/dim]|'
+        """
+        
+        process = subprocess.Popen(
+            rsync_cmd,
+            shell=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1
         )
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            bundle_path = os.path.join(temp_dir, "sync.bundle")
-
-            if has_changes:
-                display.add_output("📦 Creating stash...")
-                result = subprocess.run(["git", "stash", "push", "-u", "-m", "sync"], capture_output=True, text=True)
-                if result.returncode != 0:
-                    return False
-
-                display.add_output("📦 Creating git bundle...")
-                result = subprocess.run(
-                    ["git", "bundle", "create", bundle_path, "HEAD", "refs/stash"], capture_output=True, text=True
-                )
-
-                display.add_output("🔄 Restoring working tree...")
-                subprocess.run(["git", "stash", "pop"], capture_output=True)
-            else:
-                display.add_output("📦 Creating git bundle...")
-                result = subprocess.run(
-                    ["git", "bundle", "create", bundle_path, "HEAD"], capture_output=True, text=True
-                )
-
-            if result.returncode != 0:
-                display.add_output(f"❌ Bundle creation failed: {result.stderr}", important=True)
-                return False
-
-            display.add_output("📤 Transferring bundle to remote host...")
-
-            remote = config["remote"]
-            scp_result = subprocess.run(
-                [
-                    "scp",
-                    "-i",
-                    remote["ssh_key"],
-                    bundle_path,
-                    f"{remote['username']}@{remote['host']}:/tmp/sync.bundle",
-                ],
-                capture_output=True,
-            )
-
-            if scp_result.returncode != 0:
-                display.add_output("❌ Transfer failed", important=True)
-                return False
-
-            display.add_output("🏗️ Initializing remote workspace...")
-
-            init_cmd = f"mkdir -p {workspace} && cd {workspace} && (git status >/dev/null 2>&1 || (git init && git config user.email guardian@localhost && git config user.name Guardian))"
-            remote_execute(config, init_cmd)
-
-            if has_changes:
-                display.add_output("🔀 Applying changes...")
-                apply_cmd = f"""cd {workspace} &&
-                    git fetch --force /tmp/sync.bundle HEAD:temp refs/stash:refs/stash &&
-                    git reset --hard temp &&
-                    git diff refs/stash^1 refs/stash | git apply --whitespace=fix &&
-                    rm /tmp/sync.bundle"""
-            else:
-                display.add_output("🔀 Applying changes...")
-                apply_cmd = f"""cd {workspace} &&
-                    git fetch --force /tmp/sync.bundle &&
-                    git reset --hard FETCH_HEAD &&
-                    rm /tmp/sync.bundle"""
-
-            result = remote_execute(config, apply_cmd)
-            if result.returncode != 0:
-                error_msg = result.stderr or result.stdout or "Unknown error"
-                display.add_output(f"❌ Apply failed: {error_msg}", important=True)
-                return False
-
-            display.add_output("✅ Sync completed successfully")
-
-            return True
-
-    except subprocess.CalledProcessError as e:
-        error_msg = f"❌ Git operation failed: {e}"
-        display.add_output(error_msg, important=True)
+        
+        assert process.stdout is not None
+        for line in iter(process.stdout.readline, ""):
+            if line:
+                display.add_output(line.rstrip())
+        
+        process.wait(timeout=300)
+        
+        if process.returncode != 0:
+            display.add_output(f"❌ Sync failed")
+            return False
+        
+        display.add_output("✅ Code synced to guest VM")
+        return True
+        
+    except subprocess.TimeoutExpired:
+        display.add_output("❌ Sync timeout")
         return False
     except Exception as e:
-        error_msg = f"❌ Sync failed: {e}"
-        display.add_output(error_msg, important=True)
+        display.add_output(f"❌ Sync failed: {e}")
         return False
+
+
+def sync_nixos_tdx_to_remote(display, config):
+    """Sync nixos-tdx directory to remote host"""
+    import subprocess
+    remote = config["remote"]
+    
+    display.add_output("📤 Syncing nixos-tdx to remote host...")
+    
+    rsync_cmd = f"""
+    rsync -avz --delete \
+      --exclude result* --exclude guest-vm-result \
+      -e "ssh -i {remote['ssh_key']}" \
+      ./nixos-tdx/ {remote['username']}@{remote['host']}:~/nixos-tdx/ 2>&1 | sed 's/^/[dim]/' | sed 's|$|[/dim]|'
+    """
+    
+    process = subprocess.Popen(
+        rsync_cmd,
+        shell=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1
+    )
+    
+    assert process.stdout is not None
+    for line in iter(process.stdout.readline, ""):
+        if line:
+            display.add_output(line.rstrip())
+    
+    process.wait(timeout=300)
+    
+    if process.returncode != 0:
+        raise Exception("Sync failed")
+    
+    display.add_output("✅ nixos-tdx synced")
 
 
 def format_table(rows, headers=None):

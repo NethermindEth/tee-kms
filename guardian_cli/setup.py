@@ -46,17 +46,14 @@ class GuardianSetup:
             client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
             client.connect(hostname=host, username=username, key_filename=ssh_key, timeout=10)
 
-            setup_cmd = f"""
-            mkdir -p {workspace}/{{tests,logs,vms,images,vm-configs}} &&
-            python3 -m pip install --user pytest pytest-asyncio aiohttp requests
-            """
+            setup_cmd = f"mkdir -p {workspace}/{{tests,logs}}"
 
             click.echo("📦 Setting up workspace...")
             stdin, stdout, stderr = client.exec_command(setup_cmd)
             exit_status = stdout.channel.recv_exit_status()
 
             if exit_status != 0:
-                raise Exception("Setup failed")
+                raise Exception("Workspace creation failed")
 
             click.echo("✅ Setup complete")
             client.close()
@@ -65,9 +62,7 @@ class GuardianSetup:
                 "remote": {"host": host, "username": username, "port": 22, "ssh_key": ssh_key},
                 "paths": {
                     "workspace": workspace,
-                    "vm_configs": f"{workspace}/vm-configs",
                     "logs": f"{workspace}/logs",
-                    "firecracker": f"{workspace}/firecracker",
                 },
                 "connection": {"pool_size": 3, "keepalive_interval": 30, "timeout": 300},
             }
@@ -79,16 +74,16 @@ class GuardianSetup:
             click.echo(f"👤 Username: {config['remote']['username']}")
             click.echo(f"📁 Workspace: {config['paths']['workspace']}")
 
-            click.echo("\n🌐 Network Configuration:")
-            click.echo("Network setup will be handled automatically on the remote host when needed.")
-            click.echo("No local network configuration required.")
-
-            click.echo("")
-            click.echo("Next steps:")
+            click.echo("\n💡 Next steps:")
             click.echo("  guardian test unit    # Run Rust tests in TDX VM")
             click.echo("  guardian ssh          # SSH into test VM")
             click.echo("  guardian config       # Show current config")
+            click.echo("")
+            click.echo("🎯 Your Nix system handles all dependencies automatically!")
 
         except Exception as e:
             click.echo(f"❌ Setup failed: {e}")
             raise click.Abort()
+
+
+

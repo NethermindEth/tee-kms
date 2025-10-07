@@ -1,16 +1,13 @@
 [project]
 name = "tee-guardian"
 version = "0.1.0"
-description = "TEE Key Management System utilities and tests"
+description = "Simplified TDX Guardian CLI for Nix-based development"
 requires-python = ">=3.11"
 dependencies = [
     "click>=8.0.0",
-    "rich>=13.0.0",
     "textual>=0.45.0",
     "paramiko>=3.0.0",
     "pyyaml>=6.0.0",
-    "python-daemon>=3.0.0",
-    "lockfile>=0.12.0",
 ]
 
 [project.scripts]

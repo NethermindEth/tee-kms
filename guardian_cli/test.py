@@ -1,8 +1,7 @@
 import click
-from .utils import remote_execute, TeeLogger, load_config, sync_current_state
+from .utils import remote_execute, TeeLogger, load_config, sync_to_guest_vm, sync_nixos_tdx_to_remote, guest_execute
 from .textual_display import launch_tui
-from .vm import ensure_test_vm, cleanup_vm_resources, build_vm
-from .network import setup_host_networking
+from .vm import is_vm_running_and_ready, launch_tdx_vm, wait_for_vm_ready
 
 
 @click.group()
@@ -15,112 +14,44 @@ def test():
 def unit():
     """Run Rust unit tests in TDX test VM"""
     config = load_config()
-    workspace = config["paths"]["workspace"]
-
     logger = TeeLogger("logs/guardian_test_unit.log")
 
     try:
         display = launch_tui(logger, "guardian test unit")
 
         def work_function(display):
-            display.set_current_step("cleanup", "Cleaning up previous VM instances")
-            if not cleanup_vm_resources(display):
-                display.add_output("⚠️ Cleanup had issues, continuing...", important=True)
+            display.set_current_step("vm_check", "Checking guest VM status")
+
+            if not is_vm_running_and_ready(config):
+                display.add_output("🚀 Guest VM not ready, launching...")
+                try:
+                    ensure_guest_vm_running(display, config)
+                except Exception as e:
+                    display.add_output(f"❌ Failed to launch guest VM: {e}")
+                    raise e
             else:
-                display.add_output("✅ Previous instances cleaned up", important=True)
+                display.add_output("✅ Guest VM already running")
 
-            display.set_current_step("network", "Setting up fresh network configuration")
-            display.add_output("🌐 Setting up networking...")
-            if not setup_host_networking():
-                display.add_output("❌ Network setup failed", important=True)
-                return False
-            display.add_output("✅ Network configured", important=True)
+            display.set_current_step("sync", "Syncing code to guest VM")
+            if not sync_to_guest_vm(display):
+                display.add_output("❌ Failed to sync code")
+                raise Exception("Failed to sync code")
 
-            display.set_current_step("sync", "Syncing code to remote host")
-            if not sync_current_state(display):
-                display.add_output("❌ Failed to sync code", important=True)
-                return False
-            display.add_output("✓ Code synced successfully", important=True)
-
-            # Compile tests on host (no-run)
-            display.set_current_step("compile", "Compiling tests on host")
-            compile_cmd = f"""
-            cd {workspace} &&
-            export PATH="$HOME/.cargo/bin:$PATH" &&
-            echo "🔨 Compiling tests on host..." &&
-            cargo build --tests --bins &&
-            echo "📦 Collecting test binaries..." &&
-            mkdir -p test-vm-instance/test-binaries &&
-            rm -rf test-vm-instance/test-binaries/* &&
-            find target/debug/deps -name "*-*" -type f -executable | grep -E "(test|spec)" | while read binary; do
-                echo "Found test binary: $(basename $binary)"
-                cp "$binary" test-vm-instance/test-binaries/
-            done &&
-            find target/debug -name "*test*" -type f -executable | while read binary; do
-                echo "Found test binary: $(basename $binary)"
-                cp "$binary" test-vm-instance/test-binaries/
-            done &&
-            echo "✅ Test binaries collected: $(ls test-vm-instance/test-binaries/ | wc -l) files"
-            """
+            display.set_current_step("unit_tests", "Running cargo test in guest VM")
+            test_cmd = "cd /workspace && cargo test"
 
             try:
-                for line in remote_execute(config, compile_cmd.strip(), streaming=True):
-                    if line is None:
-                        display.send_heartbeat()
-                    else:
-                        display.add_output(line)
-                display.add_output("✅ Tests compiled on host", important=True)
+                for line in guest_execute(config, test_cmd, streaming=True):  # type: ignore[misc]
+                    display.add_output(line)
+                display.clear_current_step()
+                display.add_output("✅ Unit tests completed")
             except Exception as e:
-                display.add_output(f"❌ Test compilation failed: {e}", important=True)
+                display.add_output(f"❌ Unit tests failed: {e}")
                 display.clear_current_step()
-                return False
+                raise e
 
-            # Create test binaries image
-            if not create_test_binaries_volume(workspace, display):
-                display.add_output("❌ Failed to create test binaries volume", important=True)
-                return False
-
-            if not ensure_test_vm(display):
-                display.add_output("❌ Failed to setup test VM", important=True)
-                return False
-
-            display.add_output("✅ Test binaries available in VM", important=True)
-
-            display.set_current_step("unit_tests", "Running pre-compiled tests in TDX VM")
-            test_cmd = f"""
-            cd {workspace}/test-vm-instance &&
-            echo "🧪 Running pre-compiled tests in TDX VM..." &&
-            ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null root@172.16.0.2 "
-echo '🔧 Mounting test binaries...' &&
-mkdir -p /tests &&
-mount /dev/vdc /tests &&
-echo '📁 Test binaries mounted at /tests' &&
-ls -la /tests/ &&
-echo '🧪 Running test binaries...' &&
-/opt/runtime/bin/run-tests
-            "
-            """
-
-            try:
-                for line in remote_execute(config, test_cmd.strip(), streaming=True):
-                    if line is None:
-                        display.send_heartbeat()
-                    else:
-                        display.add_output(line)
-                display.clear_current_step()
-                display.add_output("✅ Unit tests completed successfully", important=True)
-                return True
-            except Exception as e:
-                display.add_output(f"❌ Unit tests failed: {e}", important=True)
-                display.clear_current_step()
-                return False
-
-        result = None
         with display.live_display() as execute_work:
-            result = execute_work(work_function)
-
-        if not result:
-            click.echo("❌ Failed to setup test VM. Cannot run unit tests.")
+            execute_work(work_function)
 
     finally:
         logger.close()
@@ -130,7 +61,6 @@ echo '🧪 Running test binaries...' &&
 def integration():
     """Run Python integration tests against production cluster"""
     config = load_config()
-    workspace = config["paths"]["workspace"]
 
     logger = TeeLogger("logs/guardian_test_integration.log")
 
@@ -138,36 +68,23 @@ def integration():
         display = launch_tui(logger, "guardian test integration")
 
         def work_function(display):
-            display.set_current_step("sync", "Syncing code to remote host")
+            display.set_current_step("sync", "Syncing code to guest VM")
 
-            if not sync_current_state(display):
-                display.add_output("❌ Failed to sync code", important=True)
+            if not sync_to_guest_vm(display):
+                display.add_output("❌ Failed to sync code")
                 display.clear_current_step()
                 return
 
-            display.add_output("✓ Code synced successfully", important=True)
+            cmd = 'cd /workspace && python3 -m pytest tests/ -v -k "not test_chaos"'
 
-            cmd = f"""
-            cd {workspace} &&
-            echo "🚀 Starting production cluster..." &&
-            ./scripts/setup-test-cluster.sh &&
-            echo "🧪 Running integration tests..." &&
-            GUARDIAN_TEST_VM=node1 python3 -m pytest tests/ -v -k "not test_chaos" &&
-            echo "🛑 Stopping production cluster..." &&
-            ./scripts/stop-test-cluster.sh
-            """
-
-            display.set_current_step("integration_tests", "Running Python integration tests")
+            display.set_current_step("integration_tests", "Running integration tests")
             try:
-                for line in remote_execute(config, cmd.strip(), streaming=True):
-                    if line is None:
-                        display.send_heartbeat()
-                    else:
-                        display.add_output(line)
+                for line in guest_execute(config, cmd, streaming=True):  # type: ignore[misc]
+                    display.add_output(line)
                 display.clear_current_step()
-                display.add_output("✓ Integration tests completed successfully", important=True)
+                display.add_output("✓ Integration tests completed")
             except Exception as e:
-                display.add_output(f"❌ Integration tests failed: {e}", important=True)
+                display.add_output(f"❌ Integration tests failed: {e}")
                 display.clear_current_step()
 
         with display.live_display() as execute_work:
@@ -177,32 +94,43 @@ def integration():
         logger.close()
 
 
-
-
-
-def create_test_binaries_volume(workspace, display):
-    """Create test-binaries.ext4 using mke2fs directly from test binaries"""
-    config = load_config()
-    display.set_current_step("test-binaries-image", "Creating test binaries image")
-
-    cmd = f"""
-    cd {workspace} &&
-    mkdir -p test-vm-instance/test-binaries-mount &&
-    cp -r test-vm-instance/test-binaries/* test-vm-instance/test-binaries-mount/ 2>/dev/null || echo "No test binaries to copy" &&
-    rm -f test-vm-instance/test-binaries.ext4 &&
-    mke2fs -d test-vm-instance/test-binaries-mount/ -t ext4 test-vm-instance/test-binaries.ext4 50M
-    """
-
-    try:
-        for line in remote_execute(config, cmd.strip(), streaming=True):
-            if line is None:
-                display.send_heartbeat()
-            else:
+def ensure_guest_vm_running(display, config):
+    """Ensure guest VM is running and ready"""
+    
+    display.set_current_step("sync-nixos", "Syncing nixos-tdx to remote host")
+    sync_nixos_tdx_to_remote(display, config)
+    
+    display.set_current_step("build-vm", "Building guest VM image")
+    display.add_output("🔨 Running nix build (this may take a while)...")
+    
+    build_cmd = "cd ~/nixos-tdx && nix build -f guest-vm.nix -L -o guest-vm-result 2>&1"
+    
+    build_failed = False
+    for line in remote_execute(config, build_cmd, streaming=True):
+        if line:
+            if "error:" in line.lower():
+                build_failed = True
                 display.add_output(line)
-        display.add_output("✅ Test binaries image created at test-vm-instance/test-binaries.ext4")
-        display.clear_current_step()
-        return True
-    except Exception as e:
-        display.add_output(f"❌ Failed to create test binaries image: {e}", important=True)
-        display.clear_current_step()
-        return False
+            elif not line.startswith("copying path") and not line.startswith("Warning:"):
+                display.add_output(f"[dim]{line}[/dim]")
+    
+    if build_failed:
+        raise Exception("Nix build failed")
+    
+    verify_cmd = 'cd ~/nixos-tdx && ls -lh guest-vm-result/ 2>&1 | sed "s/^/[dim]/" | sed "s|$|[/dim]|"'
+    display.add_output("[dim]Verifying build output:[/dim]")
+    for line in remote_execute(config, verify_cmd, streaming=True):
+        if line:
+            display.add_output(line)
+    
+    display.add_output("✅ Guest VM image built")
+    
+    display.set_current_step("launch-vm", "Launching guest VM")
+    success, msg = launch_tdx_vm(config)
+    if not success:
+        raise Exception(msg)
+    display.add_output(f"✅ {msg}")
+    
+    display.set_current_step("wait-vm", "Waiting for guest VM SSH")
+    wait_for_vm_ready(display, config, timeout=60)
+    display.add_output("✅ Guest VM ready")

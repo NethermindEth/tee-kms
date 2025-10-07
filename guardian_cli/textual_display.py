@@ -78,6 +78,15 @@ class GuardianApp:
                 background: transparent;
             }
             
+            #header-status {
+                width: 70%;
+            }
+            
+            #header-hotkeys {
+                width: 30%;
+                text-align: right;
+            }
+            
             #steps { 
                 height: 8; 
                 border: round $accent;
@@ -101,10 +110,12 @@ class GuardianApp:
             def compose(self):
                 # ruff: noqa: E402
                 from textual.widgets import Static, RichLog
-                from textual.containers import Vertical
+                from textual.containers import Vertical, Horizontal
 
                 with Vertical():
-                    yield Static("", id="header", markup=True)
+                    with Horizontal(id="header"):
+                        yield Static("", id="header-status", markup=True)
+                        yield Static("q - quit guardian TUI", id="header-hotkeys", markup=True)
                     yield Static("Ready to begin...", id="steps", markup=True)
                     yield RichLog(id="output", max_lines=1000, markup=True)
 
@@ -126,6 +137,8 @@ class GuardianApp:
         self._current_step = None
         self._current_desc = ""
         self._output_lines = []
+        self._work_success_reported = False
+        self._work_failure_reported = False
 
     def run(self):
         """Run the textual app"""
@@ -142,8 +155,11 @@ class GuardianApp:
 
     def on_key(self, app, event):
         """Handle key presses"""
-        if event.key == "ctrl+c":
-            self.add_output_line("❌ Operation cancelled by user", important=True)
+        if event.key == "ctrl+c" or event.key == "q":
+            if event.key == "q":
+                self.add_output_line("👋 Quit requested by user")
+            else:
+                self.add_output_line("❌ Operation cancelled by user")
             self.should_exit = True
             self.work_complete.set()
             app.exit()
@@ -161,11 +177,12 @@ class GuardianApp:
             except queue.Empty:
                 break
 
-        # Check if work is complete
+        # Check if work is complete - but don't auto-exit, let user quit manually
         if self.work_complete.is_set() and not self.should_exit:
-            self.should_exit = True
-            # Give a moment for final messages to be processed
-            app.set_timer(1.0, app.exit)
+            # If work completed without explicit success/failure message, mark as failed
+            if not self._work_success_reported and not self._work_failure_reported:
+                self.add_output_line("❌ Command completed without explicit success status - marking as failed")
+                self._work_failure_reported = True
 
     def handle_message(self, message: Message, app):
         """Handle a single message from the worker thread"""
@@ -179,13 +196,15 @@ class GuardianApp:
             self.complete_current_step()
 
         elif message.type == MessageType.ERROR:
-            self.add_output_line(f"❌ {message.data['error']}", important=True)
+            self.add_output_line(f"❌ {message.data['error']}")
 
         elif message.type == MessageType.WORK_COMPLETE:
-            self.add_output_line("✅ All tasks completed successfully", important=True)
+            self.add_output_line("✅ All tasks completed successfully")
+            self._work_success_reported = True
 
         elif message.type == MessageType.WORK_FAILED:
-            self.add_output_line(f"❌ Work failed: {message.data['error']}", important=True)
+            self.add_output_line(f"❌ Work failed: {message.data['error']}")
+            self._work_failure_reported = True
 
         elif message.type == MessageType.HEARTBEAT:
             # Heartbeat messages don't need special handling, just ensure UI stays responsive
@@ -212,7 +231,7 @@ class GuardianApp:
         self._current_desc = step_description
 
         # Add to output log
-        self.add_output_line(f"→ Starting: {step_name}", important=True)
+        self.add_output_line(f"→ Starting: {step_name}")
 
     def complete_current_step(self):
         """Complete the current step"""
@@ -227,12 +246,21 @@ class GuardianApp:
             # ruff: noqa: E402
             from textual.widgets import Static, RichLog
 
-            # Update header with command and uptime (always refresh for live uptime)
-            header_widget = app.query_one("#header", Static)
+            # Update header status with command and uptime (always refresh for live uptime)
+            header_status_widget = app.query_one("#header-status", Static)
             uptime = int(time.time() - self.start_time)
             uptime_str = f"{uptime // 60:02d}:{uptime % 60:02d}"
-            header_content = f"[bold]{self.command_name}[/bold] • Uptime: [cyan]{uptime_str}[/cyan]"
-            header_widget.update(header_content)
+            
+            # Add status indicator
+            status_indicator = ""
+            if self.work_complete.is_set():
+                if self._work_success_reported:
+                    status_indicator = " [green]✅[/green]"
+                elif self._work_failure_reported:
+                    status_indicator = " [red]❌[/red]"
+            
+            header_content = f"[bold]{self.command_name}[/bold]{status_indicator} • Uptime: [cyan]{uptime_str}[/cyan]"
+            header_status_widget.update(header_content)
 
             # Update steps panel (always refresh for live spinner)
             steps_widget = app.query_one("#steps", Static)
@@ -313,7 +341,7 @@ class GuardianDisplay:
 
         # Set up signal handling
         def signal_handler(signum, frame):
-            thread_safe_display.add_output("❌ Operation cancelled by user", important=True)
+            thread_safe_display.add_output("❌ Operation cancelled by user")
             self.work_complete.set()
             if self.app:
                 self.app.exit()
