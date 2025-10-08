@@ -42,6 +42,8 @@ let
       autoPatchelfHook
       patchelf
       file
+      gnugrep
+      gawk
     ];
     
     buildInputs = with pkgs; [
@@ -51,26 +53,49 @@ let
       protobuf
     ];
     
-    dontUnpack = true;
     dontConfigure = true;
     dontBuild = true;
+    
+    unpackPhase = ''
+      runHook preUnpack
+      
+      # Extract the embedded tarball from the installer
+      # The installer has NR_SCRIPT_LINES variable indicating where tarball starts
+      OFFSET=$(grep -a "^NR_SCRIPT_LINES=" $src | cut -d= -f2)
+      echo "Extracting Intel SGX SDK from line $OFFSET..."
+      tail -n +$OFFSET "$src" | tar xzf -
+      
+      runHook postUnpack
+    '';
     
     installPhase = ''
       runHook preInstall
       
-      # Run Intel's installer (interactive - we answer "yes")
-      echo "yes" | sh $src
+      # Patch shebangs in extracted scripts to use Nix bash
+      patchShebangs scripts/
       
-      # Copy SDK to output
+      # Configure installation path (installer puts everything under sgxsdk/)
+      sed -i "s#\(SGX_PACKAGES_PATH=\).*#\1$(pwd)/install_root#" scripts/installConfig
+      source scripts/installConfig
+      
+      # Run Intel's Makefile installation
+      mkdir -p install_root
+      make install INSTALLER_FORMAT=BIN
+      
+      # Move SDK contents to $out (flatten sgxsdk/ subdirectory)
       mkdir -p $out
-      cp -r sgxsdk/* $out/
+      cp -r install_root/sgxsdk/* $out/
+      
+      # Create SONAME symlink for libsgx_urts.so (required by dependent libraries)
+      URTS_SONAME=$(readelf -d $out/lib64/libsgx_urts.so | grep SONAME | awk '{print $5}' | tr -d '[]')
+      ln -sf libsgx_urts.so $out/lib64/$URTS_SONAME
       
       # Fix symlinks pointing to build directory
       find $out -type l | while IFS= read -r link; do
         target=$(readlink "$link")
         case "$target" in
-          *"/tmp/nix-build"*|*"/sgxsdk/"*)
-            rel_target=$(echo "$target" | sed 's|.*/sgxsdk/||')
+          *"/tmp/nix-build"*|*"/sgxsdk/"*|*"/install_root/"*)
+            rel_target=$(echo "$target" | sed -e 's|.*/sgxsdk/||' -e 's|.*/install_root/sgxsdk/||')
             if [ -n "$rel_target" ]; then
               rm "$link"
               ln -s "$out/$rel_target" "$link"
