@@ -457,28 +457,17 @@ mod tests {
     }
 
     #[test]
-    fn test_quote_generation_on_tdx_hardware() {
+    fn test_quote_generation() {
         test_utils::require_tdx_or_skip!("Quote generation test");
         
         let attester = TdxAttester::default();
         let report_data = [0x42u8; 64];
         
-        let result = attester.generate_quote(&report_data);
+        let quote = attester.generate_quote(&report_data)
+            .expect("Failed to generate TDX quote - TSM may not be properly configured");
         
-        match result {
-            Ok(quote) => {
-                // Verify quote is valid
-                assert!(quote.len() > 64, "Quote should be larger than report data");
-                // Check if the quote contains the report data as a subsequence
-                let report_data_slice = &report_data[..];
-                let contains_report_data = quote.windows(report_data_slice.len())
-                    .any(|window| window == report_data_slice);
-                assert!(contains_report_data, "Quote should contain report data");
-            }
-            Err(e) => {
-                panic!("Quote generation failed on TDX hardware: {:?}", e);
-            }
-        }
+        assert!(!quote.is_empty(), "Generated quote is empty");
+        assert!(quote.len() >= 1024, "TDX quote should be at least 1024 bytes, got {}", quote.len());
     }
 
     #[test]

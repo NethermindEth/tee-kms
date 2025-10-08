@@ -12,10 +12,12 @@ Local Machine
 
 ## Build/Test Commands
 
-- `guardian test unit` - Sync code to guest VM, run Rust tests (auto-launch VM if needed)
-- `guardian test integration` - Run Python integration tests in guest VM
-- `cargo build` - NOT run on remote host, only in guest VM
-- Do not run cargo fmt commands (handled by pre-commit hooks)
+- `guardian test unit --no-interactive` - Run Rust tests without TUI (for coding agents/CI)
+- `guardian test unit` - Run Rust tests with interactive TUI (for humans)
+- `guardian test integration --no-interactive` - Run Python integration tests without TUI
+- `guardian test integration` - Run Python integration tests with TUI
+- `guardian ssh "command"` - Execute single command in guest VM
+- Do not run cargo build/fmt on local machine (handled in guest VM or by pre-commit)
 
 ## Development Commands
 

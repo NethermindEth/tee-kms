@@ -9,6 +9,30 @@ from enum import Enum
 from typing import Optional, Callable
 
 
+class SimpleDisplay:
+    """Non-interactive display that outputs directly to stdout"""
+    
+    def __init__(self, logger=None):
+        self.logger = logger
+    
+    def add_output(self, line: str, important: bool = False):
+        if self.logger:
+            self.logger.write(line)
+        print(line, flush=True)
+    
+    def set_current_step(self, step_name: Optional[str], step_description: Optional[str] = None):
+        if step_name and step_description:
+            print(f"→ {step_name}: {step_description}", flush=True)
+        elif step_name:
+            print(f"→ {step_name}", flush=True)
+    
+    def clear_current_step(self):
+        pass
+    
+    def send_heartbeat(self):
+        pass
+
+
 class MessageType(Enum):
     OUTPUT_LINE = "output_line"
     STEP_CHANGE = "step_change"

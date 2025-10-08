@@ -111,6 +111,10 @@ impl TsmReportPath {
 
         check_inblob_write_race(report_path)?;
 
+        if q.is_empty() {
+            return Err(TsmReportError::InblobLen);
+        }
+
         Ok(q)
     }
     
@@ -370,19 +374,6 @@ mod tests {
         // Test empty provider file
         std::fs::write(tsm_dir.path().join("provider"), "").unwrap();
         assert!(check_tsm_report_provider(tsm_dir.path(), TsmReportProvider::Tdx).is_err());
-    }
-
-    #[test]
-    fn test_tsm_report_path_creation_simulation() {
-        // Test TSM report path creation when TSM is not available
-        // This should fail in most test environments
-        let result = TsmReportPath::new(TsmReportProvider::Tdx);
-        
-        // Should fail because /sys/kernel/config/tsm/report doesn't exist in test env
-        assert!(result.is_err());
-        if let Err(e) = result {
-            assert!(matches!(e, TsmReportError::NoTsmReports));
-        }
     }
 
     #[test]

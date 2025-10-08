@@ -3,10 +3,6 @@
 with pkgs; let
   inherit (pkgs) applyPatches fetchpatch buildPackages;
   
-  systemdWithUkify = pkgs.systemd.override { 
-    withUkify = true;
-  };
-
   # NixOS Configuration for the TDX Guest VM
   nixosConfig = import "${pkgs.path}/nixos/lib/eval-config.nix" {
     inherit (pkgs) system;
@@ -17,10 +13,14 @@ with pkgs; let
           "${modulesPath}/profiles/minimal.nix"
         ];
 
-        # Use latest stable kernel (includes TDX guest support)
         boot.kernelPackages = pkgs.linuxPackages_latest;
+        # The default nixpkgs kernel has the following options enabled by default:
+        #   CONFIG_INTEL_TDX_GUEST=y       # TDX guest support
+        #   CONFIG_TDX_GUEST_DRIVER=m      # /dev/tdx_guest + TSM interface
+        #
+        # This is the additional config ontop of x86_64_defconfig that is added to nixpkgs latest kernel:
+        # nixpkgs/pkgs/os-specific/linux/kernel/common-config.nix
         
-        # TDX-specific kernel parameters
         boot.kernelParams = [
           "console=ttyS0,115200"
           "earlyprintk=serial,ttyS0,115200"

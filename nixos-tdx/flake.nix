@@ -18,7 +18,10 @@
       
     in
     {
-      packages.${system}.qemu-tdx = pkgs.callPackage ./qemu-tdx.nix {};
+      packages.${system} = {
+        qemu-tdx = pkgs.callPackage ./qemu-tdx.nix {};
+        tdx-qgs = pkgs.callPackage ./tdx-qgs.nix {};
+      };
 
       nixosConfigurations = {
         # Production configuration (ultra-minimal TDX)
@@ -40,6 +43,7 @@
           inherit system;
           specialArgs = {
             qemu-tdx = self.packages.${system}.qemu-tdx;
+            tdx-qgs = self.packages.${system}.tdx-qgs;
           };
           modules = [ 
             disko.nixosModules.disko 

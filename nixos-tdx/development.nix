@@ -1,7 +1,10 @@
-{ config, pkgs, lib, qemu-tdx, ... }:
+{ config, pkgs, lib, qemu-tdx, tdx-qgs, ... }:
 
 {
-  imports = [ ./common.nix ];
+  imports = [ 
+    ./common.nix 
+    ./tdx-qgs-service.nix
+  ];
 
   networking.hostName = "tdx-development";
 
@@ -38,6 +41,13 @@
 
           # TDX Host support
           INTEL_TDX_HOST = yes;
+          
+          # The default nixpkgs kernel has the following options enabled by default:
+          #   CONFIG_X86_SGX=y       # TDX guest support
+          #   CONFIG_X86_SGX_KVM=y   # TDX KVM support
+          #
+          # This is the additional config ontop of x86_64_defconfig that is added to nixpkgs latest kernel:
+          # nixpkgs/pkgs/os-specific/linux/kernel/common-config.nix
 
           # Disable Other common-config.nix artifacts
           CRC32_SELFTEST = lib.mkForce unset;
@@ -54,28 +64,28 @@
   in 
     pkgs.recurseIntoAttrs (pkgs.linuxPackagesFor linux_tdx);
 
-
   # === TDX KERNEL PARAMETERS ===
   boot.kernelParams = [
     "kvm_intel.tdx=1"
     "loglevel=7"
     "nohibernate"
-    
-    # 2M Hugepages for TDX guest performance
-    "hugepagesz=2M" 
-    "hugepages=32768"  # Allocate 64GB for hugepages
-    "default_hugepagesz=2M"
   ];
 
   # Performance CPU governor for consistent TDX guest performance
   powerManagement.cpuFreqGovernor = "performance";
 
-  # Mount 2M hugepages
-  fileSystems."/dev/hugepages" = {
-    device = "hugetlbfs";
-    fsType = "hugetlbfs";
-    options = [ "pagesize=2M" ];
+  # SGX device permissions
+  hardware.cpu.intel.sgx = {
+    provision = {
+      enable = true;
+      mode = "0660";
+      group = "sgx_prv";
+    };
+    enableDcapCompat = true;  # Create /dev/sgx/* symlinks
   };
+  
+  # Create SGX provisioning group
+  users.groups.sgx_prv = {};
 
   # === DEVELOPMENT TOOLS ===
   environment.systemPackages = with pkgs; [
@@ -128,11 +138,10 @@
   };
  
   environment = {
-    # Adding cargo home so cargo install __ will work
     variables = {
       CARGO_HOME = "$HOME/.cargo";
+      TDX_QGS_SOCKET = "/var/run/tdx-qgs/qgs.socket";
     };
-    # .cargo/bin is for cargo install -- .local/bin is for uv tool install
     extraInit = ''
       export PATH="$HOME/.cargo/bin:$PATH"
       export PATH="$HOME/.local/bin:$PATH"
@@ -144,19 +153,43 @@
 
   services.openssh.settings.AllowTcpForwarding = true;  # Allow SSH Proxy-Hop into development guest-vm
 
+  # === TDX-QGS SERVICE CONFIGURATION ===
+  # 
+  # TDX-QGS (TDX Quote Generation Service) converts TD Reports into Intel-signed quotes.
+  # This is DIFFERENT from AESM (which is for SGX enclaves, not TDX guests).
+  #
+  # Service configuration is in ./tdx-qgs.nix
+  # Socket location: /var/run/tdx-qgs/qgs.socket
+  #
+  # QEMU Configuration:
+  #   -object tdx-guest,id=tdx0,quote-generation-socket=unix:/var/run/tdx-qgs/qgs.socket
+  #
+  # Verification:
+  #   systemctl status tdx-qgs.service
+  #   ls -la /var/run/tdx-qgs/qgs.socket
+  #   ls -la /dev/sgx_*
+
   # === VM TESTING VARIANT ===
   virtualisation.vmVariant = {
     virtualisation = {
-      useDefaultFilesystems = true;
-      diskSize = 8192;      # 8GB for development
-      memorySize = 4096;    # 4GB RAM  
-      cores = 4;            # Multi-core
+      graphics = false;
 
+      useDefaultFilesystems = true;
+      diskSize = 8192;
+      memorySize = 4096;
+      cores = 4;
 
       forwardPorts = [
         { from = "host"; host.port = 2222; guest.port = 22; }
       ];
     };
+
+    boot.kernelParams = lib.mkForce [
+      "kvm_intel.tdx=1"
+      "loglevel=7"
+      "nohibernate"
+      "console=ttyS0"
+    ];
 
     disko.devices = lib.mkForce {};
     fileSystems = lib.mkForce {};  
