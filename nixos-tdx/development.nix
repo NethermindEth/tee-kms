@@ -168,6 +168,8 @@
   #   systemctl status tdx-qgs.service
   #   ls -la /var/run/tdx-qgs/qgs.socket
   #   ls -la /dev/sgx_*
+  
+  environment.etc."sgx_default_qcnl.conf".source = "${tdx-qgs}/etc/sgx_default_qcnl.conf";
 
   # === VM TESTING VARIANT ===
   virtualisation.vmVariant = {
