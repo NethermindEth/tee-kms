@@ -2,16 +2,40 @@
 
 NixOS flake configuration for Intel TDX (Trust Domain Extensions) hosts and development environments.
 
-Installing nixos & TDX enabled kernels on dedicated servers requires 3 steps.
+## 🏗️ Available Configurations
 
-1. Install Ubuntu/Debian via Web-Console.  Add your SSH keys via web interface
-2. run nixos-anywhere and install generic nixos on Dedicated/Bare-Metal Server
-3. Upload custom nixos-tdx config and run nixos-rebuild switch w/ custom kernel and config
+- **`ovh-tdx-development`** - Development environment with TDX-enabled kernel
+- **`ovh-tdx-development-bootstrap`** - Bootstrap variant with standard kernel (for nixos-anywhere)
 
-## 🏗️ Build Targets
+## 📦 Bootstrap Process
 
-- **`tdx-development`** - custom INTEL_TDX_HOST kernel with TDX enabled QEMU  
-- **`bootstrap`** - Initial deployment configuration (KEXEC support needed for nixos-anywhere)
+Installing NixOS with TDX-enabled kernels on bare metal requires a two-stage process because `INTEL_TDX_HOST` requires `KEXEC` to be disabled:
+
+### Stage 1: Bootstrap with nixos-anywhere
+
+```bash
+# From your local machine
+nixos-anywhere --flake .#ovh-tdx-development-bootstrap root@<ubuntu-host>
+```
+
+This uses a standard kernel (with kexec support) to install NixOS with the correct disk layout.
+
+### Stage 2: Switch to TDX kernel
+
+```bash
+# SSH into the newly installed system
+ssh root@<host>
+
+# Copy the TDX configuration
+rsync -av --exclude result ./nixos-tdx root@<host>:/root/
+
+# Switch to TDX kernel (requires reboot)
+cd /root/nixos-tdx
+nixos-rebuild boot --flake .#ovh-tdx-development
+reboot
+```
+
+After reboot, the system will be running the TDX-enabled kernel.
 
 ## Authentication
 
@@ -37,25 +61,28 @@ ssh root@localhost -p 2222
 - If you get an error that an option 'expected y got m' that likely means that the option cant be compiled as a modle.
   - This can happen if MODULES=n is set in a super-minimal embedded kernel, or if the option needs to be built in, and cannot be compiled as a module like INTEL_TDX_HOST and INTEL_TDX_GUEST since they modify a bunch of core memory systems
 
-## Deploying Updated System Configs
+## 🔄 Deploying Updates
+
+### Kernel or kernel parameter changes
 
 ```bash
-
-# Push flake to remote machine
-rsync -av --exclude result --exclude flake.lock --exclude *.qcow2 ./nixos-tdx root@<remote-machine>:/root
-
-ssh root@<remote-machine>
+rsync -av --exclude result ./nixos-tdx root@<host>:/root/
+ssh root@<host>
 cd /root/nixos-tdx
-# The nixos-rebuild boot command waits until reboot to activate the new config/generation
-# Useful if the kernel or kernel params have changed
-nixos-rebuild boot --flake .#tdx-development
-
-# If just userspace apps/packages/config has changed, then regular nixos-rebuild switch works perfectly
-nixos-rebuild switch --flake .#tdx-development
-
+nixos-rebuild boot --flake .#ovh-tdx-development
+reboot
 ```
 
-### 3. Verify TDX Setup
+### Userspace changes only
+
+```bash
+rsync -av --exclude result ./nixos-tdx root@<host>:/root/
+ssh root@<host>
+cd /root/nixos-tdx
+nixos-rebuild switch --flake .#ovh-tdx-development
+```
+
+## ✅ Verify TDX Setup
 
 ```bash
 # Check TDX initialization

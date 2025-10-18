@@ -24,44 +24,8 @@
       };
 
       nixosConfigurations = {
-        # Production configuration (ultra-minimal TDX)
-        tdx-server = nixpkgs.lib.nixosSystem {
-          inherit system;
-          specialArgs = {
-            qemu-tdx = self.packages.${system}.qemu-tdx;
-          };
-          modules = [
-            disko.nixosModules.disko 
-            ./production.nix 
-            ./disk-config.nix 
-            ./hardware-configuration.nix
-          ];
-        };
-
-        # Development configuration (standard kernel + TDX modules)
-        tdx-development = nixpkgs.lib.nixosSystem {
-          inherit system;
-          specialArgs = {
-            qemu-tdx = self.packages.${system}.qemu-tdx;
-            tdx-qgs = self.packages.${system}.tdx-qgs;
-          };
-          modules = [ 
-            disko.nixosModules.disko 
-            ./development.nix 
-            ./disk-config.nix 
-            ./hardware-configuration.nix
-          ];
-        };
-
-        bootstrap = nixpkgs.lib.nixosSystem {
-          inherit system;
-          modules = [ 
-            disko.nixosModules.disko 
-            ./bootstrap.nix 
-            ./disk-config.nix
-            ./hardware-configuration.nix
-          ];
-        };
+        ovh-tdx-development = import ./hosts/ovh-tdx-development.nix { inherit nixpkgs system disko self; bootstrap = false;};
+        ovh-tdx-development-bootstrap = import ./hosts/ovh-tdx-development.nix {inherit nixpkgs system disko self; bootstrap = true;};
       };
     };
 }

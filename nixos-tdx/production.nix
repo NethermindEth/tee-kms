@@ -5,8 +5,85 @@
     ./common.nix
   ];
 
+  config.disko.devices = {
+    disk = {
+      nvme0 = {
+        type = "disk";
+        device = "/dev/disk/by-id/${config.host.bootDrives.primary.id}";
+        content = {
+          type = "gpt";
+          partitions = {
+            ESP = {
+              size = "512M";
+              type = "EF00";
+              content = {
+                type = "filesystem";
+                format = "vfat";
+                mountpoint = "/boot";
+                mountOptions = [ "umask=0077" ];
+              };
+            };
+            root = {
+              size = "100%";
+              content = {
+                type = "mdraid";
+                name = "root_raid";
+              };
+            };
+          };
+        };
+      };
+      nvme1 = {
+        type = "disk";
+        device = "/dev/disk/by-id/${config.host.bootDrives.mirror.id}";
+        content = {
+          type = "gpt";
+          partitions = {
+            ESP_backup = {
+              size = "512M";
+              type = "EF00";
+              content = {
+                type = "filesystem";
+                format = "vfat";
+              };
+            };
+            root = {
+              size = "100%";
+              content = {
+                type = "mdraid";
+                name = "root_raid";
+              };
+            };
+          };
+        };
+      };
+    };
+    mdadm = {
+      root_raid = {
+        type = "mdadm";
+        level = 1;
+        content = {
+          type = "filesystem";
+          format = "ext4";
+          mountpoint = "/";
+          mountOptions = [ "defaults" "noatime" ];
+        };
+      };
+    };
+  };
 
-  boot.kernelPackages = let
+  config.boot.extraModprobeConfig = lib.mkIf (config.host.passthroughDrives != []) ''
+    # VFIO-PCI passthrough for ${toString (builtins.length config.host.passthroughDrives)} external NVMe drives
+    ${lib.concatMapStringsSep "\n" (drive: 
+      "# ${drive.id} at ${drive.pciAddress}"
+    ) config.host.passthroughDrives}
+    
+    options vfio-pci ids=144d:a80a
+  '';
+
+
+
+  config.boot.kernelPackages = let
       linux_tdx_pkg = { fetchurl, buildLinux, ... } @ args:
 
         buildLinux (args // rec {
@@ -57,10 +134,9 @@
 
       linux_tdx = pkgs.callPackage linux_tdx_pkg {};
     in 
-      pkgs.recurseIntoAttrs (pkgs.linuxPackagesFor linux_tdx);
+       pkgs.recurseIntoAttrs (pkgs.linuxPackagesFor linux_tdx);
 
-
-  boot.kernelParams = [
+  config.boot.kernelParams = [
       # === TDX CORE REQUIREMENTS ===
       "kvm_intel.tdx=1"           # Enable TDX in KVM
       "intel_iommu=on"            # Enable IOMMU - required for TDX
@@ -112,8 +188,7 @@
       "ipv6.disable=1"            # Disable IPv6 to reduce attack surface
     ];
 
-
-  boot.blacklistedKernelModules = [
+  config.boot.blacklistedKernelModules = [
       # === VIRTUALIZATION GUEST DRIVERS (We're the TDX host, not guest) ===
       "virtio_balloon"        # Guest memory management (we're the host)
       "virtio_console"        # Guest console (we're the host)  
@@ -141,10 +216,10 @@
       "kdb"                   # Kernel debugger
     ];
 
-
   # === VM TESTING VARIANT ===
   # Override configuration for local VM testing while preserving production config
-  virtualisation.vmVariant = {
+  config.virtualisation.vmVariant = {
+    assertions = lib.mkForce [];
     
     # Disable disko for VM testing - use simple filesystems instead
     virtualisation.fileSystems = lib.mkForce {
@@ -165,20 +240,20 @@
     systemd.services."serial-getty@ttyS0".enable = lib.mkForce true;
   };
 
-  documentation.enable = false;
-  environment.defaultPackages = [];
-  environment.stub-ld.enable = false;
+  config.documentation.enable = false;
+  config.environment.defaultPackages = [];
+  config.environment.stub-ld.enable = false;
   
-  programs = {
+  config.programs = {
     less.lessopen = null;
     command-not-found.enable = false;
     fish.generateCompletions = false;
     nano.enable = false;
   };
 
-  boot.enableContainers = false;
+  config.boot.enableContainers = false;
 
-  xdg = {
+  config.xdg = {
     autostart.enable = false;
     icons.enable = false;
     mime.enable = false;
@@ -188,17 +263,16 @@
 
   # === SSH CONFIGURATION (PRODUCTION SECURITY) ===
   # Override common.nix to disable TCP forwarding for security
-  services.openssh.settings.AllowTcpForwarding = false;
+  config.services.openssh.settings.AllowTcpForwarding = false;
 
   # === SYSTEM CONFIGURATION ===
-  system.stateVersion = "25.05";
+  config.system.stateVersion = "25.05";
   
   # Disable NSS modules since we disabled nscd (prevents assertion failure)
-  system.nssModules = lib.mkForce [];
+  config.system.nssModules = lib.mkForce [];
   
   # === MINIMAL NETWORKING (SSH ACCESS ONLY) ===
-  networking = {
-    hostName = "tdx-hypervisor";
+  config.networking = {
     networkmanager.enable = false;    # Use systemd-networkd instead for minimal overhead
     useNetworkd = true;               # Lighter than NetworkManager
     
@@ -232,10 +306,10 @@
   };
 
   # Time zone and internationalization
-  time.timeZone = "UTC";
-  i18n.defaultLocale = "en_US.UTF-8";
+  config.time.timeZone = "UTC";
+  config.i18n.defaultLocale = "en_US.UTF-8";
 
-  environment.systemPackages = with pkgs; [
+  config.environment.systemPackages = with pkgs; [
     qemu-tdx                        # TDX-enabled QEMU
     neovim                          # Text editor for configuration
     btop                            # System monitoring
@@ -249,7 +323,7 @@
   ];
 
   # === VIRTUALIZATION (TDX-OPTIMIZED LIBVIRT) ===
-  virtualisation = {
+  config.virtualisation = {
     libvirtd = {
       enable = true;
       
@@ -274,10 +348,10 @@
   
   # === DISABLE QEMU BRIDGE HELPER (NOT NEEDED FOR USER NETWORKING) ===
   # Override the security wrapper to prevent the build error
-  security.wrappers = lib.mkForce {};
+  config.security.wrappers = lib.mkForce {};
 
   # === ULTRA-SECURE RUNTIME CONTROLS ===
-  security = {
+  config.security = {
     sudo.enable = false;   # root-only system, no privilege escalation needed
     
     # CRITICAL: Lock kernel modules after boot  
@@ -301,7 +375,7 @@
     acme.acceptTerms = false;           # No ACME certificates needed
   };
 
-  boot.kernel.sysctl = {
+  config.boot.kernel.sysctl = {
     # === KERNEL SECURITY (MAXIMUM HARDENING) ===
     # "kernel.kptr_restrict" = 2;                  # Hide kernel pointers completely
     # "kernel.dmesg_restrict" = 1;                 # Restrict dmesg access
@@ -371,12 +445,12 @@
     "net.core.bpf_jit_kallsyms" = 0;           # No BPF JIT symbols
   };
 
-  hardware = {
+  config.hardware = {
     enableRedistributableFirmware = false;     # Only essential firmware (security)
     cpu.intel.updateMicrocode = true;          # Security updates for Intel TDX CPUs
   };
 
-  nix = {
+  config.nix = {
     settings = {
       experimental-features = [ "nix-command" "flakes" ];
       auto-optimise-store = false;               # Disable for performance (manual optimization)

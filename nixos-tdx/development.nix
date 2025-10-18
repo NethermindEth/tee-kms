@@ -6,13 +6,86 @@
     ./tdx-qgs-service.nix
   ];
 
-  networking.hostName = "tdx-development";
+  config.disko.devices = {
+    disk = {
+      nvme0 = {
+        type = "disk";
+        device = "/dev/disk/by-id/${config.host.bootDrives.primary.id}";
+        content = {
+          type = "gpt";
+          partitions = {
+            ESP = {
+              size = "512M";
+              type = "EF00";
+              content = {
+                type = "filesystem";
+                format = "vfat";
+                mountpoint = "/boot";
+                mountOptions = [ "umask=0077" ];
+              };
+            };
+            root = {
+              size = "100%";
+              content = {
+                type = "mdraid";
+                name = "root_raid";
+              };
+            };
+          };
+        };
+      };
+      nvme1 = {
+        type = "disk";
+        device = "/dev/disk/by-id/${config.host.bootDrives.mirror.id}";
+        content = {
+          type = "gpt";
+          partitions = {
+            ESP_backup = {
+              size = "512M";
+              type = "EF00";
+              content = {
+                type = "filesystem";
+                format = "vfat";
+              };
+            };
+            root = {
+              size = "100%";
+              content = {
+                type = "mdraid";
+                name = "root_raid";
+              };
+            };
+          };
+        };
+      };
+    };
+    mdadm = {
+      root_raid = {
+        type = "mdadm";
+        level = 1;
+        content = {
+          type = "filesystem";
+          format = "ext4";
+          mountpoint = "/";
+          mountOptions = [ "defaults" "noatime" ];
+        };
+      };
+    };
+  };
 
-  boot.kernelPackages = let
+  config.boot.extraModprobeConfig = lib.mkIf (config.host.passthroughDrives != []) ''
+    install vfio-pci /sbin/modprobe --ignore-install vfio-pci && ${
+      lib.concatMapStringsSep " && " 
+        (drive: "echo vfio-pci > /sys/bus/pci/devices/${drive.pciAddress}/driver_override")
+        config.host.passthroughDrives
+    }
+  '';
+
+  config.boot.kernelPackages = let
     linux_tdx_pkg = { fetchurl, buildLinux, ... } @ args:
 
       buildLinux (args // rec {
-        version = "6.16.8";
+        version = "6.17.3";
         modDirVersion = version;
 
 
@@ -65,17 +138,21 @@
     pkgs.recurseIntoAttrs (pkgs.linuxPackagesFor linux_tdx);
 
   # === TDX KERNEL PARAMETERS ===
-  boot.kernelParams = [
+  config.boot.kernelParams = [
     "kvm_intel.tdx=1"
     "loglevel=7"
     "nohibernate"
+    "intel_iommu=on"   # Enable IOMMU
+    "iommu=pt"         # Passthrough mode for NVMe device passthrough
   ];
 
+  
+
   # Performance CPU governor for consistent TDX guest performance
-  powerManagement.cpuFreqGovernor = "performance";
+  config.powerManagement.cpuFreqGovernor = "performance";
 
   # SGX device permissions
-  hardware.cpu.intel.sgx = {
+  config.hardware.cpu.intel.sgx = {
     provision = {
       enable = true;
       mode = "0660";
@@ -85,10 +162,10 @@
   };
   
   # Create SGX provisioning group
-  users.groups.sgx_prv = {};
+  config.users.groups.sgx_prv = {};
 
   # === DEVELOPMENT TOOLS ===
-  environment.systemPackages = with pkgs; [
+  config.environment.systemPackages = with pkgs; [
     qemu-tdx
     
     msr-tools
@@ -125,7 +202,7 @@
   ];
 
   # uv needs basic libs to run downloaded python executables (.venv/bin/python)
-  programs.nix-ld = {
+  config.programs.nix-ld = {
     enable = true;
     libraries = with pkgs; [
       stdenv.cc.cc.lib
@@ -137,7 +214,7 @@
     ];
   };
  
-  environment = {
+  config.environment = {
     variables = {
       CARGO_HOME = "$HOME/.cargo";
       TDX_QGS_SOCKET = "/var/run/tdx-qgs/qgs.socket";
@@ -148,10 +225,10 @@
     '';
   };
 
-  nix.settings.experimental-features = [ "nix-command" "flakes" ];
-  networking.firewall.enable = false;
+  config.nix.settings.experimental-features = [ "nix-command" "flakes" ];
+  config.networking.firewall.enable = false;
 
-  services.openssh.settings.AllowTcpForwarding = true;  # Allow SSH Proxy-Hop into development guest-vm
+  config.services.openssh.settings.AllowTcpForwarding = true;  # Allow SSH Proxy-Hop into development guest-vm
 
   # === TDX-QGS SERVICE CONFIGURATION ===
   # 
@@ -169,10 +246,12 @@
   #   ls -la /var/run/tdx-qgs/qgs.socket
   #   ls -la /dev/sgx_*
   
-  environment.etc."sgx_default_qcnl.conf".source = "${tdx-qgs}/etc/sgx_default_qcnl.conf";
+  config.environment.etc."sgx_default_qcnl.conf".source = "${tdx-qgs}/etc/sgx_default_qcnl.conf";
 
   # === VM TESTING VARIANT ===
-  virtualisation.vmVariant = {
+  config.virtualisation.vmVariant = {
+    assertions = lib.mkForce [];
+
     virtualisation = {
       graphics = false;
 
@@ -193,6 +272,8 @@
       "console=ttyS0"
     ];
 
+    boot.extraModprobeConfig = lib.mkForce "";
+    
     disko.devices = lib.mkForce {};
     fileSystems = lib.mkForce {};  
   };
