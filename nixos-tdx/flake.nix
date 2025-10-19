@@ -19,8 +19,8 @@
     in
     {
       packages.${system} = {
-        qemu-tdx = pkgs.callPackage ./qemu-tdx.nix {};
-        tdx-qgs = pkgs.callPackage ./tdx-qgs.nix {};
+        qemu-tdx = pkgs.callPackage ./services/qemu-tdx.nix {};
+        tdx-qgs = pkgs.callPackage ./services/tdx-qgs.nix {};
       };
 
       nixosConfigurations = {

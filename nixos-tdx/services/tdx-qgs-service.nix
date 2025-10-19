@@ -47,6 +47,12 @@
         "/var/run/tdx-qgs"
         "/var/opt/qgsd"
       ];
+
+      Environment = [
+        "CURL_CA_BUNDLE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
+        "SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
+        "OPENSSL_MODULES=${pkgs.openssl.out}/lib/ossl-modules"
+      ];
     };
     
     preStart = ''
@@ -59,6 +65,16 @@
       mkdir -p /var/opt/qgsd
       chown root:sgx_prv /var/opt/qgsd
       chmod 0750 /var/opt/qgsd
+      
+      # WORKAROUND: Intel's prebuilt QCNL library has hardcoded paths to /tmp/_install/
+      # Create symlinks to Nix OpenSSL in the private /tmp for this service
+      mkdir -p /tmp/_install/lib64
+      mkdir -p /tmp/_install/ssl/certs
+      
+      ln -sfn ${pkgs.openssl.out}/lib/ossl-modules /tmp/_install/lib64/ossl-modules
+      ln -sfn ${pkgs.openssl.out}/lib/engines-3 /tmp/_install/lib64/engines-3
+      ln -sfn ${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt /tmp/_install/ssl/cert.pem
+      ln -sfn ${pkgs.cacert}/etc/ssl/certs /tmp/_install/ssl/certs
     '';
   };
 

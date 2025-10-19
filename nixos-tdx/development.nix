@@ -3,7 +3,7 @@
 {
   imports = [ 
     ./common.nix 
-    ./tdx-qgs-service.nix
+    ./services/tdx-qgs-service.nix
   ];
 
   config.disko.devices = {
@@ -91,7 +91,7 @@
 
         src = pkgs.fetchurl {
           url = "mirror://kernel/linux/kernel/v6.x/linux-${version}.tar.xz";
-          sha256 = "sha256-IxMRvXCE3DEplE0mu0O+b/g32oL7IQSmdwSuvKi/pp8=";
+          sha256 = "sha256-PsyGGdiltfZ1Ik0vUscdH8Cbw/nAGdi9gtBYHgNolJk=";
         };
 
         structuredExtraConfig = with lib.kernel; {

@@ -14,7 +14,7 @@ nixpkgs.lib.nixosSystem {
     ../hardware-configs/ovh-hgr-hcl-i.nix
     
     ({ config, lib, ... }: {
-      config.networking.hostName = "tdx-host-01";
+      config.networking.hostName = "ovh-tdx-development";
 
       config.host = {
         bootDrives = {
