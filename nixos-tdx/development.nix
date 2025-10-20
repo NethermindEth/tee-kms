@@ -73,14 +73,6 @@
     };
   };
 
-  config.boot.extraModprobeConfig = lib.mkIf (config.host.passthroughDrives != []) ''
-    install vfio-pci /sbin/modprobe --ignore-install vfio-pci && ${
-      lib.concatMapStringsSep " && " 
-        (drive: "echo vfio-pci > /sys/bus/pci/devices/${drive.pciAddress}/driver_override")
-        config.host.passthroughDrives
-    }
-  '';
-
   config.boot.kernelPackages = let
     linux_tdx_pkg = { fetchurl, buildLinux, ... } @ args:
 
@@ -114,6 +106,9 @@
 
           # TDX Host support
           INTEL_TDX_HOST = yes;
+
+          # VFIO Device Passthrough
+          VFIO_DEVICE_CDEV = yes;
           
           # The default nixpkgs kernel has the following options enabled by default:
           #   CONFIG_X86_SGX=y       # TDX guest support

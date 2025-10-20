@@ -13,4 +13,6 @@
   security.protectKernelImage = lib.mkForce false;
   
   networking.firewall.enable = lib.mkForce false;
+  
+  systemd.services.vfio-nvme-unbind.enable = lib.mkForce false;
 }

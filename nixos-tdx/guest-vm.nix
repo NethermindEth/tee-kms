@@ -1,26 +1,16 @@
 { pkgs ? import <nixpkgs> {} }:
 
-with pkgs; let
-  inherit (pkgs) applyPatches fetchpatch buildPackages;
+let
+  inherit (pkgs) lib stdenv fetchFromGitHub applyPatches fetchpatch buildPackages;
   
-  # NixOS Configuration for the TDX Guest VM
   nixosConfig = import "${pkgs.path}/nixos/lib/eval-config.nix" {
     inherit (pkgs) system;
     modules = [
-      ./common.nix
-      ({ config, pkgs, lib, modulesPath, ... }: {
-        imports = [
-          "${modulesPath}/profiles/minimal.nix"
-        ];
+      "${pkgs.path}/nixos/modules/profiles/minimal.nix"
+      ({ config, pkgs, lib, ... }: {
 
+        # Kernel configuration
         boot.kernelPackages = pkgs.linuxPackages_latest;
-        # The default nixpkgs kernel has the following options enabled by default:
-        #   CONFIG_INTEL_TDX_GUEST=y       # TDX guest support
-        #   CONFIG_TDX_GUEST_DRIVER=m      # /dev/tdx_guest + TSM interface
-        #
-        # This is the additional config ontop of x86_64_defconfig that is added to nixpkgs latest kernel:
-        # nixpkgs/pkgs/os-specific/linux/kernel/common-config.nix
-        
         boot.kernelParams = [
           "console=ttyS0,115200"
           "earlyprintk=serial,ttyS0,115200"
@@ -28,21 +18,24 @@ with pkgs; let
           "rw"
         ];
 
-        # Standard boot configuration
-        boot.initrd.enable = true;
-        boot.initrd.systemd.enable = true;
-        boot.initrd.availableKernelModules = [
-          "virtio_pci"
-          "virtio_blk"
-          "virtio_net"
-          "virtio_console"
-        ];
+        # Boot configuration
+        boot.initrd = {
+          enable = true;
+          systemd.enable = true;
+          availableKernelModules = [
+            "virtio_pci"
+            "virtio_blk"
+            "virtio_net"
+            "virtio_console"
+          ];
+        };
         
-        # Use systemd-boot for UEFI boot
-        boot.loader.grub.enable = false;
-        boot.loader.systemd-boot.enable = true;
-        boot.loader.timeout = 0;
-        boot.loader.efi.canTouchEfiVariables = lib.mkForce false;
+        boot.loader = {
+          grub.enable = false;
+          systemd-boot.enable = true;
+          timeout = 0;
+          efi.canTouchEfiVariables = lib.mkForce false;
+        };
 
         # Root filesystem on disk partition 2
         fileSystems."/" = {
@@ -105,8 +98,33 @@ with pkgs; let
           firewall.enable = false;
         };
 
-        # SSH access - common.nix provides base config, we just need to allow TCP forwarding
-        services.openssh.settings.AllowTcpForwarding = true;
+        # SSH access - configure for guest VM
+        services.openssh = {
+          enable = true;
+          settings = {
+            PasswordAuthentication = false;
+            KbdInteractiveAuthentication = false;
+            PermitRootLogin = "prohibit-password";
+            AllowTcpForwarding = true;
+          };
+        };
+        
+        users = {
+          mutableUsers = false;
+          allowNoPasswordLogin = true;
+          users.root = {
+            openssh.authorizedKeys.keys = [
+              "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG0TA+6GXPF5JNx2gs86fPM2znIS1Yv6cUauUjjQhQdM devops@nethermind.io"
+              "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAACAQDgDA8a/EFrgf2Vzr7+Qnh1UBzu/l5xX1e/vMtNs1hiwdPCfjv/MisPidTlvU5X1tUvAGUZodX871FdnNX1EfRbWxX2kvURaM0GPJRhzCI+vmohH365qix4/HDUCVCFMGwDV8J6n3SgOYoOfGTOaFt+Q1Xmw8hHQfGOdxrh2AYWsGEjOhen4lPhZVDKzUB6+ZQmFnDWS9nd7ds8YOJ6ryxgdEICaD+rPSCDaRDJy5iHM4hyNITTm50pCR+oeYZ1Ay8q5ec3XEmpFGQSw4Roz5LV95TIfb0U7In8TTPGFrIPkxsvrEhBIdAVTcJXctHC4Ei2kOCAz0ArM0qA/L/Lpu7BNb/7eNHICEekTGx7v2tPqiE8+zTU8r7P2f5jWLcVYcJX8Xmj9xzBccR8Jo21+oujwo9Z2Yae94cdDkQeSQpASi/lZo7u7X7dfmUU70pypaDJhNwJv2GGRjRUPHFxVDMkRWJTGI0+QG8MoPMneOuolfOi7oSfrJ8/BrW3SlOOFgd73pvplZ4op/EwPCNKPgsig8oh24KOPxOD3C4hOPVr5OK7TVhG0KuHGeOkUgbtdC7RBcmwXWCKbmZ6xfrxXwvtuagWp5/6d3Cu96K2Q3dhVbh/DSaJH1uMKnEW0fsuB8xXj/YI5GrpaLIFNBpIibMiwOh3EJQQCawldKBJFRN3WQ== elicb@elicb-xps-wsl"
+              "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAnDfz+63L2/HxDvEFBWmk9+0p09fB3aIW9FtH8k99HX franco@nethermind.io" 
+              "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHlesQZ1Z4xARl7yN72VgZTa4KDpNfyxfPMnEvF01F2K"
+              "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGLiZbJ4OvpkXhw7WrKpZbB8CRaZF4WiTpPoljHcexy1"
+              "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIK3Od6tYI09lcB2IPFft31NrpzskA4lLIcVE6rZrzXbl"
+            ];
+            hashedPassword = "!";
+            shell = pkgs.bash;
+          };
+        };
 
         # Minimal services
         services.getty.autologinUser = "root";
@@ -123,7 +141,6 @@ with pkgs; let
     ];
   };
 
-  # EDK2 TDX Firmware (keeping existing implementation)
   edk2-tdx = 
   let
     srcWithVendoring = fetchFromGitHub {
@@ -161,9 +178,9 @@ with pkgs; let
     };
 
     nativeBuildInputs = [ 
-      python3 nasm perl bc acpica-tools
+     pkgs.python3 pkgs.nasm pkgs.perl pkgs.bc pkgs.acpica-tools
     ];
-    buildInputs = [ util-linuxMinimal util-linuxMinimal.dev ];
+    buildInputs = [ pkgs.util-linuxMinimal.dev ];
     
     depsBuildBuild = [ buildPackages.stdenv.cc buildPackages.bash ];
     depsHostHost = [ ];
@@ -257,7 +274,6 @@ with pkgs; let
     };
   };
 
-  # Use NixOS's make-disk-image with GPT + ESP + systemd-boot
   diskImage = import "${pkgs.path}/nixos/lib/make-disk-image.nix" {
     inherit pkgs lib;
     config = nixosConfig.config;
@@ -269,7 +285,7 @@ with pkgs; let
     copyChannel = false;
   };
 
-in pkgs.stdenv.mkDerivation {
+in stdenv.mkDerivation {
   pname = "tdx-nixos-vm";
   version = "2.0.0";
   

@@ -3,11 +3,11 @@
 
 pkgs.stdenv.mkDerivation rec {
   pname = "qemu-tdx";
-  version = "10.1.0";
+  version = "10.1.1";
   
   src = pkgs.fetchurl {
     url = "https://download.qemu.org/qemu-${version}.tar.xz";
-    hash = "sha256-4FFzSbUMpz6+wvqFsGBQ1cRjymXHOIM72PwfFfGAvlE=";
+    hash = "sha256-5WuT2VlTqbamTRmF287fsH3FTZLFC3kSUmaTU2xYmSM=";
   };
   
   # CRITICAL: QEMU 10.1 uses hybrid meson+configure build system

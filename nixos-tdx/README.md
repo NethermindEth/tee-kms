@@ -25,7 +25,7 @@ This uses a standard kernel (with kexec support) to install NixOS with the corre
 ```bash
 
 # Copy the OS configs to the remote host
-rsync -av --exclude result --exclude *.qcow2 ./nixos-tdx root@<host>:/root/
+rsync -av --exclude result --exclude *.qcow2 --exclude flake.lock ./nixos-tdx root@91.134.56.208:/root/
 
 # SSH into the newly installed system
 ssh root@<host>
@@ -70,7 +70,7 @@ ssh root@localhost -p 2222
 
 ```bash
 # From Local Machine with Source-code checked out
-rsync -av --exclude result --exclude *.qcow2 ./nixos-tdx root@<host>:/root/
+rsync -av --exclude result --exclude *.qcow2 --exclude flake.lock ./nixos-tdx root@91.134.56.208:/root/
 
 # SSH into remote TDX Host Machine
 ssh root@<host>
@@ -126,6 +126,7 @@ ls /dev/tdx* && ls /dev/sgx*
     ```
 
 - Inspecting NVMe Drives
+
   ```bash
   #!/usr/bin/env bash
 
