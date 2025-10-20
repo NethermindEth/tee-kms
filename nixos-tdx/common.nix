@@ -22,17 +22,24 @@
   # === ASSERTIONS ===
   config.assertions = [
     {
-      assertion = builtins.pathExists "/dev/disk/by-id/${config.host.bootDrives.primary.id}";
-      message = "Boot drive ${config.host.bootDrives.primary.id} not found - WRONG HOST!";
+      assertion = 
+        let
+          actualHostname = builtins.readFile /etc/hostname;
+          expectedHostname = config.networking.hostName + "\n";
+        in
+        actualHostname == expectedHostname;
+      message = "WRONG HOST! Expected hostname '${config.networking.hostName}' but found '${builtins.replaceStrings ["\n"] [""] (builtins.readFile /etc/hostname)}'";
     }
     {
-      assertion = builtins.pathExists "/dev/disk/by-id/${config.host.bootDrives.mirror.id}";
-      message = "Mirror drive ${config.host.bootDrives.mirror.id} not found - WRONG HOST!";
+      assertion = 
+        let
+          actualHostId = builtins.readFile /etc/hostid;
+          expectedHostId = config.networking.hostId;
+        in
+        actualHostId == expectedHostId || !builtins.pathExists /etc/hostid;
+      message = "WRONG HOST! Host ID mismatch - expected '${config.networking.hostId}'";
     }
-  ] ++ (map (drive: {
-    assertion = builtins.pathExists "/dev/disk/by-id/${drive.id}";
-    message = "Passthrough drive ${drive.id} not found - WRONG HOST!";
-  }) config.host.passthroughDrives);
+  ];
 
   # === SHARED BASE CONFIGURATION ===
   

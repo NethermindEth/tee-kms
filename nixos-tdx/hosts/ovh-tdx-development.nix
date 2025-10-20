@@ -15,26 +15,27 @@ nixpkgs.lib.nixosSystem {
     
     ({ config, lib, ... }: {
       config.networking.hostName = "ovh-tdx-development";
+      config.networking.hostId = "8a7f3e2d";
 
       config.host = {
         bootDrives = {
           primary = {
             id = "nvme-SAMSUNG_MZQL2960HCJR-00A07_S64FNN0XA20609";
-            pciAddress = "0000:18:00.0";
+            pciAddress = "0000:be:00.0";
           };
           mirror = {
             id = "nvme-SAMSUNG_MZQL2960HCJR-00A07_S64FNN0XA20613";
-            pciAddress = "0000:19:00.0";
+            pciAddress = "0000:bf:00.0";
           };
         };
 
         passthroughDrives = [
-          { id = "nvme-SAMSUNG_MZQL23T8HCLS-00A07_S699NF0R400001"; pciAddress = "0000:17:00.0"; }
-          { id = "nvme-SAMSUNG_MZQL23T8HCLS-00A07_S699NF0R400002"; pciAddress = "0000:65:00.0"; }
-          { id = "nvme-SAMSUNG_MZQL23T8HCLS-00A07_S699NF0R400003"; pciAddress = "0000:b1:00.0"; }
-          { id = "nvme-SAMSUNG_MZQL23T8HCLS-00A07_S699NF0R400004"; pciAddress = "0000:b2:00.0"; }
-          { id = "nvme-SAMSUNG_MZQL23T8HCLS-00A07_S699NF0R400005"; pciAddress = "0000:b3:00.0"; }
-          { id = "nvme-SAMSUNG_MZQL23T8HCLS-00A07_S699NF0R400006"; pciAddress = "0000:b4:00.0"; }
+          { id = "nvme-SAMSUNG_MZQL23T8HCLS-00A07_S64HNE0RA05567"; pciAddress = "0000:3d:00.0"; }
+          { id = "nvme-SAMSUNG_MZQL23T8HCLS-00A07_S64HNE0R901239"; pciAddress = "0000:3e:00.0"; }
+          { id = "nvme-SAMSUNG_MZQL23T8HCLS-00A07_S64HNJ0X824437"; pciAddress = "0000:3f:00.0"; }
+          { id = "nvme-SAMSUNG_MZQL23T8HCLS-00A07_S64HNN0X217735"; pciAddress = "0000:40:00.0"; }
+          { id = "nvme-SAMSUNG_MZQL23T8HCLS-00A07_S64HNN0W311280"; pciAddress = "0000:50:00.0"; }
+          { id = "nvme-SAMSUNG_MZQL23T8HCLS-00A07_S64HNN0W311279"; pciAddress = "0000:51:00.0"; }
         ];
 
         extraAuthorizedKeys = [
