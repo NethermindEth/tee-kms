@@ -362,12 +362,12 @@ EOF
 
   # Minimal kernel with modules disabled - using manual-config.nix directly
   guardianKernel = let
-    version = "6.17";
-    modDirVersion = "6.17.0-custom";
+    version = "6.17.3";
+    modDirVersion = "6.17.3-custom";
     
     src = pkgs.fetchurl {
       url = "mirror://kernel/linux/kernel/v6.x/linux-${version}.tar.xz";
-      sha256 = "sha256-m2BxZqHJmdgyYJgSEiL+sICiCjJTl1/N+i3pa6f3V6c=";
+      sha256 = "sha256-PsyGGdiltfZ1Ik0vUscdH8Cbw/nAGdi9gtBYHgNolJk=";
     };
     
     kernelConfig = (buildLinux rec {

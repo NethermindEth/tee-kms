@@ -26,6 +26,8 @@
       nixosConfigurations = {
         ovh-tdx-development = import ./hosts/ovh-tdx-development.nix { inherit nixpkgs system disko self; bootstrap = false;};
         ovh-tdx-development-bootstrap = import ./hosts/ovh-tdx-development.nix {inherit nixpkgs system disko self; bootstrap = true;};
+        open-metal-tdx-dev = import ./hosts/open-metal-tdx-dev.nix { inherit nixpkgs system disko self; bootstrap = false;};
+        open-metal-tdx-dev-bootstrap = import ./hosts/open-metal-tdx-dev.nix {inherit nixpkgs system disko self; bootstrap = true;};
       };
     };
 }

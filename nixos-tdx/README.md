@@ -103,7 +103,6 @@ cat /sys/module/kvm_intel/parameters/tdx
 qemu-system-x86_64 -machine help | grep tdx
 # Should should tdx-guest
 
-
 ls /dev/tdx* && ls /dev/sgx*
 # Should show:
 # /dev/tdx_guest
@@ -121,8 +120,34 @@ ls /dev/tdx* && ls /dev/sgx*
     # First scaffold out the name of your hardware-config nix file.  
     # Ensure that import ../hardware-configs/server-harware-identifier.nix is in your host file
 
-    cd nixos-tdx/
-    nix run github:nix-community/nixos-anywhere -- --flake .#<configuration name> --generate-hardware-config nixos-generate-config ./hardware-configs/server-harware-identifier.nix
+    # SSH into TDX Host Machine
+    ssh root@<host>
+    vim/echo drive-report.sh  # Copy in contents of inspecting drive script below
+
+    ./drive-report.sh
+    # /dev/nvme0n1 -> 0000:49:00.0 |  5.8T | nvme-MTFDKCC6T4TGQ-1BK1JABYY_4024105E3C19
+    # /dev/nvme1n1 -> 0000:4a:00.0 |  5.8T | nvme-MTFDKCC6T4TGQ-1BK1JABYY_4024105E3D27
+    # /dev/nvme2n1 -> 0000:4b:00.0 |  5.8T | nvme-MTFDKCC6T4TGQ-1BK1JABYY_4024105E3C2A
+    # /dev/nvme3n1 -> 0000:4c:00.0 |  5.8T | nvme-MTFDKCC6T4TGQ-1BK1JABYY_4024105E3D73
+    # /dev/nvme4n1 -> 0000:5a:00.0 | 894.3G | nvme-Micron_7450_MTFDKBA960TFR_24374B1B65F5
+    # /dev/nvme5n1 -> 0000:5b:00.0 | 894.3G | nvme-Micron_7450_MTFDKBA960TFR_24374B1B65E5
+
+    # Generate a hardware-config file which includes the hardware requirements (Intel vs AMD kernel modules, critical boot drivers, etc...)
+    nix run github:nix-community/nixos-anywhere -- --generate-hardware-config nixos-generate-config ./hardware-configs/open-metal-xl-v4.nix --target-host root@hostname
+    
+    # Create a hosts entry with the ssh keys, drive ids & pci addresess, and base configs
+
+    # This can help you verify that your config is correct
+    nix build .#nixosConfigurations.open-metal-tdx-dev.config.system.build.vm 
+    ./result/bin/run-tdx-development-vm
+    ssh root@localhost -p 2222
+
+    # Install nixos on the remote host
+    nix run github:nix-community/nixos-anywhere -- --flake .#open-metal-tdx-dev-bootstrap --target-host root@hostname
+
+    ssh root@hostname
+    cat /etc/os-release  # Nixos installed!!!
+
     ```
 
 - Inspecting NVMe Drives
