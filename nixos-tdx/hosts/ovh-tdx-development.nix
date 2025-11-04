@@ -33,8 +33,9 @@ nixpkgs.lib.nixosSystem {
           { id = "nvme-SAMSUNG_MZQL23T8HCLS-00A07_S64HNE0R901239"; pciAddress = "0000:3e:00.0"; }
           { id = "nvme-SAMSUNG_MZQL23T8HCLS-00A07_S64HNJ0X824437"; pciAddress = "0000:3f:00.0"; }
           { id = "nvme-SAMSUNG_MZQL23T8HCLS-00A07_S64HNN0X217735"; pciAddress = "0000:40:00.0"; }
-          { id = "nvme-SAMSUNG_MZQL23T8HCLS-00A07_S64HNN0W311280"; pciAddress = "0000:50:00.0"; }
-          { id = "nvme-SAMSUNG_MZQL23T8HCLS-00A07_S64HNN0W311279"; pciAddress = "0000:51:00.0"; }
+          # Host Drives
+          # { id = "nvme-SAMSUNG_MZQL23T8HCLS-00A07_S64HNN0W311280"; pciAddress = "0000:50:00.0"; }
+          # { id = "nvme-SAMSUNG_MZQL23T8HCLS-00A07_S64HNN0W311279"; pciAddress = "0000:51:00.0"; }
         ];
 
         extraAuthorizedKeys = [
