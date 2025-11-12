@@ -14,7 +14,112 @@ nixpkgs.lib.nixosSystem {
     ../hardware-configs/open-metal-xl-v4.nix
     
     ({ config, lib, ... }: {
-      config.networking.hostName = "open-metal-tdx-dev";
+      # === HOST-SPECIFIC NETWORKING CONFIGURATION ===
+      config.networking = {
+        hostName = "open-metal-tdx-dev";
+        
+        # DNS servers
+        nameservers = [ "8.8.8.8" "1.1.1.1" ];
+        
+        # Bond configuration - LACP bonding
+        bonds.bond0 = {
+          driverOptions = {
+            mode = "802.3ad";
+            miimon = "100";
+            xmit_hash_policy = "layer3+4";
+          };
+          interfaces = [ "ens7f0np0" "ens7f1np1" ];
+        };
+        
+        # VLAN configuration
+        vlans = {
+          "bond0.8"   = { id = 8;   interface = "bond0"; };
+          "bond0.250" = { id = 250; interface = "bond0"; };
+          "bond0.251" = { id = 251; interface = "bond0"; };
+          "bond0.252" = { id = 252; interface = "bond0"; };
+          "bond0.253" = { id = 253; interface = "bond0"; };
+          "bond0.254" = { id = 254; interface = "bond0"; };
+        };
+        
+        # Interface configuration
+        interfaces = {
+          # Physical interfaces - MTU for jumbo frames
+          ens7f0np0.mtu = 9000;
+          ens7f1np1.mtu = 9000;
+          
+          # Bond interface
+          bond0.mtu = 9000;
+          
+          # VLAN 8 - Customer API (DHCP)
+          "bond0.8" = {
+            useDHCP = true;
+            mtu = 1500;
+          };
+          
+          # VLAN 250 - Public/Inventory network
+          "bond0.250" = {
+            mtu = 1500;
+            ipv4.addresses = [{
+              address = "173.231.232.149";
+              prefixLength = 28;
+            }];
+          };
+          
+          # VLAN 251 - Compute network
+          "bond0.251" = {
+            mtu = 9000;
+            ipv4.addresses = [{
+              address = "192.168.2.4";
+              prefixLength = 24;
+            }];
+          };
+          
+          # VLAN 252 - Control network
+          "bond0.252" = {
+            mtu = 1500;
+            ipv4.addresses = [{
+              address = "192.168.3.4";
+              prefixLength = 24;
+            }];
+          };
+          
+          # VLAN 253 - Storage network
+          "bond0.253" = {
+            mtu = 9000;
+            ipv4.addresses = [{
+              address = "192.168.4.4";
+              prefixLength = 24;
+            }];
+          };
+          
+          # VLAN 254 - Tunnel network
+          "bond0.254" = {
+            mtu = 9000;
+            ipv4.addresses = [{
+              address = "192.168.5.4";
+              prefixLength = 24;
+            }];
+          };
+        };
+        
+        # Default gateway via VLAN 250
+        defaultGateway = {
+          address = "173.231.232.146";
+          interface = "bond0.250";
+        };
+      };
+      
+      # CRITICAL: MAC-based interface naming for predictable network setup
+      config.systemd.network.links = {
+        "10-ens7f0np0" = {
+          matchConfig.MACAddress = "90:5a:08:0b:c8:32";
+          linkConfig.Name = "ens7f0np0";
+        };
+        "10-ens7f1np1" = {
+          matchConfig.MACAddress = "90:5a:08:0b:c8:33";
+          linkConfig.Name = "ens7f1np1";
+        };
+      };
 
       config.host = {
         bootDrives = {

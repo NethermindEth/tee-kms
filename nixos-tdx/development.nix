@@ -221,7 +221,25 @@
   };
 
   config.nix.settings.experimental-features = [ "nix-command" "flakes" ];
-  config.networking.firewall.enable = false;
+  
+  # === NETWORKING (SHARED DEVELOPMENT CONFIG) ===
+  config.networking = {
+    # Use systemd-networkd (best practice for servers)
+    useNetworkd = true;
+    
+    # Disable IPv6 (security hardening)
+    enableIPv6 = false;
+    
+    # Disable firewall in development
+    firewall.enable = false;
+  };
+  
+  # IPv6 hardening at sysctl level (defense in depth)
+  config.boot.kernel.sysctl = {
+    "net.ipv6.conf.all.disable_ipv6" = 1;
+    "net.ipv6.conf.default.disable_ipv6" = 1;
+    "net.ipv6.conf.lo.disable_ipv6" = 1;
+  };
 
   config.services.openssh.settings.AllowTcpForwarding = true;  # Allow SSH Proxy-Hop into development guest-vm
 
