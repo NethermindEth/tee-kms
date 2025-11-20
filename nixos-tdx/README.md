@@ -1,168 +1,184 @@
 # NixOS TDX Configuration
 
-NixOS flake configuration for Intel TDX (Trust Domain Extensions) hosts and development environments.
+NixOS configurations for Intel TDX (Trust Domain Extensions) hosts.
 
-## Available Configurations
+## Quick Start
 
-- **`ovh-tdx-development`** - Development environment with TDX-enabled kernel
-- **`ovh-tdx-development-bootstrap`** - Bootstrap variant with standard kernel (for nixos-anywhere & initial disk partitioning)
+### Installing NixOS on Bare Metal
 
-## Bootstrap Process
+TDX-enabled kernels require a two-stage install because `INTEL_TDX_HOST` conflicts with `KEXEC`:
 
-Installing NixOS with TDX-enabled kernels on bare metal requires a two-stage process because `INTEL_TDX_HOST` requires `KEXEC` to be disabled:
-
-### Stage 1: Bootstrap with nixos-anywhere
+**Stage 1: Install with standard kernel**
 
 ```bash
-# From your local machine
-nixos-anywhere --flake .#ovh-tdx-development-bootstrap root@<ubuntu-host>
+# OVH servers (DHCP networking)
+nixos-anywhere --flake .#ovh-tdx-development-bootstrap root@<host-ip>
+
+# OpenMetal servers (bonding + VLANs)
+# Build custom kexec with networking (~500MB, requires good upload/download speed)
+nix build .#nixosConfigurations.open-metal-tdx-dev-kexec.config.system.build.kexecTarball
+
+nixos-anywhere --flake .#open-metal-tdx-dev-bootstrap \
+  --kexec ./result/tarball/nixos-kexec-installer-noninteractive-x86_64-linux.tar.gz \
+  root@<host-ip>
 ```
 
-This uses a standard kernel (with kexec support) to install NixOS with the correct disk layout.
-
-### Stage 2: Switch to TDX kernel
+**Stage 2: Switch to TDX kernel**
 
 ```bash
+# Copy configs to newly installed system
+rsync -av --exclude result --exclude '*.qcow2' --exclude flake.lock \
+  ./nixos-tdx root@<host-ip>:/root/
 
-# Copy the OS configs to the remote host
-rsync -av --exclude result --exclude *.qcow2 --exclude flake.lock ./nixos-tdx root@91.134.56.208:/root/
-
-# SSH into the newly installed system
-ssh root@<host>
-
-# Switch to TDX kernel (requires reboot)
+# Activate TDX kernel
+ssh root@<host-ip>
 cd /root/nixos-tdx
-nixos-rebuild boot --flake .#ovh-tdx-development
+nixos-rebuild boot --flake .#ovh-tdx-development  # or .#open-metal-tdx-dev
 reboot
 ```
-
-After reboot, the system will be running the TDX-enabled kernel.
-
-## Authentication
-
-All auth is handled via SSH.  Add all required keys to the host.nix file under the authorizedKeys config
-
-## Testing Custom Kernel
-
-```bash
-
-cd nixos-tdx
-# If on nixos already this command can be simplified to nixos-rebuild build-vm --flake .#tdx-development
-nix build .#nixosConfigurations.tdx-development.config.system.build.vm
-./result/bin/run-tdx-development-vm
-
-# In another terminal/session
-ssh root@localhost -p 2222
-
-```
-
-## Troubleshooting Nixos Kernel Configuration
-
-- nix uses a priority system for defaults.  If a kernel option needs to be overridden, use lib.mkForce
-- If you get an error that a kernel option is not available, that is because a dependency of that kernel option is unmet.
-  - For example, KEXEC needs to be disabled in order to enable INTEL_TDX_HOST=y
-- If you get an error that an option 'expected y got m' that likely means that the option cant be compiled as a modle.
-  - This can happen if MODULES=n is set in a super-minimal embedded kernel, or if the option needs to be built in, and cannot be compiled as a module like INTEL_TDX_HOST and INTEL_TDX_GUEST since they modify a bunch of core memory systems
 
 ## Deploying Updates
 
-### Kernel or kernel parameter changes
-
 ```bash
-# From Local Machine with Source-code checked out
-rsync -av --exclude result --exclude *.qcow2 --exclude flake.lock ./nixos-tdx root@91.134.56.208:/root/
+# Sync changes
+rsync -av --exclude result --exclude '*.qcow2' --exclude flake.lock \
+  ./nixos-tdx root@<host-ip>:/root/
 
-# SSH into remote TDX Host Machine
-ssh root@<host>
+ssh root@<host-ip>
 cd /root/nixos-tdx
 
-# For changes to kernel, kernel CLI, kernel modules etc...
-nixos-rebuild boot --flake .#ovh-tdx-development-bootstrappment
+# Kernel/boot changes (requires reboot)
+nixos-rebuild boot --flake .#<config-name>
 reboot
 
-# For userspace-only changes, nixos will automatically update your system state in place
-nixos-rebuild switch --flake .#ovh-tdx-development-bootstrappment
-
+# Userspace-only changes (no reboot)
+nixos-rebuild switch --flake .#<config-name>
 ```
 
-## Verify TDX Setup
+## Verify TDX
 
 ```bash
 # Check TDX initialization
 dmesg | grep -i tdx
+# Expected: "virt/tdx: TDX module initialized"
 
-# Should show:
-# virt/tdx: BIOS enabled: private KeyID range [32, 64)
-# virt/tdx: TDX module initialized
-
-# Check TDX parameter
+# Check TDX is enabled
 cat /sys/module/kvm_intel/parameters/tdx
-# Should show: Y
+# Expected: "Y"
 
-# Test QEMU TDX support
-qemu-system-x86_64 -machine help | grep tdx
-# Should should tdx-guest
-
-ls /dev/tdx* && ls /dev/sgx*
-# Should show:
-# /dev/tdx_guest
-# /dev/sgx_enclave
-# /dev/sgx_provider
+# Verify devices exist
+ls /dev/tdx* /dev/sgx*
+# Expected: /dev/tdx_guest, /dev/sgx_enclave, /dev/sgx_provider
 ```
 
-## Adding new hosts
+## Available Configurations
 
-- Each machine cofig includes a boot drive, and then an optional list of PCI drives to passthrough to guest vms.  To setup a machine, you will need the hardware config, and the serial-number/id of the drives.
-  - These can be found at `ls /dev/disk/by-id/`   If using nvme drives, these can also be found via `nvme list` if you have the nvme CLI util available
-  - The hardware-config can be generated by nixos-anywhere.
+- `ovh-tdx-development` - TDX kernel, RAID1 boot, DHCP networking
+- `ovh-tdx-development-bootstrap` - Standard kernel (for nixos-anywhere install)
+- `open-metal-tdx-dev` - TDX kernel, RAID1 boot, bonding + VLANs
+- `open-metal-tdx-dev-bootstrap` - Standard kernel (for nixos-anywhere install)
+- `open-metal-tdx-dev-kexec` - Custom kexec installer with networking
 
-  - ```bash
-    # First scaffold out the name of your hardware-config nix file.  
-    # Ensure that import ../hardware-configs/server-harware-identifier.nix is in your host file
+## Testing Configurations Locally
 
-    # SSH into TDX Host Machine
-    ssh root@<host>
-    vim/echo drive-report.sh  # Copy in contents of inspecting drive script below
+```bash
+# Build and run VM
+nix build .#nixosConfigurations.ovh-tdx-development.config.system.build.vm
+./result/bin/run-ovh-tdx-development-vm
 
-    ./drive-report.sh
-    # /dev/nvme0n1 -> 0000:49:00.0 |  5.8T | nvme-MTFDKCC6T4TGQ-1BK1JABYY_4024105E3C19
-    # /dev/nvme1n1 -> 0000:4a:00.0 |  5.8T | nvme-MTFDKCC6T4TGQ-1BK1JABYY_4024105E3D27
-    # /dev/nvme2n1 -> 0000:4b:00.0 |  5.8T | nvme-MTFDKCC6T4TGQ-1BK1JABYY_4024105E3C2A
-    # /dev/nvme3n1 -> 0000:4c:00.0 |  5.8T | nvme-MTFDKCC6T4TGQ-1BK1JABYY_4024105E3D73
-    # /dev/nvme4n1 -> 0000:5a:00.0 | 894.3G | nvme-Micron_7450_MTFDKBA960TFR_24374B1B65F5
-    # /dev/nvme5n1 -> 0000:5b:00.0 | 894.3G | nvme-Micron_7450_MTFDKBA960TFR_24374B1B65E5
+# SSH into VM (in another terminal)
+ssh root@localhost -p 2222
+```
 
-    # Generate a hardware-config file which includes the hardware requirements (Intel vs AMD kernel modules, critical boot drivers, etc...)
-    nix run github:nix-community/nixos-anywhere -- --generate-hardware-config nixos-generate-config ./hardware-configs/open-metal-xl-v4.nix --target-host root@hostname
-    
-    # Create a hosts entry with the ssh keys, drive ids & pci addresess, and base configs
+## Adding New Hosts
 
-    # This can help you verify that your config is correct
-    nix build .#nixosConfigurations.open-metal-tdx-dev.config.system.build.vm 
-    ./result/bin/run-tdx-development-vm
-    ssh root@localhost -p 2222
+### 1. Inspect Hardware
 
-    # Install nixos on the remote host
-    nix run github:nix-community/nixos-anywhere -- --flake .#open-metal-tdx-dev-bootstrap --target-host root@hostname
+```bash
+# On target machine, identify NVMe drives
+ssh root@<target-ip>
 
-    ssh root@hostname
-    cat /etc/os-release  # Nixos installed!!!
+# Create drive inspection script
+cat > drive-report.sh << 'EOF'
+#!/usr/bin/env bash
+for d in /sys/block/nvme*n1; do
+  dev=$(basename $d)
+  pci=$(readlink -f $d | grep -oE '[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-9]' | tail -n1)
+  model=$(cat $d/device/model | xargs)
+  serial=$(cat $d/device/serial | xargs)
+  size=$(lsblk -ndo SIZE /dev/$dev)
+  echo "/dev/$dev -> $pci | $size | nvme-${model}_${serial}"
+done
+EOF
+chmod +x drive-report.sh
+./drive-report.sh
+```
 
-    ```
+### 2. Generate Hardware Config
 
-- Inspecting NVMe Drives
+```bash
+# On local machine
+nix run github:nix-community/nixos-anywhere -- \
+  --generate-hardware-config nixos-generate-config \
+  ./hardware-configs/<new-host>.nix \
+  --target-host root@<target-ip>
+```
 
-  ```bash
-  #!/usr/bin/env bash
+### 3. Create Host Configuration
 
-  echo "NVMe Drive to PCI Address Mapping"
+Create `hosts/<new-host>.nix` using existing configs as templates. Include:
+- Drive IDs and PCI addresses from step 1
+- SSH public keys for access
+- Network configuration (if complex)
 
-  for d in /sys/block/nvme*n1; do
-    dev=$(basename $d)
-    pci=$(readlink -f $d | grep -oE '[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-9]' | tail -n1)
-    model=$(cat $d/device/model | xargs)
-    serial=$(cat $d/device/serial | xargs)
-    size=$(lsblk -ndo SIZE /dev/$dev)
-    echo "/dev/$dev -> $pci | $size | nvme-${model}_${serial}"
-  done 
-  ```
+### 4. Test and Deploy
+
+```bash
+# Test in VM
+nix build .#nixosConfigurations.<new-host>.config.system.build.vm
+./result/bin/run-<new-host>-vm
+
+# Deploy to target
+nixos-anywhere --flake .#<new-host>-bootstrap root@<target-ip>
+
+# Switch to TDX kernel (Stage 2 above)
+```
+
+## Authentication
+
+All authentication uses SSH keys. Add authorized keys to `hosts/<hostname>.nix`:
+
+```nix
+config.host.extraAuthorizedKeys = [
+  "ssh-ed25519 AAAA... user@host"
+];
+```
+
+## Troubleshooting
+
+### Kernel Configuration Issues
+
+- **Override priority:** Use `lib.mkForce` to override default kernel options
+- **Missing option:** Check dependencies (e.g., `INTEL_TDX_HOST` requires `KEXEC` disabled)
+- **"expected y got m":** Option must be built-in, not a module (use `yes` not `module`)
+
+### Network Issues (OpenMetal)
+
+- **Kexec can't reach internet:** Ensure custom kexec includes your bonding/VLAN config
+- **Wrong interface names:** Check MAC addresses in `systemd.network.links` match hardware
+- **No default gateway:** Verify `networking.defaultGateway` points to correct VLAN interface
+
+### TDX Not Working
+
+```bash
+# Check BIOS settings enabled TDX
+dmesg | grep -i tdx
+
+# Verify kernel config
+zcat /proc/config.gz | grep TDX
+# Expected: CONFIG_INTEL_TDX_HOST=y
+
+# Check module loaded
+lsmod | grep kvm_intel
+cat /sys/module/kvm_intel/parameters/tdx
+```

@@ -77,13 +77,13 @@
     linux_tdx_pkg = { fetchurl, buildLinux, ... } @ args:
 
       buildLinux (args // rec {
-        version = "6.17.3";
+        version = "6.17.7";
         modDirVersion = version;
 
 
         src = pkgs.fetchurl {
           url = "mirror://kernel/linux/kernel/v6.x/linux-${version}.tar.xz";
-          sha256 = "sha256-PsyGGdiltfZ1Ik0vUscdH8Cbw/nAGdi9gtBYHgNolJk=";
+          sha256 = "sha256-3fLqDUQ54dVxNr42IxAq+UWPYB9bHLd+gyRuiK6gnQ4=";
         };
 
         structuredExtraConfig = with lib.kernel; {

@@ -1,4 +1,4 @@
-{ nixpkgs, system, disko, self, bootstrap ? false }:
+{ nixpkgs, system, disko, self, bootstrap ? false, kexecInstaller ? false }:
 
 nixpkgs.lib.nixosSystem {
   inherit system;
@@ -11,7 +11,9 @@ nixpkgs.lib.nixosSystem {
   modules = [
     disko.nixosModules.disko
     ../development.nix
+  ] ++ nixpkgs.lib.optionals (!kexecInstaller) [
     ../hardware-configs/open-metal-xl-v4.nix
+  ] ++ [
     
     ({ config, lib, ... }: {
       # === HOST-SPECIFIC NETWORKING CONFIGURATION ===
@@ -152,5 +154,12 @@ nixpkgs.lib.nixosSystem {
         ];
       };
     })
-  ] ++ nixpkgs.lib.optionals bootstrap [ ../bootstrap-override.nix ];
+  ] ++ nixpkgs.lib.optionals bootstrap [ 
+    ../bootstrap-override.nix 
+  ] ++ nixpkgs.lib.optionals kexecInstaller [
+    ({ modulesPath, ... }: {
+      imports = [ (modulesPath + "/installer/netboot/netboot-minimal.nix") ];
+      disko.devices = nixpkgs.lib.mkForce {};
+    })
+  ];
 }

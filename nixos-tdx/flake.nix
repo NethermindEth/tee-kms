@@ -24,19 +24,12 @@
       };
 
       nixosConfigurations = {
-        ovh-tdx-development = import ./hosts/ovh-tdx-development.nix { inherit nixpkgs system disko self; bootstrap = false;};
-        ovh-tdx-development-bootstrap = import ./hosts/ovh-tdx-development.nix {inherit nixpkgs system disko self; bootstrap = true;};
-        open-metal-tdx-dev = import ./hosts/open-metal-tdx-dev.nix { inherit nixpkgs system disko self; bootstrap = false;};
-        open-metal-tdx-dev-bootstrap = import ./hosts/open-metal-tdx-dev.nix {inherit nixpkgs system disko self; bootstrap = true;};
+        ovh-tdx-development = import ./hosts/ovh-tdx-development.nix { inherit nixpkgs system disko self; };
+        ovh-tdx-development-bootstrap = import ./hosts/ovh-tdx-development.nix { inherit nixpkgs system disko self; bootstrap = true; };
         
-        # Kexec installer with OpenMetal networking for nixos-anywhere
-        open-metal-kexec-installer = nixpkgs.lib.nixosSystem {
-          inherit system;
-          modules = [
-            ./kexec-network-config.nix
-            "${nixpkgs}/nixos/modules/installer/netboot/netboot-minimal.nix"
-          ];
-        };
+        open-metal-tdx-dev = import ./hosts/open-metal-tdx-dev.nix { inherit nixpkgs system disko self; };
+        open-metal-tdx-dev-bootstrap = import ./hosts/open-metal-tdx-dev.nix { inherit nixpkgs system disko self; bootstrap = true; };
+        open-metal-tdx-dev-kexec = import ./hosts/open-metal-tdx-dev.nix { inherit nixpkgs system disko self; bootstrap = true; kexecInstaller = true; };
       };
     };
 }
