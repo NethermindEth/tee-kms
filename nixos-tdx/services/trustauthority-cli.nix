@@ -1,4 +1,4 @@
-{ lib, stdenv, fetchurl, autoPatchelfHook }:
+{ stdenv, fetchurl, autoPatchelfHook }:
 
 stdenv.mkDerivation rec {
   pname = "trustauthority-cli";
@@ -6,26 +6,25 @@ stdenv.mkDerivation rec {
 
   src = fetchurl {
     url = "https://github.com/intel/trustauthority-client-for-go/releases/download/v${version}/trustauthority-cli-v${version}.tar.gz";
-    hash = "sha256-0kpzapxm0xhf7hjg7n7xxvbahvvj5c0lzm9dr1qq89lnxvdmm1yk";
+    sha256 = "0kpzapxm0xhf7hjg7n7xxvbahvvj5c0lzm9dr1qq89lnxvdmm1yk";
   };
+
+  sourceRoot = ".";
 
   nativeBuildInputs = [ autoPatchelfHook ];
 
-  # The tarball is actually a plain tar (not gzipped despite the .tar.gz extension)
-  unpackPhase = ''
-    tar xf $src
-  '';
+  dontConfigure = true;
+  dontBuild = true;
 
   installPhase = ''
+    runHook preInstall
     mkdir -p $out/bin
-    install -m755 trustauthority-cli $out/bin/trustauthority-cli
+    install -Dm755 trustauthority-cli $out/bin/trustauthority-cli
+    runHook postInstall
   '';
 
-  meta = with lib; {
+  meta = {
     description = "Intel Trust Authority Attestation Client CLI for TDX";
     homepage = "https://github.com/intel/trustauthority-client-for-go";
-    license = licenses.bsd3;
-    platforms = [ "x86_64-linux" ];
-    mainProgram = "trustauthority-cli";
   };
 }
