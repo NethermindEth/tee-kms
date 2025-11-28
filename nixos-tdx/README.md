@@ -2,13 +2,16 @@
 
 NixOS configurations for Intel TDX (Trust Domain Extensions) hosts.
 
-## Quick Start
 
-### Installing NixOS on Bare Metal
+## Installing NixOS on Bare Metal
+
+
+
+### Install bootstrap kernels
 
 TDX-enabled kernels require a two-stage install because `INTEL_TDX_HOST` conflicts with `KEXEC`:
 
-**Stage 1: Install with standard kernel**
+The bootstrap system uses default kernel with KEXEC, and sets up nixos and make it possible to nixos-rebuild boot ...
 
 ```bash
 # OVH servers (DHCP networking)
@@ -23,7 +26,7 @@ nixos-anywhere --flake .#open-metal-tdx-dev-bootstrap \
   root@<host-ip>
 ```
 
-**Stage 2: Switch to TDX kernel**
+### Switch to TDX Kernel
 
 ```bash
 # Copy configs to newly installed system
@@ -37,7 +40,7 @@ nixos-rebuild boot --flake .#ovh-tdx-development  # or .#open-metal-tdx-dev
 reboot
 ```
 
-## Deploying Updates
+### Deploying Updates
 
 ```bash
 # Sync changes
@@ -55,7 +58,7 @@ reboot
 nixos-rebuild switch --flake .#<config-name>
 ```
 
-## Verify TDX
+### Verify TDX
 
 ```bash
 # Check TDX initialization
@@ -70,6 +73,137 @@ cat /sys/module/kvm_intel/parameters/tdx
 ls /dev/tdx* /dev/sgx*
 # Expected: /dev/tdx_guest, /dev/sgx_enclave, /dev/sgx_provider
 ```
+
+## Intel Trust Authority Remote Attestation
+
+This NixOS configuration uses **Intel Trust Authority** for TDX remote attestation. Intel Trust Authority is a free, cloud-based attestation service that eliminates the need for self-hosted PCCS, MPA, and QGS services.
+
+
+## Guest VM Attestation Setup
+
+### Obtain Intel Trust Authority API Key
+
+1. Register at [portal.trustauthority.intel.com](https://portal.trustauthority.intel.com) (US) or [portal.eu.trustauthority.intel.com](https://portal.eu.trustauthority.intel.com) (EU)
+2. Create an **Attestation API Key** (free tier available)
+
+### Deploy API Key to Guest VM
+
+```bash
+# On guest VM (or via deployment script)
+echo 'YOUR_API_KEY_HERE' | sudo tee /var/lib/trustauthority-secrets/api-key > /dev/null
+sudo chmod 600 /var/lib/trustauthority-secrets/api-key
+
+# Activate configuration
+sudo nixos-rebuild switch
+```
+
+Configuration is managed declaratively in `guest-vm.nix`:
+```nix
+services.trustauthority = {
+  enable = true;
+  region = "us";  # or "eu"
+};
+```
+
+### Test Attestation
+
+#### Collect Evidence (TD Quote)
+
+```bash
+trustauthority-cli evidence --config /etc/trustauthority/config.json --tdx
+```
+
+#### Request Attestation Token
+
+```bash
+trustauthority-cli token --config /etc/trustauthority/config.json --tdx
+```
+
+Successful output returns a JWT attestation token proving the VM is running in a genuine Intel TDX environment.
+
+See `trustauthority-cli --help` for advanced options (event logs, verification, etc.).
+
+---
+
+## Verification on Host
+
+The host needs no attestation services, but you can verify TDX is working:
+
+```bash
+# Verify TDX kernel module loaded
+dmesg | grep -i tdx
+# Expected: "virt/tdx: module initialized"
+
+# Verify TSM interface exists
+ls /sys/kernel/config/tsm/report/
+# Expected: provider, privlevel, privlevel_floor
+
+# Check TSM provider
+cat /sys/kernel/config/tsm/report/provider
+# Expected: tdx_guest
+```
+
+---
+
+## Benefits of Intel Trust Authority
+
+✅ **Zero Host Infrastructure** - No PCCS, MPA, or QGS services to maintain
+✅ **Vendor Independence** - Attestation separate from cloud/hosting provider
+✅ **Multi-Cloud Ready** - Works on GCP, Azure, AWS, bare-metal
+✅ **Free Tier Available** - No cost for development and testing
+✅ **Simplified Deployment** - Just need API key in guest VMs
+✅ **Cloud-Native** - RESTful API for integration with your services
+✅ **Automatic Updates** - Intel maintains certificate chains and policies
+
+---
+
+## Troubleshooting
+
+### Guest VM Cannot Generate Quote
+
+**Symptoms**: `trustauthority-cli evidence --tdx` fails
+
+**Check TSM interface**:
+```bash
+# Inside guest VM
+ls /sys/kernel/config/tsm/report/
+cat /sys/kernel/config/tsm/report/provider
+# Expected: tdx_guest
+```
+
+**Solution**: Ensure guest kernel has TDX support (`dmesg | grep tdx`)
+
+### API Connection Failures
+
+**Symptoms**: "Connection refused" or timeout errors
+
+**Check internet connectivity**:
+```bash
+# Inside guest VM
+curl -v https://api.trustauthority.intel.com
+```
+
+**Solutions**:
+- Verify guest VM has internet access
+- Check firewall rules allow HTTPS (443)
+- Verify API URL matches your region (US vs EU)
+- Check proxy settings if behind corporate firewall
+
+### Invalid API Key
+
+**Symptoms**: "401 Unauthorized" or "403 Forbidden"
+
+**Solutions**:
+- Verify API key file at `/var/lib/trustauthority-secrets/api-key`
+- Ensure you created an **Attestation API Key** (not Admin API Key)
+- Run `sudo nixos-rebuild switch` after updating key file
+
+---
+
+## Additional Resources
+
+- [Intel Trust Authority Documentation](https://docs.trustauthority.intel.com)
+- [GitHub: trustauthority-client-for-go](https://github.com/intel/trustauthority-client-for-go)
 
 ## Available Configurations
 

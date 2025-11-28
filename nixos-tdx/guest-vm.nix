@@ -7,7 +7,14 @@ let
     inherit (pkgs) system;
     modules = [
       "${pkgs.path}/nixos/modules/profiles/minimal.nix"
+      ./services/trustauthority.nix
       ({ config, pkgs, lib, ... }: {
+        
+        # Intel Trust Authority attestation
+        services.trustauthority = {
+          enable = true;
+          region = "us";  # or "eu"
+        };
 
         # Kernel configuration
         boot.kernelPackages = pkgs.linuxPackages_latest;

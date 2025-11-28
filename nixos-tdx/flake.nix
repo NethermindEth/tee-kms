@@ -3,7 +3,7 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-25.05";
-    
+
     # Disko for disk management
     disko = {
       url = "github:nix-community/disko";
@@ -15,18 +15,19 @@
     let
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
-      
+
     in
     {
       packages.${system} = {
         qemu-tdx = pkgs.callPackage ./services/qemu-tdx.nix {};
         tdx-qgs = pkgs.callPackage ./services/tdx-qgs.nix {};
+        trustauthority-cli = pkgs.callPackage ./services/trustauthority-cli.nix {};
       };
 
       nixosConfigurations = {
         ovh-tdx-development = import ./hosts/ovh-tdx-development.nix { inherit nixpkgs system disko self; };
         ovh-tdx-development-bootstrap = import ./hosts/ovh-tdx-development.nix { inherit nixpkgs system disko self; bootstrap = true; };
-        
+
         open-metal-tdx-dev = import ./hosts/open-metal-tdx-dev.nix { inherit nixpkgs system disko self; };
         open-metal-tdx-dev-bootstrap = import ./hosts/open-metal-tdx-dev.nix { inherit nixpkgs system disko self; bootstrap = true; };
         open-metal-tdx-dev-kexec = import ./hosts/open-metal-tdx-dev.nix { inherit nixpkgs system disko self; bootstrap = true; kexecInstaller = true; };

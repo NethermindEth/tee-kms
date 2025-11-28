@@ -1,9 +1,8 @@
 { config, pkgs, lib, qemu-tdx, tdx-qgs, ... }:
 
 {
-  imports = [ 
-    ./common.nix 
-    ./services/tdx-qgs-service.nix
+  imports = [
+    ./common.nix
   ];
 
   config.disko.devices = {
@@ -243,23 +242,25 @@
 
   config.services.openssh.settings.AllowTcpForwarding = true;  # Allow SSH Proxy-Hop into development guest-vm
 
-  # === TDX-QGS SERVICE CONFIGURATION ===
+  # === TDX ATTESTATION WITH INTEL TRUST AUTHORITY ===
   # 
-  # TDX-QGS (TDX Quote Generation Service) converts TD Reports into Intel-signed quotes.
-  # This is DIFFERENT from AESM (which is for SGX enclaves, not TDX guests).
+  # This configuration uses Intel Trust Authority for remote attestation.
+  # No local PCCS, MPA, or QGS services are required on the host.
   #
-  # Service configuration is in ./tdx-qgs.nix
-  # Socket location: /var/run/tdx-qgs/qgs.socket
+  # Guest VMs will use Intel Trust Authority Client CLI to directly contact
+  # Intel's cloud attestation service at api.trustauthority.intel.com
   #
-  # QEMU Configuration:
-  #   -object tdx-guest,id=tdx0,quote-generation-socket=unix:/var/run/tdx-qgs/qgs.socket
+  # Host Requirements:
+  #   - TDX-enabled kernel (configured above)
+  #   - SGX devices accessible (configured above)
+  #   - TSM interface available at /sys/kernel/config/tsm/report/
   #
-  # Verification:
-  #   systemctl status tdx-qgs.service
-  #   ls -la /var/run/tdx-qgs/qgs.socket
-  #   ls -la /dev/sgx_*
-  
-  config.environment.etc."sgx_default_qcnl.conf".source = "${tdx-qgs}/etc/sgx_default_qcnl.conf";
+  # Guest Requirements:
+  #   - Install trustauthority-cli in guest VM
+  #   - Configure with Intel Trust Authority Attestation API key
+  #   - Internet connectivity to api.trustauthority.intel.com
+  #
+  # See README.md for complete setup instructions.
 
   # === VM TESTING VARIANT ===
   config.virtualisation.vmVariant = {
