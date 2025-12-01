@@ -2,23 +2,92 @@
 
 NixOS configurations for Intel TDX (Trust Domain Extensions) hosts.
 
+## Architecture
 
-## Installing NixOS on Bare Metal
+```mermaid
+graph LR
+    A[Guest VM] --> B[TSM configfs]
+    B --> C[Vsock :4050]
+    C --> D[Host QGS]
+    D --> E[Intel Enclaves<br/>TDQE/PCE]
+    E --> F[Signed Quote]
+    D --> G[QPL]
+    G --> H[Local PCCS]
+    H --> I[Intel PCS]
+```
 
+**Components:**
+- **TDX Host Kernel** Initializes & manages TDX & SGX hardware.  requires Hibernation and KEXEC to be disabled
+- **TDX Guest Kernel** Provides the `/dev/tdx_guest` device, and exposes attestation via the `/sys/kernel/config/tsm/report/` interface
+- **TDX-enabled QEMU** runs vm in TDX mode, handles attestation ioctls.  Provides tdx_guest object
+- **OVMF UEFI Firmware** Used by QEMU to launch the TDX VM. Required for verifying boot-chain integrity
+- **QGS** (Quote Generation Service[Host-OS]): Loads Intel-signed enclaves to convert TDREPORTs to signed quotes
+- **QPL** (Quote Provider Library[Host-OS]): Fetches platform certificates issued by Intel
+- **PCCS** (Platform Certificate Caching Service[Host-OS]): Local cache for Intel PCS.  Provides Certificate-Chains, and collects platform data
 
+## Quote Generation Flow
 
-### Install bootstrap kernels
-
-TDX-enabled kernels require a two-stage install because `INTEL_TDX_HOST` conflicts with `KEXEC`:
-
-The bootstrap system uses default kernel with KEXEC, and sets up nixos and make it possible to nixos-rebuild boot ...
+### 1. Guest VM generates TDREPORT via TSM configfs
 
 ```bash
-# OVH servers (DHCP networking)
+# In TDX Guest VM
+mkdir /sys/kernel/config/tsm/report/test
+dd if=/dev/urandom bs=64 count=1 of=/sys/kernel/config/tsm/report/test/inblob 2>/dev/null
+cat /sys/kernel/config/tsm/report/test/generation           # 1=success, 0=failed
+cat /sys/kernel/config/tsm/report/test/outblob              # 4-8KB signed quote
+```
+
+**What happens:**
+- Kernel issues `TDCALL[TDG.MR.REPORT]` to TDX module, generates 1024-byte TDREPORT (measurements + user data)
+- Kernel sends TDREPORT to host via vsock on port 4050 (vsock bypasses network guest network stack & sent directly to host & isolated from external network)
+
+### 2. Host QGS converts TDREPORT to signed quote
+
+**QGS process:**
+1. Receives TDREPORT from guest via vsock
+2. Loads Intel-signed enclaves
+   - `libsgx_tdqe.signed.so` (TDX Quoting Enclave)
+   - `libsgx_pce.signed.so` (Platform Certification Enclave)
+3. TDQE calls `ENCLU[EVERIFYREPORT2]` to verify TDREPORT authenticity
+4. TDQE signs TDREPORT with ECDSA attestation key
+5. PCE certifies attestation key using PCK certificate (burned in CPU fuses)
+6. QPL fetches PCK certificate chain from PCCS
+7. Returns signed quote (4-8KB): Header(48B) + ISV Report(384B) + Signature(64B) + Auth Data(PCK chain, 2-6KB)
+
+
+### 3. PCK Certificate Chain
+
+```
+Intel Root CA (embedded in verifiers)
+└─ Intel SGX/TDX Platform CA
+   └─ PCK Certificate (per-platform, CPU fuses)
+      └─ Attestation Key Certificate (per-quote)
+```
+
+# Host-OS Installation
+
+### Two-Stage Bootstrap
+
+TDX kernels require two-stage install since `CONFIG_INTEL_TDX_HOST` conflicts with `CONFIG_KEXEC`.  KEXEC allows hot-swapping of the system kernel, which makes os installation safer and more deterministic.
+This installation method requires DHCP networking
+
+```bash
+# Stage 1: Bootstrap with standard kernel
 nixos-anywhere --flake .#ovh-tdx-development-bootstrap root@<host-ip>
 
-# OpenMetal servers (bonding + VLANs)
-# Build custom kexec with networking (~500MB, requires good upload/download speed)
+# Stage 2: Switch to TDX kernel
+
+# Sync nixos config and secrets to host.  Create age-keys for secrets
+rsync -av --exclude result --exclude '*.qcow2' --exclude flake.lock ./nixos-tdx root@<host-ip>:/root/
+ssh root@<host-ip> 'cd /root/nixos-tdx && nixos-rebuild boot --flake .#ovh-tdx-development && reboot'
+```
+
+**OpenMetal servers** (bonding + VLANs):
+
+OpenMetal servers do not support DHCP, so we need to provide the config to create the bonded network interfaces and bind the VLANs to the correct interfaces.
+This also applies to the kexec nixos-installer image since it needs to be able to access the network to install the system over SSH
+
+```bash
 nix build .#nixosConfigurations.open-metal-tdx-dev-kexec.config.system.build.kexecTarball
 
 nixos-anywhere --flake .#open-metal-tdx-dev-bootstrap \
@@ -26,293 +95,82 @@ nixos-anywhere --flake .#open-metal-tdx-dev-bootstrap \
   root@<host-ip>
 ```
 
-### Switch to TDX Kernel
-
-```bash
-# Copy configs to newly installed system
-rsync -av --exclude result --exclude '*.qcow2' --exclude flake.lock \
-  ./nixos-tdx root@<host-ip>:/root/
-
-# Activate TDX kernel
-ssh root@<host-ip>
-cd /root/nixos-tdx
-nixos-rebuild boot --flake .#ovh-tdx-development  # or .#open-metal-tdx-dev
-reboot
-```
-
-### Deploying Updates
-
-```bash
-# Sync changes
-rsync -av --exclude result --exclude '*.qcow2' --exclude flake.lock \
-  ./nixos-tdx root@<host-ip>:/root/
-
-ssh root@<host-ip>
-cd /root/nixos-tdx
-
-# Kernel/boot changes (requires reboot)
-nixos-rebuild boot --flake .#<config-name>
-reboot
-
-# Userspace-only changes (no reboot)
-nixos-rebuild switch --flake .#<config-name>
-```
-
 ### Verify TDX
 
 ```bash
-# Check TDX initialization
-dmesg | grep -i tdx
-# Expected: "virt/tdx: TDX module initialized"
+# Host-OS Checks
+dmesg | grep -i tdx                           # "virt/tdx: TDX module initialized"
+cat /sys/module/kvm_intel/parameters/tdx      # "Y"
+ls /dev/sgx*                                  # /dev/sgx_enclave, /dev/sgx_provision, /dev/sgx_vepc
 
-# Check TDX is enabled
-cat /sys/module/kvm_intel/parameters/tdx
-# Expected: "Y"
-
-# Verify devices exist
-ls /dev/tdx* /dev/sgx*
-# Expected: /dev/tdx_guest, /dev/sgx_enclave, /dev/sgx_provider
+# Guest-OS Checks
+ls /dev/tdx_guest                             # /dev/tdx_guest
+ls /sys/kernel/config/tsm/                    # /sys/kernel/config/tsm/report/
 ```
 
-## Intel Trust Authority Remote Attestation
 
-This NixOS configuration uses **Intel Trust Authority** for TDX remote attestation. Intel Trust Authority is a free, cloud-based attestation service that eliminates the need for self-hosted PCCS, MPA, and QGS services.
+## Technical Details
 
-
-## Guest VM Attestation Setup
-
-### Obtain Intel Trust Authority API Key
-
-1. Register at [portal.trustauthority.intel.com](https://portal.trustauthority.intel.com) (US) or [portal.eu.trustauthority.intel.com](https://portal.eu.trustauthority.intel.com) (EU)
-2. Create an **Attestation API Key** (free tier available)
-
-### Deploy API Key to Guest VM
+### SGX Device Permissions
 
 ```bash
-# On guest VM (or via deployment script)
-echo 'YOUR_API_KEY_HERE' | sudo tee /var/lib/trustauthority-secrets/api-key > /dev/null
-sudo chmod 600 /var/lib/trustauthority-secrets/api-key
-
-# Activate configuration
-sudo nixos-rebuild switch
+/dev/sgx_enclave    # MODE=0660, GROUP=sgx (public enclave execution)
+/dev/sgx_provision  # MODE=0660, GROUP=sgx_prv (platform provisioning)
+/dev/sgx_vepc       # MODE=0660, GROUP=sgx (virtual EPC, required by Hypervisor for TDX guests)
 ```
 
-Configuration is managed declaratively in `guest-vm.nix`:
-```nix
-services.trustauthority = {
-  enable = true;
-  region = "us";  # or "eu"
-};
-```
+### RTMR Registers
 
-### Test Attestation
+- RTMR[0]: Firmware/BIOS measurements
+- RTMR[1]: Bootloader + kernel
+- RTMR[2]: Application code/config
+- RTMR[3]: Reserved
 
-#### Collect Evidence (TD Quote)
+### TCB Status
 
-```bash
-trustauthority-cli evidence --config /etc/trustauthority/config.json --tdx
-```
+- `UpToDate`: Fully patched
+- `SWHardeningNeeded`: Software mitigated
+- `ConfigurationNeeded`: BIOS adjustment required
+- `OutOfDate`: Old microcode/enclaves
+- `Revoked`: Platform compromised
 
-#### Request Attestation Token
-
-```bash
-trustauthority-cli token --config /etc/trustauthority/config.json --tdx
-```
-
-Successful output returns a JWT attestation token proving the VM is running in a genuine Intel TDX environment.
-
-See `trustauthority-cli --help` for advanced options (event logs, verification, etc.).
-
----
-
-## Verification on Host
-
-The host needs no attestation services, but you can verify TDX is working:
-
-```bash
-# Verify TDX kernel module loaded
-dmesg | grep -i tdx
-# Expected: "virt/tdx: module initialized"
-
-# Verify TSM interface exists
-ls /sys/kernel/config/tsm/report/
-# Expected: provider, privlevel, privlevel_floor
-
-# Check TSM provider
-cat /sys/kernel/config/tsm/report/provider
-# Expected: tdx_guest
-```
-
----
-
-## Benefits of Intel Trust Authority
-
-✅ **Zero Host Infrastructure** - No PCCS, MPA, or QGS services to maintain
-✅ **Vendor Independence** - Attestation separate from cloud/hosting provider
-✅ **Multi-Cloud Ready** - Works on GCP, Azure, AWS, bare-metal
-✅ **Free Tier Available** - No cost for development and testing
-✅ **Simplified Deployment** - Just need API key in guest VMs
-✅ **Cloud-Native** - RESTful API for integration with your services
-✅ **Automatic Updates** - Intel maintains certificate chains and policies
-
----
 
 ## Troubleshooting
 
-### Guest VM Cannot Generate Quote
-
-**Symptoms**: `trustauthority-cli evidence --tdx` fails
-
-**Check TSM interface**:
+### Quote generation fails (0xb011 NO_PLATFORM_CERT_DATA)
 ```bash
-# Inside guest VM
-ls /sys/kernel/config/tsm/report/
-cat /sys/kernel/config/tsm/report/provider
-# Expected: tdx_guest
+systemctl status qgsd pccs
+cat /etc/sgx_default_qcnl.conf | grep pccs_url
+ls -la /run/secrets/intel-pcs-api-key
 ```
 
-**Solution**: Ensure guest kernel has TDX support (`dmesg | grep tdx`)
+### PCCS 401 Unauthorized
+API key invalid/expired. Get new key from `api.portal.trustedservices.intel.com`, update with `sops`, redeploy.
 
-### API Connection Failures
-
-**Symptoms**: "Connection refused" or timeout errors
-
-**Check internet connectivity**:
+### Guest VM quote generation fails
 ```bash
-# Inside guest VM
-curl -v https://api.trustauthority.intel.com
+systemctl status qgsd                                      # QGS running
+ss -lnp | grep 4050                                        # vsock listener
+cat /sys/kernel/config/tsm/report/provider                 # "tdx_guest"
 ```
 
-**Solutions**:
-- Verify guest VM has internet access
-- Check firewall rules allow HTTPS (443)
-- Verify API URL matches your region (US vs EU)
-- Check proxy settings if behind corporate firewall
-
-### Invalid API Key
-
-**Symptoms**: "401 Unauthorized" or "403 Forbidden"
-
-**Solutions**:
-- Verify API key file at `/var/lib/trustauthority-secrets/api-key`
-- Ensure you created an **Attestation API Key** (not Admin API Key)
-- Run `sudo nixos-rebuild switch` after updating key file
-
----
-
-## Additional Resources
-
-- [Intel Trust Authority Documentation](https://docs.trustauthority.intel.com)
-- [GitHub: trustauthority-client-for-go](https://github.com/intel/trustauthority-client-for-go)
-
-## Available Configurations
-
-- `ovh-tdx-development` - TDX kernel, RAID1 boot, DHCP networking
-- `ovh-tdx-development-bootstrap` - Standard kernel (for nixos-anywhere install)
-- `open-metal-tdx-dev` - TDX kernel, RAID1 boot, bonding + VLANs
-- `open-metal-tdx-dev-bootstrap` - Standard kernel (for nixos-anywhere install)
-- `open-metal-tdx-dev-kexec` - Custom kexec installer with networking
-
-## Testing Configurations Locally
-
+### Platform not registered
 ```bash
-# Build and run VM
-nix build .#nixosConfigurations.ovh-tdx-development.config.system.build.vm
-./result/bin/run-ovh-tdx-development-vm
-
-# SSH into VM (in another terminal)
-ssh root@localhost -p 2222
+cat /var/log/mpa_registration.log
+systemctl restart mpa-registration
 ```
+Enable "SGX Auto MP Registration" in BIOS.
 
-## Adding New Hosts
-
-### 1. Inspect Hardware
-
+### Secrets decryption failed
 ```bash
-# On target machine, identify NVMe drives
-ssh root@<target-ip>
-
-# Create drive inspection script
-cat > drive-report.sh << 'EOF'
-#!/usr/bin/env bash
-for d in /sys/block/nvme*n1; do
-  dev=$(basename $d)
-  pci=$(readlink -f $d | grep -oE '[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-9]' | tail -n1)
-  model=$(cat $d/device/model | xargs)
-  serial=$(cat $d/device/serial | xargs)
-  size=$(lsblk -ndo SIZE /dev/$dev)
-  echo "/dev/$dev -> $pci | $size | nvme-${model}_${serial}"
-done
-EOF
-chmod +x drive-report.sh
-./drive-report.sh
+ls /var/lib/sops-nix/key.txt
+sops -d secrets/ovh-tdx-development.yaml
 ```
+Verify `.sops.yaml` contains correct public key.
 
-### 2. Generate Hardware Config
+## References
 
-```bash
-# On local machine
-nix run github:nix-community/nixos-anywhere -- \
-  --generate-hardware-config nixos-generate-config \
-  ./hardware-configs/<new-host>.nix \
-  --target-host root@<target-ip>
-```
-
-### 3. Create Host Configuration
-
-Create `hosts/<new-host>.nix` using existing configs as templates. Include:
-- Drive IDs and PCI addresses from step 1
-- SSH public keys for access
-- Network configuration (if complex)
-
-### 4. Test and Deploy
-
-```bash
-# Test in VM
-nix build .#nixosConfigurations.<new-host>.config.system.build.vm
-./result/bin/run-<new-host>-vm
-
-# Deploy to target
-nixos-anywhere --flake .#<new-host>-bootstrap root@<target-ip>
-
-# Switch to TDX kernel (Stage 2 above)
-```
-
-## Authentication
-
-All authentication uses SSH keys. Add authorized keys to `hosts/<hostname>.nix`:
-
-```nix
-config.host.extraAuthorizedKeys = [
-  "ssh-ed25519 AAAA... user@host"
-];
-```
-
-## Troubleshooting
-
-### Kernel Configuration Issues
-
-- **Override priority:** Use `lib.mkForce` to override default kernel options
-- **Missing option:** Check dependencies (e.g., `INTEL_TDX_HOST` requires `KEXEC` disabled)
-- **"expected y got m":** Option must be built-in, not a module (use `yes` not `module`)
-
-### Network Issues (OpenMetal)
-
-- **Kexec can't reach internet:** Ensure custom kexec includes your bonding/VLAN config
-- **Wrong interface names:** Check MAC addresses in `systemd.network.links` match hardware
-- **No default gateway:** Verify `networking.defaultGateway` points to correct VLAN interface
-
-### TDX Not Working
-
-```bash
-# Check BIOS settings enabled TDX
-dmesg | grep -i tdx
-
-# Verify kernel config
-zcat /proc/config.gz | grep TDX
-# Expected: CONFIG_INTEL_TDX_HOST=y
-
-# Check module loaded
-lsmod | grep kvm_intel
-cat /sys/module/kvm_intel/parameters/tdx
-```
+- [Intel TDX Docs](https://www.intel.com/content/www/us/en/developer/articles/technical/intel-trust-domain-extensions.html)
+- [Intel SGX DCAP](https://github.com/intel/SGXDataCenterAttestationPrimitives)
+- [Kernel TDX Guest](https://docs.kernel.org/virt/coco/tdx-guest.html)
+- [Canonical TDX](https://github.com/canonical/tdx)

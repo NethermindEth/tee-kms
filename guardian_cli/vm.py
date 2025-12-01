@@ -61,15 +61,16 @@ def launch_tdx_vm(config):
  cd ~/nixos-tdx &&
  qemu-system-x86_64 \\
    -name guardian-tdx-vm \\
-   -machine q35,accel=kvm,kernel-irqchip=split,confidential-guest-support=tdx0 \\
+   -machine q35,accel=kvm,kernel-irqchip=split,confidential-guest-support=tdx,hpet=off \\
    -cpu host \\
    -smp 8 \\
    -m 16G \\
-   -object '{{"qom-type":"tdx-guest","id":"tdx0"}}' \\
+   -object '{{"qom-type":"tdx-guest","id":"tdx","quote-generation-socket":{{"type":"vsock","cid":"2","port":"4050"}}}}' \\
    -bios guest-vm-result/OVMF_DEBUG.fd \\
    -drive file=boot.img,format=raw,if=virtio \\
    -netdev user,id=net0,hostfwd=tcp::{SSH_PORT}-:22 \\
    -device virtio-net-pci,netdev=net0 \\
+   -device vhost-vsock-pci,guest-cid=3 \\
    -display none \\
    -serial file:{VM_CONSOLE_LOG} \\
    -daemonize

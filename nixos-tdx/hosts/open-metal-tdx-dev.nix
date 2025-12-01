@@ -9,6 +9,12 @@ nixpkgs.lib.nixosSystem {
   };
   
   modules = [
+    # Apply overlay to make our SGX/TDX packages available in pkgs
+    {
+      nixpkgs.overlays = [ self.overlays.default ];
+      nixpkgs.config.allowUnfree = true;
+    }
+    
     disko.nixosModules.disko
     ../development.nix
   ] ++ nixpkgs.lib.optionals (!kexecInstaller) [

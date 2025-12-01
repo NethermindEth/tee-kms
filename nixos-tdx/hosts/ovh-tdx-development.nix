@@ -1,4 +1,4 @@
-{ nixpkgs, system, disko, self, bootstrap ? false }:
+{ nixpkgs, system, disko, sops-nix, self, bootstrap ? false }:
 
 nixpkgs.lib.nixosSystem {
   inherit system;
@@ -9,6 +9,13 @@ nixpkgs.lib.nixosSystem {
   };
   
   modules = [
+    # Apply overlay to make our SGX/TDX packages available in pkgs
+    {
+      nixpkgs.overlays = [ self.overlays.default ];
+      nixpkgs.config.allowUnfree = true;
+    }
+    
+    sops-nix.nixosModules.sops
     disko.nixosModules.disko
     ../development.nix
     ../hardware-configs/ovh-hgr-hcl-i.nix

@@ -3,6 +3,9 @@
 {
   imports = [
     ./common.nix
+    ./modules/tdx-attestation.nix
+    ./modules/mpa-registration.nix
+    ./modules/sgx-dcap-pccs.nix
   ];
 
   config.disko.devices = {
@@ -79,7 +82,6 @@
         version = "6.17.7";
         modDirVersion = version;
 
-
         src = pkgs.fetchurl {
           url = "mirror://kernel/linux/kernel/v6.x/linux-${version}.tar.xz";
           sha256 = "sha256-3fLqDUQ54dVxNr42IxAq+UWPYB9bHLd+gyRuiK6gnQ4=";
@@ -108,7 +110,7 @@
 
           # VFIO Device Passthrough
           VFIO_DEVICE_CDEV = yes;
-          
+
           # The default nixpkgs kernel has the following options enabled by default:
           #   CONFIG_X86_SGX=y       # TDX guest support
           #   CONFIG_X86_SGX_KVM=y   # TDX KVM support
@@ -128,24 +130,19 @@
       });
 
     linux_tdx = pkgs.callPackage linux_tdx_pkg {};
-  in 
+  in
     pkgs.recurseIntoAttrs (pkgs.linuxPackagesFor linux_tdx);
 
-  # === TDX KERNEL PARAMETERS ===
   config.boot.kernelParams = [
     "kvm_intel.tdx=1"
     "loglevel=7"
     "nohibernate"
-    "intel_iommu=on"   # Enable IOMMU
     "iommu=pt"         # Passthrough mode for NVMe device passthrough
+    "intel_iommu=on"
   ];
 
-  
-
-  # Performance CPU governor for consistent TDX guest performance
   config.powerManagement.cpuFreqGovernor = "performance";
 
-  # SGX device permissions
   config.hardware.cpu.intel.sgx = {
     provision = {
       enable = true;
@@ -154,35 +151,28 @@
     };
     enableDcapCompat = true;  # Create /dev/sgx/* symlinks
   };
-  
+
   # Create SGX provisioning group
   config.users.groups.sgx_prv = {};
 
-  # === DEVELOPMENT TOOLS ===
   config.environment.systemPackages = with pkgs; [
     qemu-tdx
-    
+    sgx-pck-id-retrieval-tool
     msr-tools
     dmidecode
     pciutils
-    
-    # Kernel & System utilities
     kmod
     strace
     lsof
     traceroute
     nmap
     openssl
-    socat 
+    socat
     numactl
-
-    # Benchmarking
     stress-ng
     sysbench
     iperf3
     linuxPackages_latest.perf
-
-    # Development Tools
     neovim
     tmux
     btop
@@ -207,7 +197,7 @@
       glibc
     ];
   };
- 
+
   config.environment = {
     variables = {
       CARGO_HOME = "$HOME/.cargo";
@@ -220,60 +210,72 @@
   };
 
   config.nix.settings.experimental-features = [ "nix-command" "flakes" ];
-  
-  # === NETWORKING (SHARED DEVELOPMENT CONFIG) ===
+
   config.networking = {
-    # Use systemd-networkd (best practice for servers)
     useNetworkd = true;
-    
-    # Disable IPv6 (security hardening)
     enableIPv6 = false;
-    
-    # Disable firewall in development
     firewall.enable = false;
   };
-  
-  # IPv6 hardening at sysctl level (defense in depth)
+
   config.boot.kernel.sysctl = {
     "net.ipv6.conf.all.disable_ipv6" = 1;
     "net.ipv6.conf.default.disable_ipv6" = 1;
     "net.ipv6.conf.lo.disable_ipv6" = 1;
   };
 
-  config.services.openssh.settings.AllowTcpForwarding = true;  # Allow SSH Proxy-Hop into development guest-vm
+  config.services.openssh.settings.AllowTcpForwarding = true;
 
-  # === TDX ATTESTATION WITH INTEL TRUST AUTHORITY ===
-  # 
-  # This configuration uses Intel Trust Authority for remote attestation.
-  # No local PCCS, MPA, or QGS services are required on the host.
-  #
-  # Guest VMs will use Intel Trust Authority Client CLI to directly contact
-  # Intel's cloud attestation service at api.trustauthority.intel.com
-  #
-  # Host Requirements:
-  #   - TDX-enabled kernel (configured above)
-  #   - SGX devices accessible (configured above)
-  #   - TSM interface available at /sys/kernel/config/tsm/report/
-  #
-  # Guest Requirements:
-  #   - Install trustauthority-cli in guest VM
-  #   - Configure with Intel Trust Authority Attestation API key
-  #   - Internet connectivity to api.trustauthority.intel.com
-  #
-  # See README.md for complete setup instructions.
+  # TDX attestation with QGS (converts TDREPORTs to signed quotes)
+  config.services.tdx-attestation = {
+    enable = true;
+    vsockPort = 4050;
+    enablePccs = true;
+    useSecureCert = false;
+    logLevel = "info";
+    maxConcurrentRequests = 100;
+    quoteTimeout = 30;
+  };
 
-  # === VM TESTING VARIANT ===
+  # Local PCCS with sops-managed API key
+  config.services.sgx-dcap-pccs = {
+    enable = true;
+    port = 8081;
+    listenAddress = "127.0.0.1";
+    logLevel = "info";
+    apiKeyFile = config.sops.secrets."intel-pcs-api-key".path;
+  };
+
+  # Sops secrets
+  config.sops = {
+    defaultSopsFile = ./secrets/ovh-tdx-development.yaml;
+    age.keyFile = "/var/lib/sops-nix/key.txt";
+    secrets."intel-pcs-api-key" = {
+      restartUnits = [ "pccs.service" ];
+      owner = config.services.sgx-dcap-pccs.user;
+      group = config.services.sgx-dcap-pccs.group;
+      mode = "0400";
+    };
+  };
+
+  # MPA platform registration
+  config.services.mpa-registration = {
+    enable = true;
+    proxyType = "direct";
+    logLevel = "info";
+    runOnBoot = true;
+    enableManagementCli = true;
+  };
+
+  # VM testing variant
   config.virtualisation.vmVariant = {
     assertions = lib.mkForce [];
 
     virtualisation = {
       graphics = false;
-
       useDefaultFilesystems = true;
       diskSize = 8192;
       memorySize = 4096;
       cores = 4;
-
       forwardPorts = [
         { from = "host"; host.port = 2222; guest.port = 22; }
       ];
@@ -287,8 +289,7 @@
     ];
 
     boot.extraModprobeConfig = lib.mkForce "";
-    
     disko.devices = lib.mkForce {};
-    fileSystems = lib.mkForce {};  
+    fileSystems = lib.mkForce {};
   };
 }
