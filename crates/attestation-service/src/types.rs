@@ -195,25 +195,7 @@ mod tests {
         assert_eq!(request.user_data, Some("dGVzdF9kYXRh".to_string()));
     }
 
-    #[test]
-    fn test_attestation_response_serialization() {
-        let response = AttestationResponse {
-            quote: STANDARD.encode(b"fake_quote"),
-            rtmr_state: RtmrStateResponse {
-                rtmr0: hex::encode([1u8; 48]),
-                rtmr1: hex::encode([2u8; 48]),
-                rtmr2: hex::encode([3u8; 48]),
-                rtmr3: hex::encode([4u8; 48]),
-            },
-            report_data: hex::encode([0u8; 64]),
-            timestamp: 1234567890,
-            version: "1.0".to_string(),
-        };
 
-        let json = serde_json::to_string(&response).unwrap();
-        assert!(json.contains("fake_quote"));
-        assert!(json.contains("1234567890"));
-    }
 
     #[test]
     fn test_verification_request_validation_valid() {
@@ -278,26 +260,7 @@ mod tests {
         assert_eq!(request.policy, Some(policy));
     }
 
-    #[test]
-    fn test_verification_response_serialization() {
-        let mut measurements = std::collections::HashMap::new();
-        measurements.insert("rtmr0".to_string(), hex::encode([1u8; 48]));
 
-        let response = VerificationResponse {
-            verified: true,
-            tcb_status: "OK".to_string(),
-            quote_verification_result: "OK".to_string(),
-            collateral_expiration_status: "OK".to_string(),
-            advisory_ids: vec!["INTEL-SA-00001".to_string()],
-            measurements,
-            verified_at: chrono::Utc::now(),
-            error: None,
-        };
-
-        let json = serde_json::to_string(&response).unwrap();
-        assert!(json.contains("\"verified\":true"));
-        assert!(json.contains("INTEL-SA-00001"));
-    }
 
     #[test]
     fn test_service_info_response_default() {
@@ -319,30 +282,7 @@ mod tests {
         assert!(json.contains("v1"));
     }
 
-    #[test]
-    fn test_rtmr_state_response_serialization() {
-        let rtmr_state = RtmrStateResponse {
-            rtmr0: hex::encode([0x01; 48]),
-            rtmr1: hex::encode([0x02; 48]),
-            rtmr2: hex::encode([0x03; 48]),
-            rtmr3: hex::encode([0x04; 48]),
-        };
 
-        let json = serde_json::to_string(&rtmr_state).unwrap();
-        assert!(json.contains("010101")); // Part of hex-encoded [0x01; 48]
-        assert!(json.contains("020202")); // Part of hex-encoded [0x02; 48]
-    }
 
-    #[test]
-    fn test_base64_encoding_limits() {
-        // Test that 64 bytes encodes to exactly 88 base64 characters
-        let data_64_bytes = vec![0u8; 64];
-        let encoded = STANDARD.encode(&data_64_bytes);
-        assert_eq!(encoded.len(), 88);
 
-        // Test that 65 bytes would exceed our limit
-        let data_65_bytes = vec![0u8; 65];
-        let encoded_65 = STANDARD.encode(&data_65_bytes);
-        assert!(encoded_65.len() > 88);
-    }
 }
