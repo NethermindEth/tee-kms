@@ -2,16 +2,11 @@
 
 let
   inherit (pkgs) lib stdenv fetchFromGitHub applyPatches fetchpatch buildPackages;
-  
-  # Import trustauthority-cli package definition
-  # This makes guest-vm.nix work standalone, but prefer using: nix build .#guest-vm
-  trustauthority-cli = pkgs.callPackage ./packages/trustauthority-cli.nix { };
 
   nixosConfig = import "${pkgs.path}/nixos/lib/eval-config.nix" {
     inherit (pkgs) system;
     modules = [
       "${pkgs.path}/nixos/modules/profiles/minimal.nix"
-      ./modules/trustauthority.nix
       ({ config, pkgs, lib, ... }: {
         # Add trustauthority-cli to package set
         nixpkgs.overlays = [
@@ -19,31 +14,6 @@ let
             trustauthority-cli = prev.callPackage ./packages/trustauthority-cli.nix { };
           })
         ];
-
-        # === INTEL TRUST AUTHORITY CONFIGURATION ===
-        #
-        # Intel Trust Authority provides cloud-based attestation verification.
-        # This is used by the in-guest attestation service for remote verification.
-        #
-        # Architecture:
-        #   - Guest VM generates TDX quote (via TSM or DCAP)
-        #   - Attestation service sends quote to Intel Trust Authority API
-        #   - Trust Authority verifies quote and returns JWT token with claims
-        #
-        # Note: Guest VM cannot access host sops secrets directly.
-        # Options for API key injection:
-        #   1. Create /var/lib/trustauthority-secrets/api-key manually in guest
-        #   2. Use qemu disk injection to mount secret from host
-        #   3. Use environment variable passed via qemu (see below)
-        #
-        services.trustauthority = {
-          enable = true;
-          region = "us";  # Options: "us" or "eu"
-          
-          # API key file path - create this in guest VM manually for testing
-          # Example: echo "YOUR_API_KEY" > /var/lib/trustauthority-secrets/api-key
-          apiKeyFile = "/var/lib/trustauthority-secrets/api-key";
-        };
 
         # Kernel configuration
         boot.kernelPackages = pkgs.linuxPackages_latest;
@@ -99,6 +69,7 @@ let
           pkg-config
           openssl.dev
           strace
+          trustauthority-cli
 
           # Perf & Monitoring
           btop
@@ -153,6 +124,8 @@ let
             KbdInteractiveAuthentication = false;
             PermitRootLogin = "prohibit-password";
             AllowTcpForwarding = true;
+            UseDns = false;
+            GSSAPIAuthentication = false;
           };
         };
 

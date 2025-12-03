@@ -58,6 +58,15 @@ class GuardianSetup:
             click.echo("✅ Setup complete")
             client.close()
 
+            click.echo("\n🔑 Intel Trust Authority (Optional)")
+            setup_ta = click.confirm("Configure Intel Trust Authority?", default=False)
+
+            trustauthority_config = {}
+            if setup_ta:
+                ta_api_key = click.prompt("Trust Authority API Key", hide_input=True)
+                ta_region = click.prompt("Region", type=click.Choice(["us", "eu"]), default="us")
+                trustauthority_config = {"api_key": ta_api_key, "region": ta_region}
+
             config = {
                 "remote": {"host": host, "username": username, "port": 22, "ssh_key": ssh_key},
                 "paths": {
@@ -65,6 +74,7 @@ class GuardianSetup:
                     "logs": f"{workspace}/logs",
                 },
                 "connection": {"pool_size": 3, "keepalive_interval": 30, "timeout": 300},
+                "trustauthority": trustauthority_config,
             }
 
             save_config(config)
@@ -84,6 +94,3 @@ class GuardianSetup:
         except Exception as e:
             click.echo(f"❌ Setup failed: {e}")
             raise click.Abort()
-
-
-

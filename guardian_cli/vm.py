@@ -41,6 +41,53 @@ def wait_for_vm_ready(display, config, timeout=60):
     raise Exception("VM failed to become ready")
 
 
+def setup_trust_authority_config(config, display):
+    """Setup Trust Authority config in guest VM after first launch"""
+    from .utils import guest_execute
+
+    ta_config = config.get("trustauthority", {})
+    if not ta_config or not ta_config.get("api_key"):
+        display.add_output("⏭️  No Trust Authority config - skipping")
+        return
+
+    api_key = ta_config["api_key"]
+    region = ta_config.get("region", "us")
+
+    region_urls = {
+        "us": {
+            "trustauthority_url": "https://portal.trustauthority.intel.com",
+            "trustauthority_api_url": "https://api.trustauthority.intel.com",
+        },
+        "eu": {
+            "trustauthority_url": "https://portal.eu.trustauthority.intel.com",
+            "trustauthority_api_url": "https://api.eu.trustauthority.intel.com",
+        },
+    }
+
+    if region not in region_urls:
+        display.add_output(f"⚠️  Invalid region '{region}' - skipping")
+        return
+
+    display.add_output(f"🔑 Setting up Trust Authority ({region})...")
+
+    config_data = {**region_urls[region], "trustauthority_api_key": api_key}
+    config_json = json.dumps(config_data, indent=2)
+
+    try:
+        guest_execute(config, "mkdir -p /etc/trustauthority", streaming=False, timeout=10)
+
+        write_cmd = f"cat > /etc/trustauthority/config.json << 'TRUSTAUTHORITY_EOF'\n{config_json}\nTRUSTAUTHORITY_EOF"
+        guest_execute(config, write_cmd, streaming=False, timeout=10)
+
+        guest_execute(config, "chmod 600 /etc/trustauthority/config.json", streaming=False, timeout=10)
+        guest_execute(config, "chown root:root /etc/trustauthority/config.json", streaming=False, timeout=10)
+
+        display.add_output("✅ Trust Authority configured")
+
+    except Exception as e:
+        display.add_output(f"⚠️  Trust Authority setup failed: {e}")
+
+
 @click.group()
 def vm():
     """VM management using QEMU native tools"""
