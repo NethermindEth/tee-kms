@@ -3,11 +3,6 @@
 nixpkgs.lib.nixosSystem {
   inherit system;
   
-  specialArgs = {
-    qemu-tdx = self.packages.${system}.qemu-tdx;
-    tdx-qgs = self.packages.${system}.tdx-qgs;
-  };
-  
   modules = [
     # Apply overlay to make our SGX/TDX packages available in pkgs
     {

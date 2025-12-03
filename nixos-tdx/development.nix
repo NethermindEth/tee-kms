@@ -1,11 +1,9 @@
-{ config, pkgs, lib, qemu-tdx, tdx-qgs, ... }:
+{ config, pkgs, lib, ... }:
 
 {
   imports = [
     ./common.nix
-    ./modules/tdx-attestation.nix
-    ./modules/mpa-registration.nix
-    ./modules/sgx-dcap-pccs.nix
+    ./modules/tdx-host-attestation.nix
   ];
 
   config.disko.devices = {
@@ -143,17 +141,7 @@
 
   config.powerManagement.cpuFreqGovernor = "performance";
 
-  config.hardware.cpu.intel.sgx = {
-    provision = {
-      enable = true;
-      mode = "0660";
-      group = "sgx_prv";
-    };
-    enableDcapCompat = true;  # Create /dev/sgx/* symlinks
-  };
-
-  # Create SGX provisioning group
-  config.users.groups.sgx_prv = {};
+  # SGX hardware configuration managed by tdx-host-attestation module
 
   config.environment.systemPackages = with pkgs; [
     qemu-tdx
@@ -225,24 +213,21 @@
 
   config.services.openssh.settings.AllowTcpForwarding = true;
 
-  # TDX attestation with QGS (converts TDREPORTs to signed quotes)
-  config.services.tdx-attestation = {
+  # TDX attestation with QGS + MPA registration + PCCS
+  config.services.tdx-host-attestation = {
     enable = true;
     vsockPort = 4050;
-    enablePccs = true;
     useSecureCert = false;
     logLevel = "info";
-    maxConcurrentRequests = 100;
-    quoteTimeout = 30;
-  };
-
-  # Local PCCS with sops-managed API key
-  config.services.sgx-dcap-pccs = {
-    enable = true;
-    port = 8081;
-    listenAddress = "127.0.0.1";
-    logLevel = "info";
-    apiKeyFile = config.sops.secrets."intel-pcs-api-key".path;
+    enableMpaRegistration = true;
+    mpaProxyType = "direct";
+    
+    pccs = {
+      port = 8081;
+      listenAddress = "127.0.0.1";
+      logLevel = "info";
+      apiKeyFile = config.sops.secrets."intel-pcs-api-key".path;
+    };
   };
 
   # Sops secrets
@@ -251,19 +236,10 @@
     age.keyFile = "/var/lib/sops-nix/key.txt";
     secrets."intel-pcs-api-key" = {
       restartUnits = [ "pccs.service" ];
-      owner = config.services.sgx-dcap-pccs.user;
-      group = config.services.sgx-dcap-pccs.group;
+      owner = "pccs";
+      group = "pccs";
       mode = "0400";
     };
-  };
-
-  # MPA platform registration
-  config.services.mpa-registration = {
-    enable = true;
-    proxyType = "direct";
-    logLevel = "info";
-    runOnBoot = true;
-    enableManagementCli = true;
   };
 
   # VM testing variant
