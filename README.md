@@ -51,7 +51,9 @@ service without requiring a new attestation report.
 
 ```mermaid
 
-flowchart-elk LR
+%%{init: {"flowchart": {"defaultRenderer": "elk"}} }%%
+
+flowchart LR
     subgraph "Guardian Cluster"
         rootshares@{ shape: processes, label: "Root-Key Shares" }
 
