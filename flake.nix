@@ -43,6 +43,9 @@
             rust-analyzer
             uv
             nixos-anywhere
+            diffoscopeMinimal
+            # full diffoscope requires 1GB of disk for all the deps...
+            nix-diff
           ];
 
           # Environment variables

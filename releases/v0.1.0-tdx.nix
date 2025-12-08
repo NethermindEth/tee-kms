@@ -1,37 +1,38 @@
-{ pkgs ? import <nixpkgs> { } }:
+{ pkgs ? import (fetchTarball {
+    # Pin nixpkgs for deterministic, reproducible builds
+    # NixOS 25.11 release (commit: d355f89e)
+    # Updated: 2025-01-05
+    url = "https://github.com/NixOS/nixpkgs/archive/d355f89e0014e51c9511298089d7ab55fd6f7056.tar.gz";
+    sha256 = "01nxz6adq7lbpsidak1y2nrlvi8f7ds89zfn33bwfqfy4r2gkzhr";
+  }) { }
+}:
 
 let
   # Build TEE Guardian as a single static binary
   teeGuardian = pkgs.pkgsStatic.rustPlatform.buildRustPackage rec {
     pname = "tee-guardian";
     version = "0.1.0";
-    
+
     src = pkgs.lib.cleanSource ../.;
-    
+
     cargoLock = {
       lockFile = ../Cargo.lock;
     };
-    
+
     # Build entire workspace as monolithic binary
     cargoBuildFlags = [ "--bin" "verification" ];
-    
+
     nativeBuildInputs = with pkgs; [
       pkg-config
     ];
-    
+
     buildInputs = with pkgs.pkgsStatic; [
       openssl
     ];
-    
-    # Skip tests - already run in CI
-    doCheck = false;
-    
-    # Parallel compilation and static linking
-    CARGO_BUILD_JOBS = "$NIX_BUILD_CORES";
+
     RUSTFLAGS = "-C target-cpu=x86-64 -C link-arg=-static";
     PKG_CONFIG_ALL_STATIC = "1";
-    OPENSSL_STATIC = "1";
-    
+
     meta = with pkgs.lib; {
       description = "TEE Guardian - Minimal TDX service";
       license = licenses.mit;
@@ -51,15 +52,15 @@ let
     compressor = "gzip -9n";  # -n = no timestamp in gzip
   };
 
-in pkgs.stdenv.mkDerivation rec {
-  pname = "tee-guardian-system";
-  version = "6.15.4";
-  
+  guardianKernel = pkgs.stdenv.mkDerivation rec {
+    pname = "tee-guardian-system";
+    version = "6.15.4";
+
   src = pkgs.fetchurl {
     url = "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${version}.tar.xz";
     sha256 = "sha256-Dq/WJ7YC9Y1zkX0A5PwxlroYy6Z99plaQqp0dE2O+hY=";
   };
-  
+
   # Minimal Firecracker + TDX kernel config
   kernelConfig = pkgs.writeText "kernel-config" ''
     # TDX Requirements
@@ -126,7 +127,7 @@ in pkgs.stdenv.mkDerivation rec {
     # CONFIG_RANDOMIZE_MEMORY is not set
     # CONFIG_RANDSTRUCT is not set
   '';
-  
+
   nativeBuildInputs = with pkgs; [
     bc
     bison
@@ -150,48 +151,48 @@ in pkgs.stdenv.mkDerivation rec {
     pkg-config
     pahole
   ];
-  
+
   # CRITICAL: Remove all knowledge of output paths
   preConfigure = ''
     # Kernel build must never know about $out
     export REAL_OUT="$out"
     unset out
     export out=""
-    
+
     # Set up clean, isolated environment (CRITICAL for determinism)
     export TMPDIR="$(mktemp -d)"
     export HOME="$TMPDIR"
     export XDG_CONFIG_HOME="$TMPDIR/.config"
-    
+
     # Clear all Nix environment variables that could leak into build
     unset nixpkgs
     export NIX_CFLAGS_COMPILE=""
     export NIX_LDFLAGS=""
     export NIX_CFLAGS_COMPILE_BEFORE=""
     export NIX_LDFLAGS_BEFORE=""
-    
+
     # Set reproducible build environment
     export KBUILD_BUILD_HOST="localhost"
-    export KBUILD_BUILD_USER="nixbld"  
+    export KBUILD_BUILD_USER="nixbld"
     export KBUILD_BUILD_TIMESTAMP="1980-01-01T00:00:00"
     export SOURCE_DATE_EPOCH="315532800"
-    
+
     # CRITICAL: Force static module paths that don't reference store
     export INSTALL_MOD_PATH="/lib/modules"
     export MODLIB="/lib/modules/${version}"
     export INSTALL_MOD_STRIP="1"
-    
+
     # Set deterministic locale and timezone
     export LC_ALL=C
     export TZ=UTC
-    
+
     # Copy in the config
     cp ${kernelConfig} .config
-    
+
     # Make sure config is properly processed
     make olddefconfig
   '';
-  
+
   buildPhase = ''
     # Build with controlled environment to prevent store path leakage
     make -j$(nproc) \
@@ -219,23 +220,23 @@ in pkgs.stdenv.mkDerivation rec {
   installPhase = ''
     # Restore output path for installation
     export out="$REAL_OUT"
-    
+
     mkdir -p $out
     cp arch/x86/boot/bzImage $out/bzImage
     cp ${initramfs}/initrd $out/initramfs.gz
     cp System.map $out/System.map
     cp .config $out/config
-    
+
     # Verify no store paths leaked into the kernel
     if strings $out/bzImage | grep -q "/nix/store"; then
       echo "ERROR: Store paths found in kernel binary:"
       strings $out/bzImage | grep "/nix/store"
       exit 1
     fi
-    
+
     echo "SUCCESS: Clean kernel build with no store path references"
   '';
-  
+
   # Additional verification
   doCheck = true;
   checkPhase = ''
@@ -246,10 +247,21 @@ in pkgs.stdenv.mkDerivation rec {
     fi
     echo "PASSED: No store paths in kernel binary"
   '';
-  
-  meta = with pkgs.lib; {
-    description = "TEE Guardian - Minimal TDX system";
-    platforms = platforms.linux;
-    license = licenses.gpl2Only;
+
+    meta = with pkgs.lib; {
+      description = "TEE Guardian - Minimal TDX system";
+      platforms = platforms.linux;
+      license = licenses.gpl2Only;
+    };
   };
+
+in {
+  # Expose individual components for reproducibility testing
+  inherit guardianKernel initramfs teeGuardian;
+  
+  # Combined system (kernel + initramfs)
+  system = guardianKernel;
+  
+  # Default output
+  default = guardianKernel;
 }
