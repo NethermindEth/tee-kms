@@ -132,7 +132,6 @@ dependencies = [
  "serde_json",
  "strum",
  "tempfile",
- "test-utils",
  "thiserror 1.0.69",
  "time",
  "x509-cert",
@@ -154,7 +153,6 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
- "test-utils",
  "thiserror 1.0.69",
  "tokio",
  "tokio-test",
@@ -2031,10 +2029,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "test-utils"
-version = "0.1.0"
-
-[[package]]
 name = "thiserror"
 version = "1.0.69"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2473,7 +2467,6 @@ dependencies = [
  "scroll",
  "serde",
  "serde_json",
- "test-utils",
  "thiserror 1.0.69",
  "tokio",
  "tracing",

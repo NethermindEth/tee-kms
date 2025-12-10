@@ -1,0 +1,38 @@
+// Minimal Guardian-specific zellij config
+// This prevents loading user's config
+
+// Start in normal mode
+default_mode "normal"
+
+keybinds {
+    normal {
+        bind "Ctrl 1" { 
+            Run "guardian" "switch-tab" "1" { close_on_exit true; }
+        }
+        bind "Ctrl 2" { 
+            Run "guardian" "switch-tab" "2" { close_on_exit true; }
+        }
+        bind "Ctrl 3" { 
+            Run "guardian" "switch-tab" "3" { close_on_exit true; }
+        }
+        bind "Ctrl Left" { GoToPreviousTab; }
+        bind "Ctrl Right" { GoToNextTab; }
+        bind "Ctrl q" { Quit; }
+        bind "Ctrl c" { SwitchToMode "Normal"; }
+    }
+}
+
+// Minimal theme
+theme "default"
+
+// No mouse mode
+mouse_mode false
+
+// Simplified UI - no pane frames
+pane_frames false
+
+// Quit (don't detach) when session is closed
+on_force_close "quit"
+
+// DO NOT set default_layout "compact" - it auto-inserts compact-bar plugin!
+// We use our custom layout via --layout flag instead

@@ -46,7 +46,7 @@ async fn main() -> Result<()> {
     // Initialize logging
     let log_level = if cli.verbose { "debug" } else { "info" };
     tracing_subscriber::fmt()
-        .with_env_filter(format!("verification={},attestation={}", log_level, log_level))
+        .with_env_filter(format!("verification={log_level},attestation={log_level}"))
         .init();
 
     match cli.command {
@@ -70,16 +70,13 @@ async fn verify_attestation(
     let attestation: TdxAttestation = serde_json::from_str(&attestation_json)?;
     
     // Load or create verification config
-    let config = match config_path {
-        Some(path) => {
-            info!("Loading verification config from: {:?}", path);
-            let config_json = std::fs::read_to_string(&path)?;
-            serde_json::from_str(&config_json)?
-        }
-        None => {
-            info!("Using default verification config");
-            VerificationPolicy::default()
-        }
+    let config = if let Some(path) = config_path {
+        info!("Loading verification config from: {:?}", path);
+        let config_json = std::fs::read_to_string(&path)?;
+        serde_json::from_str(&config_json)?
+    } else {
+        info!("Using default verification config");
+        VerificationPolicy::default()
     };
     
     // Initialize verification service
@@ -95,7 +92,7 @@ async fn verify_attestation(
     println!("Verified: {}", result.verified);
     
     if let Some(error) = &result.error {
-        println!("Error: {}", error);
+        println!("Error: {error}");
     }
     
     println!("TCB Status: {}", result.tcb_status);
@@ -126,6 +123,6 @@ async fn generate_config(output_path: PathBuf) -> Result<()> {
     let config_json = serde_json::to_string_pretty(&config)?;
     std::fs::write(&output_path, config_json)?;
     
-    println!("Configuration written to: {:?}", output_path);
+    println!("Configuration written to: {output_path:?}");
     Ok(())
 }

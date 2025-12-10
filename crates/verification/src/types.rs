@@ -95,7 +95,8 @@ impl Default for VerificationPolicy {
 
 impl TrustedMeasurements {
     /// Create new trusted measurements with empty allowlists
-    pub fn new() -> Self {
+    #[must_use] 
+    pub const fn new() -> Self {
         Self {
             rtmr0_allowlist: Vec::new(),
             rtmr1_allowlist: Vec::new(),
@@ -125,6 +126,7 @@ impl TrustedMeasurements {
     }
 
     /// Check if an RTMR value is in the allowlist
+    #[must_use] 
     pub fn is_rtmr_trusted(&self, rtmr_index: usize, value: &[u8; 48]) -> bool {
         match rtmr_index {
             0 => self.rtmr0_allowlist.contains(value),
@@ -147,7 +149,7 @@ fn serialize_rtmr_list<S>(rtmrs: &Vec<[u8; 48]>, serializer: S) -> Result<S::Ok,
 where
     S: serde::Serializer,
 {
-    let hex_strings: Vec<String> = rtmrs.iter().map(|rtmr| hex::encode(rtmr)).collect();
+    let hex_strings: Vec<String> = rtmrs.iter().map(hex::encode).collect();
     hex_strings.serialize(serializer)
 }
 

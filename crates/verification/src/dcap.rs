@@ -47,7 +47,7 @@ pub struct DcapVerificationResult {
 }
 
 /// Quote verification result codes
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QuoteVerificationResult {
     /// Quote verification passed
     Ok,
@@ -160,7 +160,7 @@ impl DcapVerifier {
             return Err(VerificationError::MalformedQuote);
         };
 
-        debug!("Quote version: {}", quote_version);
+        debug!("Quote version: {quote_version}");
 
         // Simulate verification based on quote characteristics
         let (tcb_status, advisory_ids) = match quote_version {
@@ -179,9 +179,9 @@ impl DcapVerifier {
                 }
             }
             _ => {
-                warn!("Unsupported quote version: {}", quote_version);
+                warn!("Unsupported quote version: {quote_version}");
                 return Err(VerificationError::QuoteParsingFailed(
-                    format!("Unsupported quote version: {}", quote_version)
+                    format!("Unsupported quote version: {quote_version}")
                 ));
             }
         };
@@ -229,7 +229,7 @@ impl DcapVerifier {
         // For simulation, randomly detect debug based on quote content
         if quote.len() > 100 {
             // Check if any byte in the quote suggests debug mode
-            quote[50..100].iter().any(|&b| b == 0x01)
+            quote[50..100].contains(&0x01)
         } else {
             false
         }
@@ -250,36 +250,39 @@ impl Default for DcapConfig {
 
 impl QuoteVerificationResult {
     /// Convert to human-readable string
-    pub fn as_str(&self) -> &'static str {
+    #[must_use] 
+    pub const fn as_str(&self) -> &'static str {
         match self {
-            QuoteVerificationResult::Ok => "OK",
-            QuoteVerificationResult::SignatureInvalid => "SIGNATURE_INVALID",
-            QuoteVerificationResult::FormatInvalid => "FORMAT_INVALID",
-            QuoteVerificationResult::Revoked => "REVOKED",
-            QuoteVerificationResult::Unverified => "UNVERIFIED",
-            QuoteVerificationResult::SwHardeningNeeded => "SW_HARDENING_NEEDED",
-            QuoteVerificationResult::ConfigNeeded => "CONFIG_NEEDED",
-            QuoteVerificationResult::OutOfDate => "OUT_OF_DATE",
-            QuoteVerificationResult::OutOfDateConfigNeeded => "OUT_OF_DATE_CONFIG_NEEDED",
-            QuoteVerificationResult::InvalidParameter => "INVALID_PARAMETER",
-            QuoteVerificationResult::EnclaveReportUnsupportedFormat => "ENCLAVE_REPORT_UNSUPPORTED_FORMAT",
-            QuoteVerificationResult::PlatformLibUnavailable => "PLATFORM_LIB_UNAVAILABLE",
+            Self::Ok => "OK",
+            Self::SignatureInvalid => "SIGNATURE_INVALID",
+            Self::FormatInvalid => "FORMAT_INVALID",
+            Self::Revoked => "REVOKED",
+            Self::Unverified => "UNVERIFIED",
+            Self::SwHardeningNeeded => "SW_HARDENING_NEEDED",
+            Self::ConfigNeeded => "CONFIG_NEEDED",
+            Self::OutOfDate => "OUT_OF_DATE",
+            Self::OutOfDateConfigNeeded => "OUT_OF_DATE_CONFIG_NEEDED",
+            Self::InvalidParameter => "INVALID_PARAMETER",
+            Self::EnclaveReportUnsupportedFormat => "ENCLAVE_REPORT_UNSUPPORTED_FORMAT",
+            Self::PlatformLibUnavailable => "PLATFORM_LIB_UNAVAILABLE",
         }
     }
 
     /// Check if the verification result indicates success
-    pub fn is_success(&self) -> bool {
-        matches!(self, QuoteVerificationResult::Ok)
+    #[must_use] 
+    pub const fn is_success(&self) -> bool {
+        matches!(self, Self::Ok)
     }
 
     /// Check if the verification result indicates a warning (acceptable but with caveats)
-    pub fn is_warning(&self) -> bool {
+    #[must_use] 
+    pub const fn is_warning(&self) -> bool {
         matches!(
             self,
-            QuoteVerificationResult::SwHardeningNeeded
-                | QuoteVerificationResult::ConfigNeeded
-                | QuoteVerificationResult::OutOfDate
-                | QuoteVerificationResult::OutOfDateConfigNeeded
+            Self::SwHardeningNeeded
+                | Self::ConfigNeeded
+                | Self::OutOfDate
+                | Self::OutOfDateConfigNeeded
         )
     }
 }

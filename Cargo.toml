@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/attestation", "crates/verification", "crates/attestation-service", "crates/test-utils"]
+members = ["crates/attestation", "crates/verification", "crates/attestation-service"]
 resolver = "2"
 
 [workspace.dependencies]

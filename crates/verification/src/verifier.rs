@@ -72,7 +72,7 @@ impl TdxVerifier {
 
         // Parse and validate quote structure
         let quote = parse_tdx_quote(&attestation.quote)?;
-        debug!("Quote parsed successfully: {}", quote);
+        debug!("Quote parsed successfully: {quote}");
 
         // Validate quote header
         self.validate_quote_header(&quote)?;
@@ -225,7 +225,7 @@ impl TdxVerifier {
     }
 
     /// Convert RTMR slice to fixed-size array
-    fn convert_rtmr_to_array(&self, rtmr: &[u8]) -> Result<[u8; 48], VerificationError> {
+    const fn convert_rtmr_to_array(&self, rtmr: &[u8]) -> Result<[u8; 48], VerificationError> {
         if rtmr.len() != 48 {
             return Err(VerificationError::MalformedQuote);
         }

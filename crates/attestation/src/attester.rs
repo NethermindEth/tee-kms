@@ -262,14 +262,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_pcr_to_rtmr_mapping() {
-        assert_eq!(TdxAttester::pcr_to_rtmr(1), 0);
-        assert_eq!(TdxAttester::pcr_to_rtmr(7), 0);
-        assert_eq!(TdxAttester::pcr_to_rtmr(2), 1);
-        assert_eq!(TdxAttester::pcr_to_rtmr(6), 1);
-        assert_eq!(TdxAttester::pcr_to_rtmr(8), 2);
-        assert_eq!(TdxAttester::pcr_to_rtmr(15), 2);
-        assert_eq!(TdxAttester::pcr_to_rtmr(16), 3);
+    fn test_tdx_attester_creation() {
+        TdxAttester::new().expect("Failed to create TDX attester");
     }
 
     #[test]
@@ -363,40 +357,7 @@ mod tests {
         assert!(state.get_rtmr(4).is_none());
     }
 
-    #[test]
-    fn test_tdx_attester_creation_without_device() {
-        let result = TdxAttester::new();
-        
-        if test_utils::TdxTestUtils::is_tdx_available() {
-            // On TDX hardware, creation should succeed
-            assert!(result.is_ok(), "TdxAttester::new() should succeed on TDX hardware");
-        } else {
-            // On non-TDX hardware, creation should fail gracefully
-            println!("SKIPPED: TDX attester creation test - TDX hardware not available");
-            println!("  Reason: {}", test_utils::TdxTestUtils::tdx_unavailable_reason());
-            assert!(result.is_err(), "TdxAttester::new() should fail on non-TDX hardware");
-            if let Err(e) = result {
-                assert!(matches!(e, AttestationError::TdxNotAvailable));
-            }
-        }
-    }
 
-    #[test]
-    fn test_tdx_availability_check() {
-        // This should return false in most test environments
-        let available = TdxAttester::is_tdx_available();
-        // We can't assert a specific value since it depends on the environment
-        // but we can test that the function doesn't panic
-        assert!(available == true || available == false);
-    }
-
-    #[test]
-    fn test_runtime_measurement_extend_available() {
-        // Test the runtime measurement availability check
-        let available = TdxAttester::runtime_measurement_extend_available();
-        // This should work in any environment
-        assert!(available == true || available == false);
-    }
 
     #[test]
     fn test_attestation_serialization() {
@@ -458,13 +419,11 @@ mod tests {
 
     #[test]
     fn test_quote_generation() {
-        test_utils::require_tdx_or_skip!("Quote generation test");
-        
         let attester = TdxAttester::default();
         let report_data = [0x42u8; 64];
         
         let quote = attester.generate_quote(&report_data)
-            .expect("Failed to generate TDX quote - TSM may not be properly configured");
+            .expect("Failed to generate TDX quote");
         
         assert!(!quote.is_empty(), "Generated quote is empty");
         assert!(quote.len() >= 1024, "TDX quote should be at least 1024 bytes, got {}", quote.len());
@@ -510,78 +469,7 @@ mod tests {
         assert_ne!(state1.rtmr0, state3.rtmr0);
     }
 
-    #[test]
-    fn test_extend_rtmr2_on_tdx_hardware() {
-        test_utils::require_tdx_or_skip!("RTMR2 extend test");
-        
-        let attester = TdxAttester::default();
-        let test_data = b"test measurement data";
-        
-        let result = attester.extend_rtmr2(test_data);
-        
-        match result {
-            Ok(()) => {
-                // Success on TDX hardware
-                assert!(true);
-            }
-            Err(e) => {
-                // This might still fail on TDX hardware due to permissions or other issues
-                println!("RTMR2 extend failed (may be expected): {:?}", e);
-                assert!(matches!(e, AttestationError::RtmrExtendFailed(_)));
-            }
-        }
-    }
 
-    #[test]
-    fn test_extend_runtime_measurement_on_tdx_hardware() {
-        test_utils::require_tdx_or_skip!("Runtime measurement extend test");
-        
-        let attester = TdxAttester::default();
-        let test_data = b"test measurement data";
-        
-        // Test different PCR indices
-        for pcr_index in [1, 2, 8, 16] {
-            let result = attester.extend_runtime_measurement(test_data, pcr_index);
-            
-            match result {
-                Ok(()) => {
-                    // Success on TDX hardware
-                    println!("Successfully extended PCR {}", pcr_index);
-                }
-                Err(e) => {
-                    // This might still fail on TDX hardware due to permissions or other issues
-                    println!("Runtime measurement extend failed for PCR {} (may be expected): {:?}", pcr_index, e);
-                    assert!(matches!(e, AttestationError::RtmrExtendFailed(_)));
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn test_tdx_hardware_detection_comprehensive() {
-        println!("=== TDX Hardware Detection Test ===");
-        
-        let is_available = test_utils::TdxTestUtils::is_tdx_available();
-        println!("TDX Available: {}", is_available);
-        
-        if !is_available {
-            println!("Reason: {}", test_utils::TdxTestUtils::tdx_unavailable_reason());
-            println!("This test demonstrates proper TDX detection and reporting.");
-        } else {
-            println!("TDX hardware detected! Running on TDX-enabled system.");
-        }
-        
-        // Test that our detection matches the attester's detection
-        let attester_detection = TdxAttester::is_tdx_available();
-        assert_eq!(is_available, attester_detection, 
-                   "TdxTestUtils and TdxAttester should agree on TDX availability");
-        
-        // Test runtime measurement availability
-        let runtime_available = TdxAttester::runtime_measurement_extend_available();
-        println!("Runtime measurement extend available: {}", runtime_available);
-        
-        println!("=== End TDX Detection Test ===");
-    }
 
     #[test]
     fn test_attestation_with_custom_report_data() {

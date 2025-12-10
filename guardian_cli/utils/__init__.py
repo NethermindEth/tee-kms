@@ -52,20 +52,14 @@ class TeeLogger:
 
 
 @overload
-def remote_execute(
-    config: dict, 
-    command: str, 
-    streaming: Literal[False] = False, 
-    timeout: int = 300
-) -> SSHResult: ...
+def remote_execute(config: dict, command: str, streaming: Literal[False] = False, timeout: int = 300) -> SSHResult: ...
 
-@overload  
+
+@overload
 def remote_execute(
-    config: dict,
-    command: str, 
-    streaming: Literal[True], 
-    timeout: int = 300
+    config: dict, command: str, streaming: Literal[True], timeout: int = 300
 ) -> Generator[str, None, None]: ...
+
 
 def remote_execute(
     config: dict, command: str, streaming: bool = False, timeout: int = 300
@@ -81,13 +75,20 @@ def remote_execute(
     # Build SSH command with connection multiplexing
     ssh_args = [
         "ssh",
-        "-o", "ConnectTimeout=10",
-        "-o", "StrictHostKeyChecking=accept-new",
-        "-o", "BatchMode=yes",
-        "-o", "RemoteCommand=none",
-        "-o", "ControlMaster=auto",
-        "-o", "ControlPath=~/.ssh/guardian-control-%r@%h:%p",
-        "-o", "ControlPersist=10m",
+        "-o",
+        "ConnectTimeout=10",
+        "-o",
+        "StrictHostKeyChecking=accept-new",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "RemoteCommand=none",
+        "-o",
+        "ControlMaster=auto",
+        "-o",
+        "ControlPath=~/.ssh/guardian-control-%r@%h:%p",
+        "-o",
+        "ControlPersist=10m",
     ]
 
     if ssh_key:
@@ -112,7 +113,7 @@ def _run_command(ssh_args, timeout, start_time):
 
 def _stream_command(ssh_args, timeout):
     process = subprocess.Popen(ssh_args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
-    
+
     try:
         if process.stdout:
             for line in iter(process.stdout.readline, ""):
@@ -125,16 +126,19 @@ def _stream_command(ssh_args, timeout):
 def get_ssh_control_options():
     """Get SSH ControlMaster options for connection multiplexing"""
     return [
-        "-o", "ControlMaster=auto",
-        "-o", "ControlPath=~/.ssh/guardian-control-%r@%h:%p",
-        "-o", "ControlPersist=10m",
+        "-o",
+        "ControlMaster=auto",
+        "-o",
+        "ControlPath=~/.ssh/guardian-control-%r@%h:%p",
+        "-o",
+        "ControlPersist=10m",
     ]
 
 
 def build_guest_ssh_command(config: dict, command: str, interactive: bool = False) -> list:
     """Build SSH command to connect to guest VM via ProxyJump with multiplexing"""
     remote = config["remote"]
-    
+
     ssh_args = ["ssh"]
     ssh_args.extend(["-i", remote["ssh_key"]])
     ssh_args.extend(["-o", "StrictHostKeyChecking=no"])
@@ -142,21 +146,23 @@ def build_guest_ssh_command(config: dict, command: str, interactive: bool = Fals
     ssh_args.extend(get_ssh_control_options())
     ssh_args.extend(["-o", f"ProxyJump={remote['username']}@{remote['host']}"])
     ssh_args.extend(["-p", "2222"])
-    
+
     if interactive:
         ssh_args.append("-t")
-    
+
     ssh_args.append("root@localhost")
     ssh_args.append(command)
-    
+
     return ssh_args
 
 
-def guest_execute(config: dict, command: str, streaming: bool = False, timeout: int = 300) -> Union[SSHResult, Generator[str, None, None]]:
+def guest_execute(
+    config: dict, command: str, streaming: bool = False, timeout: int = 300
+) -> Union[SSHResult, Generator[str, None, None]]:
     """Execute command in guest VM via ProxyJump"""
     start_time = time.time()
     ssh_args = build_guest_ssh_command(config, command)
-    
+
     if streaming:
         return _stream_command(ssh_args, timeout)
     else:
@@ -166,7 +172,7 @@ def guest_execute(config: dict, command: str, streaming: bool = False, timeout: 
 def remote_interactive_ssh(config: dict, target_command: Optional[str] = None):
     """Interactive SSH to guest VM through ProxyJump"""
     remote = config["remote"]
-    
+
     ssh_cmd = ["ssh"]
     ssh_cmd.extend(["-i", remote["ssh_key"]])
     ssh_cmd.extend(["-o", "StrictHostKeyChecking=no"])
@@ -175,25 +181,26 @@ def remote_interactive_ssh(config: dict, target_command: Optional[str] = None):
     ssh_cmd.extend(["-p", "2222"])
     ssh_cmd.append("-t")
     ssh_cmd.append("root@localhost")
-    
+
     if target_command:
         ssh_cmd.append(target_command)
-    
+
     return subprocess.run(ssh_cmd)
 
 
-def sync_to_guest_vm(display):
+def sync_to_guest_vm():
     """Sync local workspace directly to guest VM via ProxyJump"""
     import subprocess
+
     config = load_config()
     remote = config["remote"]
-    
+
     try:
-        display.add_output("📤 Syncing to guest VM via ProxyJump...")
-        
+        print("Syncing to guest VM via ProxyJump...")
+
         rsync_cmd = f"""
         rsync -avz --delete \
-          -e "ssh -i {remote['ssh_key']} -o StrictHostKeyChecking=no -o ControlMaster=auto -o ControlPath=~/.ssh/guardian-control-%r@%h:%p -o ControlPersist=10m -o ProxyJump={remote['username']}@{remote['host']} -p 2222" \
+          -e "ssh -i {remote["ssh_key"]} -o StrictHostKeyChecking=no -o ControlMaster=auto -o ControlPath=~/.ssh/guardian-control-%r@%h:%p -o ControlPersist=10m -o ProxyJump={remote["username"]}@{remote["host"]} -p 2222" \
           --include='crates/***' \
           --include='tests/***' \
           --include='Cargo.toml' \
@@ -201,74 +208,64 @@ def sync_to_guest_vm(display):
           --include='rust-toolchain.toml' \
           --include='pyproject.toml' \
           --exclude='*' \
-          ./ root@localhost:/workspace/ 2>&1 | sed 's/^/[dim]/' | sed 's|$|[/dim]|'
+          ./ root@localhost:/workspace/
         """
-        
+
         process = subprocess.Popen(
-            rsync_cmd,
-            shell=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1
+            rsync_cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
         )
-        
+
         assert process.stdout is not None
         for line in iter(process.stdout.readline, ""):
             if line:
-                display.add_output(line.rstrip())
-        
+                print(line.rstrip())
+
         process.wait(timeout=300)
-        
+
         if process.returncode != 0:
-            display.add_output(f"❌ Sync failed")
+            print("❌ Sync failed")
             return False
-        
-        display.add_output("✅ Code synced to guest VM")
+
+        print("✅ Code synced to guest VM")
         return True
-        
+
     except subprocess.TimeoutExpired:
-        display.add_output("❌ Sync timeout")
+        print("❌ Sync timeout")
         return False
     except Exception as e:
-        display.add_output(f"❌ Sync failed: {e}")
+        print(f"❌ Sync failed: {e}")
         return False
 
 
-def sync_nixos_tdx_to_remote(display, config):
+def sync_nixos_tdx_to_remote(config):
     """Sync nixos-tdx directory to remote host"""
     import subprocess
+
     remote = config["remote"]
-    
-    display.add_output("📤 Syncing nixos-tdx to remote host...")
-    
+
+    print("Syncing nixos-tdx to remote host...")
+
     rsync_cmd = f"""
     rsync -avz --delete \
-      --exclude result* --exclude guest-vm-result \
-      -e "ssh -i {remote['ssh_key']}" \
-      ./nixos-tdx/ {remote['username']}@{remote['host']}:~/nixos-tdx/ 2>&1 | sed 's/^/[dim]/' | sed 's|$|[/dim]|'
+      -e "ssh -i {remote["ssh_key"]} -o StrictHostKeyChecking=no" \
+      ./nixos-tdx/ {remote["username"]}@{remote["host"]}:~/nixos-tdx/
     """
-    
+
     process = subprocess.Popen(
-        rsync_cmd,
-        shell=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1
+        rsync_cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
     )
-    
+
     assert process.stdout is not None
     for line in iter(process.stdout.readline, ""):
         if line:
-            display.add_output(line.rstrip())
-    
-    process.wait(timeout=300)
-    
+            print(line.rstrip())
+
+    process.wait()
+
     if process.returncode != 0:
-        raise Exception("Sync failed")
-    
-    display.add_output("✅ nixos-tdx synced")
+        raise Exception("Failed to sync nixos-tdx")
+
+    print("✅ nixos-tdx synced")
 
 
 def format_table(rows, headers=None):

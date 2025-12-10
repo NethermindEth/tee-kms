@@ -18,7 +18,7 @@
         url = "https://github.com/NixOS/nixpkgs/archive/d355f89e0014e51c9511298089d7ab55fd6f7056.tar.gz";
         sha256 = "01nxz6adq7lbpsidak1y2nrlvi8f7ds89zfn33bwfqfy4r2gkzhr";
       }) { inherit system; };
-      
+
       v0-1-0-tdx = import ./releases/v0.1.0-tdx.nix { pkgs = releases-pkgs; };
       test-vm = import ./releases/test-vm.nix { pkgs = releases-pkgs; };
     in
@@ -52,11 +52,8 @@
             echo "====================================="
             echo ""
             echo "Available commands:"
-            echo "  guardian test unit          - Run Rust tests in guest VM"
-            echo "  guardian test integration   - Run Python integration tests"
-            echo "  guardian setup              - Interactive setup wizard"
-            echo "  guardian ssh                - SSH into guest VM"
-            echo "  cargo test                  - Run tests locally (if not TDX-specific)"
+            echo "  guardian test unit          - Run Rust tests in tdx guest VM"
+            echo "  guardian test integration   - Run Service integration tests"
             echo ""
           '';
         };

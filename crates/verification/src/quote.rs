@@ -16,7 +16,7 @@ pub const QUOTE_HEADER_SIZE: usize = 48;
 pub struct QuoteHeader {
     ///< 0:  The version this quote structure.
     pub version: [u8; 2],
-    ///< 2:  sgx_attestation_algorithm_id_t.  Describes the type of signature in the signature_data[] field.
+    ///< 2:  `sgx_attestation_algorithm_id_t`.  Describes the type of signature in the `signature_data`[] field.
     pub att_key_type: [u8; 2],
     ///< 4:  Type of Trusted Execution Environment for which the Quote has been generated.
     ///      Supported values: 0 (SGX), 0x81(TDX)
@@ -54,7 +54,7 @@ impl fmt::Display for QuoteHeader {
 #[repr(C)]
 #[derive(Debug, Pread)]
 pub struct ReportBody2 {
-    ///<  0:  TEE_TCB_SVN Array
+    ///<  0:  `TEE_TCB_SVN` Array
     pub tcb_svn: [u8; 16],
     ///< 16:  Measurement of the SEAM module
     pub mr_seam: [u8; 48],
@@ -75,7 +75,7 @@ pub struct ReportBody2 {
     pub mr_owner: [u8; 48],
     ///< 280: Software defined ID for owner-defined configuration of the guest TD, e.g., specific to the workload rather than the runtime or OS
     pub mr_owner_config: [u8; 48],
-    ///< 328: Array of 4(TDX1: NUM_RTMRS is 4) runtime extendable measurement registers
+    ///< 328: Array of 4(TDX1: `NUM_RTMRS` is 4) runtime extendable measurement registers
     pub rtmr_0: [u8; 48],
     pub rtmr_1: [u8; 48],
     pub rtmr_2: [u8; 48],
@@ -127,7 +127,7 @@ impl fmt::Display for ReportBody2 {
 #[repr(C)]
 #[derive(Debug, Pread)]
 pub struct ReportBody2v15 {
-    ///<  0:  TEE_TCB_SVN Array
+    ///<  0:  `TEE_TCB_SVN` Array
     pub tcb_svn: [u8; 16],
     ///< 16:  Measurement of the SEAM module
     pub mr_seam: [u8; 48],
@@ -150,7 +150,7 @@ pub struct ReportBody2v15 {
     ///< 280: Software defined ID for owner-defined configuration of the
     /// guest TD, e.g., specific to the workload rather than the runtime or OS
     pub mr_owner_config: [u8; 48],
-    ///< 328: Array of 4(TDX1: NUM_RTMRS is 4) runtime extendable
+    ///< 328: Array of 4(TDX1: `NUM_RTMRS` is 4) runtime extendable
     /// measurement registers
     pub rtmr_0: [u8; 48],
     pub rtmr_1: [u8; 48],
@@ -160,9 +160,9 @@ pub struct ReportBody2v15 {
     pub report_data: [u8; 64],
     ///< 584: Array of TEE TCB SVNs (for TD preserving).
     pub tee_tcb_svn2: [u8; 16],
-    ///< 600: If is one or more bound or pre-bound service TDs, SERVTD_HASH is
-    /// the SHA384 hash of the TDINFO_STRUCTs of those service TDs bound.
-    /// Else, SERVTD_HASH is 0.
+    ///< 600: If is one or more bound or pre-bound service TDs, `SERVTD_HASH` is
+    /// the SHA384 hash of the `TDINFO_STRUCTs` of those service TDs bound.
+    /// Else, `SERVTD_HASH` is 0.
     pub mr_servicetd: [u8; 48],
 }
 
@@ -219,8 +219,8 @@ pub enum QuoteV5Type {
 impl fmt::Display for QuoteV5Type {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            QuoteV5Type::TDX10 => writeln!(f, "Quote v5 Type: TDX 1.0"),
-            QuoteV5Type::TDX15 => writeln!(f, "Quote v5 Type: TDX 1.5"),
+            Self::TDX10 => writeln!(f, "Quote v5 Type: TDX 1.0"),
+            Self::TDX15 => writeln!(f, "Quote v5 Type: TDX 1.5"),
         }
     }
 }
@@ -234,18 +234,19 @@ impl QuoteV5Type {
         r#type.copy_from_slice(&bytes[0..2]);
         let r#type = u16::from_le_bytes(r#type);
         let r#type = match r#type {
-            2 => QuoteV5Type::TDX10,
-            3 => QuoteV5Type::TDX15,
+            2 => Self::TDX10,
+            3 => Self::TDX15,
             others => bail!("parse QuoteV5 Type failed. {others} not defined."),
         };
 
         Ok(r#type)
     }
 
-    pub fn as_bytes(&self) -> [u8; 2] {
+    #[must_use] 
+    pub const fn as_bytes(&self) -> [u8; 2] {
         // The unsafe here is ok as it is marked as repr(u16)
         unsafe {
-            let raw_value: u16 = *(self as *const QuoteV5Type as *const u16);
+            let raw_value: u16 = *std::ptr::from_ref::<Self>(self).cast::<u16>();
             raw_value.to_ne_bytes()
         }
     }
@@ -259,8 +260,8 @@ pub enum QuoteV5Body {
 impl fmt::Display for QuoteV5Body {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            QuoteV5Body::Tdx10(body) => write!(f, "{}", body),
-            QuoteV5Body::Tdx15(body) => write!(f, "{}", body),
+            Self::Tdx10(body) => write!(f, "{body}"),
+            Self::Tdx15(body) => write!(f, "{body}"),
         }
     }
 }
@@ -270,7 +271,7 @@ pub enum Quote {
     /// First 632 bytes of TD Quote
     /// Excluding the signature data attached at the end of the Quote.
     ///
-    /// Refer to: https://github.com/intel/SGXDataCenterAttestationPrimitives/blob/master/QuoteGeneration/quote_wrapper/common/inc/sgx_quote_4.h#L141
+    /// Refer to: <https://github.com/intel/SGXDataCenterAttestationPrimitives/blob/master/QuoteGeneration/quote_wrapper/common/inc/sgx_quote_4.h#L141>
     V4 {
         header: QuoteHeader,
         body: ReportBody2,
@@ -280,7 +281,7 @@ pub enum Quote {
     /// First 638 bytes of TD Quote
     /// Excluding the signature data attached at the end of the Quote.
     ///
-    /// Refer to: https://github.com/intel/SGXDataCenterAttestationPrimitives/blob/master/QuoteGeneration/quote_wrapper/common/inc/sgx_quote_5.h#L106
+    /// Refer to: <https://github.com/intel/SGXDataCenterAttestationPrimitives/blob/master/QuoteGeneration/quote_wrapper/common/inc/sgx_quote_5.h#L106>
     V5 {
         header: QuoteHeader,
         r#type: QuoteV5Type,
@@ -291,7 +292,7 @@ pub enum Quote {
 
 macro_rules! body_field {
     ($r: ident) => {
-        pub fn $r(&self) -> &[u8] {
+        pub const fn $r(&self) -> &[u8] {
             match self {
                 Quote::V4 { body, .. } => &body.$r,
                 Quote::V5 { body, .. } => match body {
@@ -316,8 +317,8 @@ impl Quote {
 impl fmt::Display for Quote {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            Quote::V4 { header, body } => write!(f, "TD Quote (V4):\n{header}\n{body}\n"),
-            Quote::V5 {
+            Self::V4 { header, body } => write!(f, "TD Quote (V4):\n{header}\n{body}\n"),
+            Self::V5 {
                 header,
                 r#type,
                 size,
@@ -341,7 +342,7 @@ pub fn parse_tdx_quote(quote_bin: &[u8]) -> Result<Quote, VerificationError> {
     let quote_header = &quote_bin[..QUOTE_HEADER_SIZE];
     let header = quote_header
         .pread::<QuoteHeader>(0)
-        .map_err(|e| VerificationError::QuoteParsingFailed(format!("Parse TD quote header failed: {:?}", e)))?;
+        .map_err(|e| VerificationError::QuoteParsingFailed(format!("Parse TD quote header failed: {e:?}")))?;
 
     match header.version {
         [4, 0] => {
@@ -354,7 +355,7 @@ pub fn parse_tdx_quote(quote_bin: &[u8]) -> Result<Quote, VerificationError> {
             
             let body: ReportBody2 = quote_bin
                 .pread::<ReportBody2>(QUOTE_HEADER_SIZE)
-                .map_err(|e| VerificationError::QuoteParsingFailed(format!("Parse TD quote v4 body failed: {:?}", e)))?;
+                .map_err(|e| VerificationError::QuoteParsingFailed(format!("Parse TD quote v4 body failed: {e:?}")))?;
             Ok(Quote::V4 { header, body })
         }
         [5, 0] => {
@@ -388,7 +389,7 @@ pub fn parse_tdx_quote(quote_bin: &[u8]) -> Result<Quote, VerificationError> {
                     
                     let body: ReportBody2 = quote_bin
                         .pread::<ReportBody2>(body_offset)
-                        .map_err(|e| VerificationError::QuoteParsingFailed(format!("Parse TD quote v5 TDX1.0 body failed: {:?}", e)))?;
+                        .map_err(|e| VerificationError::QuoteParsingFailed(format!("Parse TD quote v5 TDX1.0 body failed: {e:?}")))?;
                     Ok(Quote::V5 {
                         header,
                         r#type,
@@ -406,7 +407,7 @@ pub fn parse_tdx_quote(quote_bin: &[u8]) -> Result<Quote, VerificationError> {
                     
                     let body: ReportBody2v15 = quote_bin
                         .pread::<ReportBody2v15>(body_offset)
-                        .map_err(|e| VerificationError::QuoteParsingFailed(format!("Parse TD quote v5 TDX1.5 body failed: {:?}", e)))?;
+                        .map_err(|e| VerificationError::QuoteParsingFailed(format!("Parse TD quote v5 TDX1.5 body failed: {e:?}")))?;
                     Ok(Quote::V5 {
                         header,
                         r#type,
