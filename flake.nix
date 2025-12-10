@@ -11,6 +11,17 @@
   };
 
   outputs = { self, nixpkgs, flake-utils, rust-overlay }:
+    let
+      # Import release builds with their own pinned nixpkgs
+      system = "x86_64-linux";
+      releases-pkgs = import (fetchTarball {
+        url = "https://github.com/NixOS/nixpkgs/archive/d355f89e0014e51c9511298089d7ab55fd6f7056.tar.gz";
+        sha256 = "01nxz6adq7lbpsidak1y2nrlvi8f7ds89zfn33bwfqfy4r2gkzhr";
+      }) { inherit system; };
+      
+      v0-1-0-tdx = import ./releases/v0.1.0-tdx.nix { pkgs = releases-pkgs; };
+      test-vm = import ./releases/test-vm.nix { pkgs = releases-pkgs; };
+    in
     flake-utils.lib.eachDefaultSystem (system:
       let
         overlays = [ (import rust-overlay) ];
@@ -18,49 +29,25 @@
           inherit system overlays;
         };
 
-        # Rust toolchain from rust-toolchain.toml
         rustToolchain = pkgs.rust-bin.selectLatestNightlyWith (toolchain: toolchain.default.override {
           extensions = [ "rust-src" "rustfmt" "clippy" "rust-analyzer" ];
         });
 
-        # Build inputs for Rust projects
-        nativeBuildInputs = with pkgs; [
-          rustToolchain
-          pkg-config
-        ];
-
-        buildInputs = with pkgs; [
-          openssl
-          openssl.dev
-        ];
-
+        nativeBuildInputs = with pkgs; [ rustToolchain pkg-config ];
+        buildInputs = with pkgs; [ openssl openssl.dev ];
       in
       {
         devShells.default = pkgs.mkShell {
           inherit buildInputs nativeBuildInputs;
-
-          packages = with pkgs; [
-            rust-analyzer
-            uv
-            nixos-anywhere
-            diffoscopeMinimal
-            # full diffoscope requires 1GB of disk for all the deps...
-            nix-diff
-          ];
-
-          # Environment variables
+          packages = with pkgs; [ rust-analyzer uv nixos-anywhere diffoscopeMinimal nix-diff ];
           OPENSSL_DIR = "${pkgs.openssl.dev}";
           OPENSSL_LIB_DIR = "${pkgs.openssl.out}/lib";
           OPENSSL_INCLUDE_DIR = "${pkgs.openssl.dev}/include";
           PKG_CONFIG_PATH = "${pkgs.openssl.dev}/lib/pkgconfig";
-
-          # Rust-specific
           RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";
           RUST_BACKTRACE = "1";
-
           shellHook = ''
             export PATH="$PWD/.venv/bin:$PATH"
-
             echo "TEE Guardian Development Environment"
             echo "====================================="
             echo ""
@@ -73,13 +60,15 @@
             echo ""
           '';
         };
-
-        # Optional: packages for CI/CD
-        packages.default = pkgs.stdenv.mkDerivation {
-          name = "tee-guardian";
-          src = ./.;
-          inherit nativeBuildInputs buildInputs;
-        };
       }
-    );
+    ) // {
+      hydraJobs = {
+        v0-1-0-tdx = {
+          inherit (v0-1-0-tdx) guardianKernel initramfs teeGuardian system;
+        };
+        test-vm = {
+          inherit (test-vm) kernel initfs firmware boot-image tools-image all rustWorkspace;
+        };
+      };
+    };
 }

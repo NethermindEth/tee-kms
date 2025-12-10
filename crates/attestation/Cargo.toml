@@ -6,6 +6,10 @@ edition = "2021"
 [lib]
 doctest = false
 
+[[bin]]
+name = "tdx-info"
+path = "src/bin/tdx-info.rs"
+
 [dependencies]
 # Core dependencies
 serde = { workspace = true }
@@ -29,6 +33,13 @@ strum = { version = "0.26", features = ["derive"] }
 
 # Base64 encoding
 base64 = "0.22"
+
+# X.509 certificate parsing
+x509-cert = "0.2"
+der = "0.7"
+
+# Time handling
+time = { version = "0.3", features = ["formatting", "macros"] }
 
 [dev-dependencies]
 rstest = "0.18"

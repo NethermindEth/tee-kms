@@ -1,7 +1,14 @@
 use anyhow::{anyhow, Result};
+use base64::Engine;
+use der::Decode;
 use serde::{Deserialize, Serialize};
 use std::convert::TryInto;
 use tracing::{debug, warn};
+use x509_cert::Certificate;
+use x509_cert::Certificate;
+use der::Decode;
+use x509_cert::Certificate;
+use der::Decode;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParsedTdxQuote {
@@ -230,5 +237,154 @@ impl TdxQuoteParser {
 impl Default for TdxQuoteParser {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Parsed certificate information
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CertificateInfo {
+    pub subject: String,
+    pub issuer: String,
+    pub serial: String,
+    pub not_before: String,
+    pub not_after: String,
+    pub pem: String,
+}
+
+impl TdxQuoteParser {
+    /// Find and extract certificate data from quote
+    pub fn extract_certificates(&self, quote_bytes: &[u8]) -> Result<Vec<CertificateInfo>> {
+        let cert_data = self.find_cert_data(quote_bytes)
+            .ok_or_else(|| anyhow!("No certificate data found in quote"))?;
+
+        let cert_string = String::from_utf8_lossy(cert_data);
+        let certs: Vec<CertificateInfo> = cert_string
+            .split("-----BEGIN CERTIFICATE-----")
+            .skip(1)
+            .filter_map(|cert| {
+                cert.find("-----END CERTIFICATE-----").and_then(|end_idx| {
+                    let pem = format!(
+                        "-----BEGIN CERTIFICATE-----{}-----END CERTIFICATE-----",
+                        &cert[..end_idx + 25]
+                    );
+                    Self::parse_cert_info(&pem)
+                })
+            })
+            .collect();
+
+        if certs.is_empty() {
+            return Err(anyhow!("Failed to parse any certificates"));
+        }
+
+        Ok(certs)
+    }
+
+    /// Find certificate data in TDX quote
+    fn find_cert_data<'a>(&self, quote: &'a [u8]) -> Option<&'a [u8]> {
+        let search = b"-----BEGIN CERTIFICATE-----";
+        let pos = quote
+            .windows(search.len())
+            .position(|window| window == search)?;
+
+        let end_marker = b"-----END CERTIFICATE-----";
+        let end_pos = quote[pos..]
+            .windows(end_marker.len())
+            .rposition(|window| window == end_marker)?;
+
+        Some(&quote[pos..pos + end_pos + end_marker.len()])
+    }
+
+    /// Parse certificate information from PEM
+    fn parse_cert_info(pem: &str) -> Option<CertificateInfo> {
+        let der_data = Self::pem_to_der(pem)?;
+        let cert = Certificate::from_der(&der_data).ok()?;
+
+        Some(CertificateInfo {
+            subject: Self::rdn_to_string(&cert.tbs_certificate.subject),
+            issuer: Self::rdn_to_string(&cert.tbs_certificate.issuer),
+            serial: hex::encode(cert.tbs_certificate.serial_number.as_bytes()),
+            not_before: Self::format_time(&cert.tbs_certificate.validity.not_before),
+            not_after: Self::format_time(&cert.tbs_certificate.validity.not_after),
+            pem: pem.to_string(),
+        })
+    }
+
+    /// Convert PEM to DER format
+    fn pem_to_der(pem: &str) -> Option<Vec<u8>> {
+        let pem = pem.trim();
+        let lines: Vec<&str> = pem.lines().collect();
+
+        let start = lines.iter().position(|l| l.contains("BEGIN CERTIFICATE"))?;
+        let end = lines.iter().position(|l| l.contains("END CERTIFICATE"))?;
+
+        if start >= end {
+            return None;
+        }
+
+        let base64_content: String = lines[start + 1..end].iter().map(|l| l.trim()).collect();
+
+        base64::engine::general_purpose::STANDARD
+            .decode(&base64_content)
+            .ok()
+    }
+
+    /// Format X.509 Time to human-readable format
+    fn format_time(time: &x509_cert::time::Time) -> String {
+        use x509_cert::time::Time;
+
+        let time_str = format!("{:?}", time);
+        
+        if let (Some(year), Some(month), Some(day), Some(hour), Some(min), Some(sec)) = (
+            Self::extract_field(&time_str, "year: "),
+            Self::extract_field(&time_str, "month: "),
+            Self::extract_field(&time_str, "day: "),
+            Self::extract_field(&time_str, "hour: "),
+            Self::extract_field(&time_str, "minutes: "),
+            Self::extract_field(&time_str, "seconds: "),
+        ) {
+            format!(
+                "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
+                year, month, day, hour, min, sec
+            )
+        } else {
+            time_str
+        }
+    }
+
+    /// Extract numeric field from debug string
+    fn extract_field(s: &str, field: &str) -> Option<u32> {
+        let start = s.find(field)? + field.len();
+        let rest = &s[start..];
+        let end = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        rest[..end].parse().ok()
+    }
+
+    /// Convert RDN to string
+    fn rdn_to_string(rdn: &x509_cert::name::RdnSequence) -> String {
+        let mut parts = Vec::new();
+
+        for relative_dn in rdn.0.iter() {
+            for attr in relative_dn.0.iter() {
+                let oid = attr.oid.to_string();
+                let value = String::from_utf8(attr.value.value().to_vec())
+                    .unwrap_or_else(|_| hex::encode(attr.value.value()));
+
+                let key = match oid.as_str() {
+                    "2.5.4.3" => "CN",
+                    "2.5.4.10" => "O",
+                    "2.5.4.11" => "OU",
+                    "2.5.4.6" => "C",
+                    "2.5.4.7" => "L",
+                    "2.5.4.8" => "ST",
+                    _ => &oid,
+                };
+
+                parts.push(format!("{}={}", key, value));
+            }
+        }
+
+        parts.join(", ")
     }
 }

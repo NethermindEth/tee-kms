@@ -14,6 +14,7 @@ pub use attester::TdxAttester;
 pub mod types;
 pub mod error;
 pub mod attester;
+pub mod x509;
 mod report;
 mod rtmr;
 mod tsm_report;

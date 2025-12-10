@@ -9,6 +9,61 @@ let
   inherit (pkgs) lib stdenv buildPackages fetchFromGitHub applyPatches fetchpatch;
   inherit (pkgs.linuxKernel) buildLinux;
 
+  # Build entire Cargo workspace with all binaries
+  rustWorkspace = pkgs.pkgsStatic.rustPlatform.buildRustPackage {
+    pname = "tee-kms-workspace";
+    version = "0.1.0";
+    
+    src = lib.cleanSourceWith {
+      src = ../.;
+      filter = path: type:
+        let 
+          baseName = baseNameOf path;
+          relativePath = lib.removePrefix (toString ../. + "/") (toString path);
+        in 
+          # Include workspace files
+          (baseName == "Cargo.toml") ||
+          (baseName == "Cargo.lock") ||
+          (baseName == "rust-toolchain.toml") ||
+          # Include all crates directory contents
+          (lib.hasPrefix "crates/" relativePath) ||
+          # Include if it's the crates directory itself
+          (baseName == "crates" && type == "directory");
+    };
+    
+    cargoLock = {
+      lockFile = ../Cargo.lock;
+      outputHashes = {
+        # Add any git dependencies here if needed
+      };
+    };
+    
+    # Build all binaries in the workspace
+    # This will build: tdx-info, verification, and any other binaries
+    cargoBuildFlags = [ "--workspace" "--bins" ];
+    
+    # Don't run tests during build (they require TDX hardware)
+    doCheck = false;
+    
+    # Enable parallel building
+    enableParallelBuilding = true;
+    
+    # Explicitly set build jobs to use all available cores
+    CARGO_BUILD_JOBS = toString (pkgs.stdenv.hostPlatform.parsed.cpu.count or 1);
+    
+    # Static linking configuration
+    CARGO_BUILD_TARGET = "x86_64-unknown-linux-musl";
+    CARGO_BUILD_RUSTFLAGS = "-C target-feature=+crt-static";
+    
+    meta = {
+      description = "TEE KMS workspace binaries";
+      platforms = [ "x86_64-linux" ];
+    };
+  };
+  
+  # Convenience alias for tdx-info specifically
+  tdxInfo = rustWorkspace;
+
   osRelease = pkgs.writeText "os-release" (lib.generators.toKeyValue {} {
     ID = "nixos";
     NAME = "TDX Guardian";
@@ -82,6 +137,10 @@ let
       { object = "${staticBusybox}/bin/busybox"; symlink = "/bin/busybox"; }
       { object = staticOpenSSH; symlink = "/usr"; }
       { object = pkgs.cacert; symlink = "/etc/ssl"; }
+      # Add all workspace binaries
+      { object = "${rustWorkspace}/bin/tdx-info"; symlink = "/bin/tdx-info"; }
+      { object = "${rustWorkspace}/bin/verification"; symlink = "/bin/verification"; }
+      { object = "${rustWorkspace}/bin/attestation-service"; symlink = "/bin/attestation-service"; }
     ];
     prepend = [
       (pkgs.runCommand "initrd-config" {
@@ -494,7 +553,7 @@ let
 
 in {
   # Expose individual components for reproducibility testing
-  inherit kernel initfs firmware boot-image tools-image all;
+  inherit kernel initfs firmware boot-image tools-image all rustWorkspace tdxInfo;
 
   # Convenience: default output points to combined artifacts
   default = all;

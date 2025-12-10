@@ -3,17 +3,14 @@
 
 ```bash
 
-# TDX Guest with Tools
-qemu-system-x86_64 -machine q35,kernel-irqchip=split,confidential-guest-support=tdx0,memory-backend=mem0 -object tdx-guest,id=tdx0 -object memory-backend-ram,id=mem0,size=16G,prealloc=on -cpu host -smp 8 -bios result/OVMF_DEBUG.fd -drive file=boot.img,format=raw,if=virtio -drive file=tools.img,format=raw,if=virtio -enable-kvm -nographic
+# TDX Guest Launch Command
+qemu-system-x86_64 -machine q35,accel=kvm,kernel-irqchip=split,confidential-guest-support=tdx,hpet=off -cpu host -smp 8 -m 16G -object '{"qom-type":"tdx-guest","id":"tdx","quote-generation-socket":{"type":"vsock","cid":"2","port":"4050"}}' -bios result/OVMF_DEBUG.fd -drive file=boot.img,format=raw,if=virtio -nographic
 
-# TDX Guest No Tools
-qemu-system-x86_64 -machine q35,accel=kvm,kernel-irqchip=split,confidential-guest-support=tdx,hpet=off -cpu host -smp 8 -m 16G -object '{"qom-type":"tdx-guest","id":"tdx","quote-generation-socket":{"type":"vsock","cid":"2","port":"4050"}}' -bios result/OVMF_DEBUG.fd -drive file=boot.img,format=raw,if=virtio -display none
+# TDX Guest with Tools Image
+qemu-system-x86_64 -machine q35,accel=kvm,kernel-irqchip=split,confidential-guest-support=tdx,hpet=off -cpu host -smp 8 -m 16G -object '{"qom-type":"tdx-guest","id":"tdx","quote-generation-socket":{"type":"vsock","cid":"2","port":"4050"}}' -bios result/OVMF_DEBUG.fd -drive file=boot.img,format=raw,if=virtio -drive file=tools.img,format=raw,if=virtio -nographic
 
-# TDX Guest No Tools w/ PCI passthrough
-qemu-system-x86_64 -object iommufd,id=iommufd0 -object '{"qom-type":"tdx-guest","id":"tdx0","quote-generation-socket":{"type":"unix","path":"/var/run/tdx-qgs/qgs.socket"}}' -object memory-backend-ram,id=mem0,size=16G -machine q35,kernel-irqchip=split,confidential-guest-support=tdx0,memory-backend=mem0 -cpu host -smp 8 -bios result/OVMF_DEBUG.fd -drive file=boot.img,format=raw,if=virtio -fw_cfg name=opt/ovmf/X-PciMmio64Mb1,string=65536 -device pcie-root-port,port=16,chassis=1,id=pci.1,bus=pcie.0 -device vfio-pci,host=3d:00.0,bus=pci.1,iommufd=iommufd0 -enable-kvm -nographic
-
-# No TDX and PCI passthrough
-qemu-system-x86_64 -object iommufd,id=iommufd0 -object memory-backend-ram,id=mem0,size=16G -machine q35,kernel-irqchip=split,memory-backend=mem0 -cpu host -smp 8 -bios result/OVMF_DEBUG.fd -drive file=boot.img,format=raw,if=virtio -fw_cfg name=opt/ovmf/X-PciMmio64Mb1,string=65536 -device pcie-root-port,port=16,chassis=1,id=pci.1,bus=pcie.0 -device vfio-pci,host=3d:00.0,bus=pci.1,iommufd=iommufd0 -enable-kvm -nographic
+# TDX Guest w/ PCI passthrough
+qemu-system-x86_64 -machine q35,accel=kvm,kernel-irqchip=split,confidential-guest-support=tdx,hpet=off -cpu host -smp 8 -m 16G -object '{"qom-type":"tdx-guest","id":"tdx","quote-generation-socket":{"type":"vsock","cid":"2","port":"4050"}}' -bios result/OVMF_DEBUG.fd -drive file=boot.img,format=raw,if=virtio -object iommufd,id=iommufd0 -fw_cfg name=opt/ovmf/X-PciMmio64Mb1,string=65536 -device pcie-root-port,port=16,chassis=1,id=pci.1,bus=pcie.0 -device vfio-pci,host=3d:00.0,bus=pci.1,iommufd=iommufd0 -nographic
 
 ```
 ## Stress-ng Debian Equivalent Command
