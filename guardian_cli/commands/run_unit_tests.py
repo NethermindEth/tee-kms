@@ -12,9 +12,9 @@ from pathlib import Path
 parent_dir = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(parent_dir))
 
-from guardian_cli.utils.pane_manager import PaneManager
-from guardian_cli.utils import load_config, sync_to_guest_vm, guest_execute, remote_execute, sync_nixos_tdx_to_remote
-from guardian_cli.vm import is_vm_running_and_ready, launch_tdx_vm, wait_for_vm_ready, setup_trust_authority_config
+from guardian_cli.utils.pane_manager import TabManager
+from guardian_cli.utils import load_config, sync_to_guest_vm, remote_execute, sync_nixos_to_remote
+from guardian_cli.vm import is_vm_running_and_ready, launch_dev_vm, wait_for_vm_ready, setup_trust_authority_config
 from guardian_cli.utils.status_renderer import ConciseTimeElapsedColumn, start_background_renderer
 from rich.progress import Progress, SpinnerColumn, BarColumn, TextColumn
 
@@ -22,7 +22,7 @@ from rich.progress import Progress, SpinnerColumn, BarColumn, TextColumn
 # Global state for unit tests
 progress = None
 stop_renderer = None
-pane_manager = None  # type: PaneManager | None
+pane_manager = None  # type: TabManager | None
 metrics = {"vm_status": "unknown", "tests_passed": 0, "tests_failed": 0}
 
 
@@ -40,11 +40,8 @@ def ensure_guest_vm_running(config):
     global metrics
     metrics["vm_status"] = "launching"
 
-    print("Syncing nixos-tdx to remote host...")
-    sync_nixos_tdx_to_remote(config)
-
-    print("Building guest VM image...")
-    print("Running nix build (this may take a while)")
+    print("Building guest VM image (this may take a while)...")
+    sync_nixos_to_remote(config)
 
     build_failed = False
     for line in remote_execute(  # type: ignore
@@ -61,22 +58,16 @@ def ensure_guest_vm_running(config):
     if build_failed:
         raise Exception("Nix build failed")
 
-    print("✅ Guest VM image built")
+    print("✅ Guest VM image built\n")
 
-    print("Launching guest VM...")
-    success, msg = launch_tdx_vm(config)
-    if not success:
-        raise Exception(msg)
+    print("🚀 Launching guest VM...")
+    vm_was_launched = launch_dev_vm(config)
 
-    vm_was_launched = "launched" in msg.lower()
-    print(f"✅ {msg}")
-
-    print("Waiting for guest VM SSH...")
+    print("⏳ Waiting for guest VM SSH...")
     wait_for_vm_ready(config, timeout=60)
-    print("✅ Guest VM ready")
+    print("✅ Guest VM ready\n")
 
     if vm_was_launched:
-        print("Configuring Trust Authority...")
         setup_trust_authority_config(config)
 
     metrics["vm_status"] = "ready"
@@ -86,13 +77,10 @@ def main():
     """Main entry point for unit tests command."""
     global progress, stop_renderer, pane_manager, metrics
 
-    # Initialize pane manager (tab manager)
-    pane_manager = PaneManager()
+    # Initialize tab manager
+    pane_manager = TabManager()
     pane_manager.register_tab("Guardian", tab_index=1, is_main=True)
     pane_manager.register_tab("VM-SSH", tab_index=2, command="guardian", args=["ssh"])
-    pane_manager.register_tab(
-        "Integration", tab_index=3, command="python3", args=["-m", "guardian_cli.commands.run_integration_tests"]
-    )
 
     # Start control server for tab switching
     pane_manager.start_control_server()
@@ -114,18 +102,18 @@ def main():
         metrics_callback=build_metrics_content,
     )
 
-    print("Guardian Unit Tests")
-    print("=" * 40 + "\n")
+    print("\nGuardian Unit Tests")
+    print("=" * 40)
 
     config = load_config()
 
     try:
         # Step 1: Check Guest VM Connectivity
         vm_check_task = progress.add_task("Check Guest VM Connectivity", total=100, completed=0)
-        print("Checking guest VM status...")
+        print("\n🔍 Checking guest VM status...")
 
         if not is_vm_running_and_ready(config):
-            print("Guest VM not ready, launching...")
+            print("🚀 Guest VM not ready, launching...")
             metrics["vm_status"] = "launching"
 
             # Mark VM check as complete (we know VM needs launching)
@@ -142,7 +130,7 @@ def main():
 
         # Step 2: Sync Cargo Files
         cargo_sync_task = progress.add_task("Syncing Cargo Files", total=100, completed=0)
-        print("\nSyncing code to guest VM...")
+        print("\n📦 Syncing code to guest VM...")
         if not sync_to_guest_vm():
             print("❌ Failed to sync code")
             progress.update(cargo_sync_task, completed=100)
@@ -150,14 +138,35 @@ def main():
 
         progress.update(cargo_sync_task, completed=100)
 
-        # Step 3: Run Tests
+        # Step 3: Configure Dev Environment
+        dev_env_task = progress.add_task("Configure Dev Environment", total=100, completed=0)
+        print("\n🔧 Setting up Nix development environment...")
+        print("-" * 40)
+
+        # Run nix develop to ensure the environment is set up
+        setup_stream = remote_execute(
+            config,
+            "cd /workspace && nix develop --command echo 'Dev environment ready'",
+            streaming=True,
+            target="192.168.122.10",
+        )
+        for line in setup_stream:  # type: ignore
+            print(line)
+
+        progress.update(dev_env_task, completed=100)
+        print("✅ Dev environment configured\n")
+
+        # Step 4: Run Tests
         test_task = progress.add_task("Running Tests", total=100, completed=0)
-        print("\nRunning cargo test in guest VM...")
+        print("\n🧪 Running cargo test in guest VM...")
         print("-" * 40)
         progress.update(test_task, completed=10)
 
         test_output = []
-        for line in guest_execute(config, "cd /workspace && cargo test", streaming=True):  # type: ignore
+        stream = remote_execute(
+            config, "cd /workspace && nix develop --command cargo test", streaming=True, target="192.168.122.10"
+        )
+        for line in stream:  # type: ignore
             print(line)
             test_output.append(line)
             # Update progress incrementally during test execution

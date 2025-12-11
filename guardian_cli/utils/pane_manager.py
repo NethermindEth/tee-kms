@@ -1,7 +1,7 @@
 """
 Modular tab management for Guardian CLI with Zellij.
 Handles spawning, tracking, and switching between multiple tabs via Unix socket IPC.
-Includes Zellij layout rendering utilities.
+Includes Zellij layout and config rendering utilities.
 Ephemeral - state lives only during process lifetime.
 """
 
@@ -15,6 +15,44 @@ from typing import List
 
 
 SOCKET_PATH = "/tmp/guardian_control.sock"
+
+
+def render_zellij_config() -> str:
+    """
+    Generate a minimal Zellij config KDL string for Guardian.
+
+    This replaces the need for a static zellij-config.kdl file.
+    Keybindings use python -m to call switch_tab command.
+
+    Returns:
+        KDL config string ready to pipe to `zellij --config /dev/stdin`
+    """
+    config = """default_mode "normal"
+
+keybinds {
+    normal {
+        bind "Ctrl 1" { 
+            Run "python3" "-m" "guardian_cli.commands.switch_tab" "1" { close_on_exit true; }
+        }
+        bind "Ctrl 2" { 
+            Run "python3" "-m" "guardian_cli.commands.switch_tab" "2" { close_on_exit true; }
+        }
+        bind "Ctrl 3" { 
+            Run "python3" "-m" "guardian_cli.commands.switch_tab" "3" { close_on_exit true; }
+        }
+        bind "Ctrl Left" { GoToPreviousTab; }
+        bind "Ctrl Right" { GoToNextTab; }
+        bind "Ctrl q" { Quit; }
+        bind "Ctrl c" { SwitchToMode "Normal"; }
+    }
+}
+
+theme "default"
+mouse_mode false
+pane_frames false
+on_force_close "quit"
+"""
+    return config
 
 
 def render_tab_layout(command: str, args: List[str]) -> str:
@@ -36,8 +74,8 @@ def render_tab_layout(command: str, args: List[str]) -> str:
         >>> render_tab_layout("guardian", ["ssh"])
         'layout {\\n    tab split_direction="horizontal" {...}\\n}'
     """
-    # Format args for KDL (each arg needs quotes)
-    args_list = "\n            ".join(f'args "{arg}"' for arg in args)
+    # Format args for KDL (all args on one line, space-separated, each quoted)
+    args_list = " ".join(f'"{arg}"' for arg in args)
 
     layout = f'''layout {{
     tab split_direction="horizontal" {{
@@ -47,7 +85,7 @@ def render_tab_layout(command: str, args: List[str]) -> str:
         }}
         pane focus=true {{
             command "{command}"
-            {args_list}
+            args {args_list}
         }}
     }}
 }}'''
@@ -55,15 +93,15 @@ def render_tab_layout(command: str, args: List[str]) -> str:
     return layout
 
 
-class PaneManager:
+class TabManager:
     """
     Manages multiple Zellij tabs and tracks active tab.
     Provides Unix socket server for IPC with switch-tab commands.
 
     Example usage:
-        manager = PaneManager()
+        manager = TabManager()
         manager.register_tab("Guardian", tab_index=1, is_main=True)
-        manager.register_tab("VM-SSH", tab_index=2, layout="vm-ssh-tab.kdl")
+        manager.register_tab("VM-SSH", tab_index=2, command="guardian", args=["ssh"])
         manager.start_control_server()
 
         # In your rendering loop:
@@ -101,6 +139,55 @@ class PaneManager:
         self.tabs.append(tab)
         if is_main:
             self.active_idx = tab_index - 1  # Convert to 0-indexed
+
+    def render_initial_layout(self, first_tab_name: str) -> str:
+        """
+        Render the initial Zellij layout for the first tab.
+
+        This generates a layout KDL that includes status bar + command pane
+        for the first tab that will be spawned when Zellij starts.
+
+        Args:
+            first_tab_name: Name of the first tab (e.g. "unit-tests")
+
+        Returns:
+            KDL layout string ready to pipe to `zellij --layout /dev/stdin`
+
+        Example:
+            manager = TabManager()
+            manager.register_tab("Guardian", tab_index=1, command="python3",
+                               args=["-m", "guardian_cli.commands.run_unit_tests"], is_main=True)
+            layout = manager.render_initial_layout("unit-tests")
+        """
+        # Find the first tab marked as is_main
+        first_tab = None
+        for tab in self.tabs:
+            if tab["is_main"]:
+                first_tab = tab
+                break
+
+        if not first_tab:
+            raise ValueError("No main tab registered. Call register_tab with is_main=True first.")
+
+        if not first_tab["command"]:
+            raise ValueError("Main tab must have a command to run.")
+
+        # Format args for KDL (all args on one line, space-separated, each quoted)
+        args_list = " ".join(f'"{arg}"' for arg in first_tab["args"])
+
+        layout = f'''layout {{
+    tab name="{first_tab_name}" focus=true split_direction="horizontal" {{
+        pane size=9 {{
+            command "bash"
+            args "-c" "while true; do clear; cat /tmp/guardian_status.txt 2>/dev/null || true; sleep 0.1; done"
+        }}
+        pane focus=true {{
+            command "{first_tab["command"]}"
+            args {args_list}
+        }}
+    }}
+}}'''
+        return layout
 
     def spawn_tab(self, tab_index):
         """
@@ -227,7 +314,6 @@ class PaneManager:
         self.running = True
         self.server_thread = threading.Thread(target=self._socket_server_loop, daemon=True)
         self.server_thread.start()
-        print(f"Control server started on {self.socket_path}")
 
     def stop_control_server(self):
         """Stop the socket server."""

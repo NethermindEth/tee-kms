@@ -205,13 +205,83 @@
     firewall.enable = false;
   };
 
+  # Bridge device definition for TDX guest VMs
+  config.systemd.network.netdevs."40-br0" = {
+    netdevConfig = {
+      Kind = "bridge";
+      Name = "br0";
+    };
+  };
+
+  # Bridge network configuration with static IP
+  config.systemd.network.networks."40-br0" = {
+    matchConfig.Name = "br0";
+
+    networkConfig = {
+      Address = "192.168.122.1/24";
+      ConfigureWithoutCarrier = true;  # Assign IP even when no VMs attached
+      DHCPServer = false;               # We use dnsmasq instead
+      IPv6AcceptRA = false;
+    };
+
+    linkConfig = {
+      RequiredForOnline = false;  # Don't wait for carrier at boot
+    };
+  };
+
   config.boot.kernel.sysctl = {
     "net.ipv6.conf.all.disable_ipv6" = 1;
     "net.ipv6.conf.default.disable_ipv6" = 1;
     "net.ipv6.conf.lo.disable_ipv6" = 1;
+
+    # Enable IP forwarding for bridge VMs
+    "net.ipv4.ip_forward" = 1;
   };
 
   config.services.openssh.settings.AllowTcpForwarding = true;
+
+  config.services.dnsmasq = {  # DHCP server for guest VMs on br0 bridge
+    enable = true;
+    settings = {
+      interface = "br0";  # Listen only on br0 bridge interface
+      bind-interfaces = true;
+
+      # DHCP range for dynamic leases (if needed)
+      dhcp-range = "192.168.122.50,192.168.122.99,12h";
+
+      dhcp-host = [  # Static DHCP leases
+        # Dev VM - for unit tests
+        "52:54:00:12:34:0a,192.168.122.10,guardian-dev-vm-0,infinite"
+
+        # Test VMs - for integration tests
+        "52:54:00:12:34:14,192.168.122.20,guardian-test-vm-0,infinite"
+        "52:54:00:12:34:15,192.168.122.21,guardian-test-vm-1,infinite"
+        "52:54:00:12:34:16,192.168.122.22,guardian-test-vm-2,infinite"
+        "52:54:00:12:34:17,192.168.122.23,guardian-test-vm-3,infinite"
+        "52:54:00:12:34:18,192.168.122.24,guardian-test-vm-4,infinite"
+      ];
+
+      # DHCP options
+      dhcp-option = [
+        "option:router,192.168.122.1"           # Gateway
+        "option:dns-server,8.8.8.8,1.1.1.1"     # DNS servers
+      ];
+
+      # Local domain
+      domain = "guardian.local";
+
+      # Enable DHCP logging for debugging
+      log-dhcp = true;
+      log-queries = true;
+    };
+  };
+
+  config.networking.nat = {  # NAT for all VMs on bridge network
+    enable = true;
+    internalIPs = [ "192.168.122.0/24" ];
+  };
+
+  config.networking.firewall.trustedInterfaces = [ "br0" ];
 
   # TDX attestation with QGS + MPA registration + PCCS
   config.services.tdx-host-attestation = {
@@ -221,7 +291,7 @@
     logLevel = "info";
     enableMpaRegistration = true;
     mpaProxyType = "direct";
-    
+
     pccs = {
       port = 8081;
       listenAddress = "127.0.0.1";

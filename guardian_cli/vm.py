@@ -1,47 +1,118 @@
-"""VM management with bridge networking support"""
-
 import click
 import json
+import time
 from .utils import remote_execute, load_config
-from .qemu_bridge import (
-    allocate_vm_config,
-    launch_vm,
-    kill_vm,
-    kill_all_vms,
-    list_running_vms,
-    is_vm_running,
-    wait_for_ssh,
-)
-
-# Legacy constants (kept for backward compatibility)
-QMP_SOCKET = "/tmp/guardian-qmp.sock"
-SSH_PORT = 2222
-QEMU_LOG_FILE = "/tmp/guardian-qemu.log"
-VM_CONSOLE_LOG = "/tmp/guardian-console.log"
 
 
-def is_vm_running_and_ready(config):
-    """Check if guest VM SSH is ready (via ProxyJump with multiplexing)"""
-    from .utils import guest_execute
+BRIDGE_NAME = "br0"
+DEV_VM_IP = "192.168.122.10"
+TEST_VM_BASE_IP = "192.168.122.20"
 
-    try:
-        result = guest_execute(config, "echo ready", streaming=False, timeout=10)
-        return result.returncode == 0 and "ready" in result.stdout  # type: ignore[union-attr]
-    except Exception:
-        return False
+
+def build_qemu_command(name: str, ip: str, mac: str, cid: int, disk: str, bios: str, tdx: bool = True) -> str:
+    """Build QEMU command for bridge-networked VM."""
+    if tdx:
+        machine = "q35,accel=kvm,kernel-irqchip=split,confidential-guest-support=tdx,hpet=off"
+        tdx_obj = '-object \'{"qom-type":"tdx-guest","id":"tdx","quote-generation-socket":{"type":"vsock","cid":"2","port":"4050"}}\''
+    else:
+        machine = "q35,accel=kvm"
+        tdx_obj = ""
+
+    parts = [
+        "qemu-system-x86_64",
+        f"-name {name}",
+        f"-machine {machine}",
+        "-cpu host",
+        "-smp 8",
+        "-m 16G",
+    ]
+
+    if tdx_obj:
+        parts.append(tdx_obj)
+
+    parts.extend(
+        [
+            f"-bios {bios}",
+            f"-drive file={disk},format=raw,if=virtio",
+            f"-netdev bridge,id=net0,br={BRIDGE_NAME}",
+            f"-device virtio-net-pci,netdev=net0,mac={mac}",
+            f"-device vhost-vsock-pci,guest-cid={cid}",
+            "-display none",
+            f"-serial file:/tmp/{name}-console.log",
+            "-daemonize",
+        ]
+    )
+
+    return " \\\n  ".join(parts)
+
+
+def is_vm_running(config, name: str) -> bool:
+    """Check if VM process is running."""
+    result = remote_execute(config, f"pgrep -f '{name}'", streaming=False)
+    return result.returncode == 0  # type: ignore
+
+
+def launch_vm(config, name: str, ip: str, mac: str, cid: int, disk_path: str, bios_path: str, tdx: bool = True):
+    """Launch a VM on remote host."""
+    if is_vm_running(config, name):
+        return
+
+    vm_dir = f"/tmp/guardian-vms/{name}"
+    disk_file = f"{vm_dir}/boot.img"
+
+    setup_cmd = f"mkdir -p {vm_dir} && rm -f {disk_file} && cp {disk_path} {disk_file} && chmod +rw {disk_file}"
+    result = remote_execute(config, setup_cmd, streaming=False)
+    if result.returncode != 0:  # type: ignore
+        raise Exception(f"Disk setup failed: {result.stderr}")  # type: ignore
+
+    qemu_cmd = build_qemu_command(name, ip, mac, cid, disk_file, bios_path, tdx)
+    result = remote_execute(config, qemu_cmd, streaming=False)
+    if result.returncode != 0:  # type: ignore
+        raise Exception(f"QEMU launch failed: {result.stderr or result.stdout}")  # type: ignore
+
+
+def kill_all_vms(config):
+    """Kill all Guardian VMs."""
+    remote_execute(config, "pkill -f 'guardian-' || true", streaming=False)
+    remote_execute(config, "rm -rf /tmp/guardian-vms", streaming=False)
+
+
+def list_running_vms(config):
+    """List running Guardian VMs."""
+    result = remote_execute(config, "pgrep -fa 'guardian-' || true", streaming=False)
+    if result.returncode == 0 and result.stdout:  # type: ignore
+        return [line.strip() for line in result.stdout.strip().split("\n") if line.strip()]  # type: ignore
+    return []
+
+
+def wait_for_ssh(config, target_ip: str, timeout: int = 60) -> bool:
+    """Wait for SSH to be available on VM."""
+    for _ in range(timeout // 2):
+        try:
+            check_cmd = f"timeout 2 ssh -o StrictHostKeyChecking=no -o ConnectTimeout=2 root@{target_ip} 'echo ready' 2>/dev/null"
+            result = remote_execute(config, check_cmd, timeout=5, streaming=False)
+            if result.returncode == 0 and "ready" in result.stdout:  # type: ignore
+                return True
+        except:
+            pass
+        time.sleep(2)
+    return False
+
+
+def is_vm_running_and_ready(config) -> bool:
+    """Check if dev VM is running and SSH ready via bridge network."""
+    result = remote_execute(config, "cd /workspace && echo ready", streaming=False, target="192.168.122.10")
+    return result.returncode == 0 and "ready" in result.stdout  # type: ignore
 
 
 def wait_for_vm_ready(config, timeout=60):
-    """Wait for guest VM SSH to be ready"""
-    import time
-    from .utils import guest_execute
-
+    """Wait for dev VM SSH to be ready via bridge network."""
     for i in range(timeout // 2):
         try:
-            result = guest_execute(config, "echo ready", streaming=False, timeout=10)  # type: ignore[misc]
-            if result.returncode == 0 and "ready" in result.stdout:  # type: ignore[misc]
+            result = remote_execute(config, "echo ready", streaming=False, target="192.168.122.10", timeout=10)
+            if result.returncode == 0 and "ready" in result.stdout:  # type: ignore
                 return
-        except Exception:
+        except:
             pass
 
         if i % 5 == 0:
@@ -52,12 +123,10 @@ def wait_for_vm_ready(config, timeout=60):
 
 
 def setup_trust_authority_config(config):
-    """Setup Trust Authority config in guest VM after first launch"""
-    from .utils import guest_execute
-
+    """Setup Intel Trust Authority config in guest VM."""
     ta_config = config.get("trustauthority", {})
     if not ta_config or not ta_config.get("api_key"):
-        print("No Trust Authority config - skipping")
+        print("No Trust Authority config")
         return
 
     api_key = ta_config["api_key"]
@@ -75,7 +144,7 @@ def setup_trust_authority_config(config):
     }
 
     if region not in region_urls:
-        print(f"Invalid region '{region}' - skipping")
+        print(f"Invalid region: {region}")
         return
 
     print(f"Setting up Trust Authority ({region})...")
@@ -84,137 +153,78 @@ def setup_trust_authority_config(config):
     config_json = json.dumps(config_data, indent=2)
 
     try:
-        guest_execute(config, "mkdir -p /etc/trustauthority", streaming=False, timeout=10)
+        remote_execute(config, "mkdir -p /etc/trustauthority", streaming=False, target="192.168.122.10", timeout=10)
 
-        write_cmd = f"cat > /etc/trustauthority/config.json << 'TRUSTAUTHORITY_EOF'\n{config_json}\nTRUSTAUTHORITY_EOF"
-        guest_execute(config, write_cmd, streaming=False, timeout=10)
+        write_cmd = f"cat > /etc/trustauthority/config.json << 'EOF'\n{config_json}\nEOF"
+        remote_execute(config, write_cmd, streaming=False, target="192.168.122.10", timeout=10)
 
-        guest_execute(config, "chmod 600 /etc/trustauthority/config.json", streaming=False, timeout=10)
-        guest_execute(config, "chown root:root /etc/trustauthority/config.json", streaming=False, timeout=10)
+        remote_execute(
+            config, "chmod 600 /etc/trustauthority/config.json", streaming=False, target="192.168.122.10", timeout=10
+        )
+        remote_execute(
+            config,
+            "chown root:root /etc/trustauthority/config.json",
+            streaming=False,
+            target="192.168.122.10",
+            timeout=10,
+        )
 
-        print("✅ Trust Authority configured")
-
+        print("Trust Authority configured")
     except Exception as e:
         print(f"Trust Authority setup failed: {e}")
 
 
+def launch_dev_vm(config) -> bool:
+    """Launch the single development VM."""
+    disk_path = "~/nixos-tdx/guest-vm-result/boot.img"
+    bios_path = "~/nixos-tdx/guest-vm-result/OVMF_DEBUG.fd"
+
+    name = "guardian-dev-vm-0"
+    ip = DEV_VM_IP
+    mac = "52:54:00:12:34:0a"
+    cid = 10
+
+    if is_vm_running(config, name):
+        return False
+
+    launch_vm(config, name, ip, mac, cid, disk_path, bios_path, tdx=True)
+    return True
+
+
 @click.group()
 def vm():
-    """VM management using QEMU native tools"""
     pass
 
 
 @vm.command()
-@click.option("--vm-id", default=0, help="VM ID (default: 0)")
-@click.option("--legacy", is_flag=True, help="Use legacy user networking instead of bridge")
-def launch(vm_id, legacy):
-    """Launch the interactive development VM"""
+def launch():
+    """Launch the dev VM"""
     config = load_config()
 
-    use_bridge = not legacy
-    success, msg = launch_tdx_vm(config, vm_id=vm_id, use_bridge=use_bridge)
-
-    if success:
-        click.echo(f"✅ {msg}")
+    was_launched = launch_dev_vm(config)
+    if was_launched:
+        print(f"Dev VM launched at {DEV_VM_IP}")
     else:
-        click.echo(f"❌ {msg}")
-        raise SystemExit(1)
+        print("Dev VM already running")
 
 
 @vm.command()
 def status():
-    """Show status of all running VMs"""
+    """Show VM status"""
     config = load_config()
 
     vms = list_running_vms(config)
     if vms:
-        click.echo("🟢 Running VMs:")
+        print("Running VMs:")
         for vm in vms:
-            click.echo(f"  {vm}")
+            print(f"  {vm}")
     else:
-        click.echo("⚪ No VMs running")
+        print("No VMs running")
 
 
 @vm.command()
-@click.option("--vm-type", type=click.Choice(["dev", "test", "all"]), default="all", help="VM type to kill")
-def kill(vm_type):
-    """Kill Guardian VMs"""
+def kill():
+    """Kill all VMs"""
     config = load_config()
-
-    if vm_type == "all":
-        vm_type = None
-
-    success, msg = kill_all_vms(config, vm_type)
-    if success:
-        click.echo(f"✅ {msg}")
-    else:
-        click.echo(f"❌ {msg}")
-        raise SystemExit(1)
-
-
-def launch_tdx_vm(config, vm_id: int = 0, use_bridge: bool = True):
-    """
-    Launch NixOS guest VM (interactive development environment)
-
-    Args:
-        config: Guardian config
-        vm_id: VM ID (default 0 for single dev VM)
-        use_bridge: Use bridge networking (default True)
-    """
-    try:
-        # Determine disk and BIOS paths
-        disk_path = "~/nixos-tdx/guest-vm-result/boot.img"
-        bios_path = "~/nixos-tdx/guest-vm-result/OVMF_DEBUG.fd"
-
-        # Allocate VM config
-        vm_config = allocate_vm_config(
-            vm_id=vm_id,
-            vm_type="dev",
-            disk_path=disk_path,
-            bios_path=bios_path,
-        )
-
-        if use_bridge:
-            # Launch with bridge networking
-            success, msg = launch_vm(config, vm_config, tdx_enabled=True)
-            if success:
-                return True, f"{msg} (bridge: {vm_config.ip_address})"
-            return False, msg
-        else:
-            # Legacy user networking (for backward compatibility)
-            check = remote_execute(config, "pgrep -f 'guardian-tdx-vm'")
-            if check.returncode == 0:
-                return True, "VM already running"
-
-            setup_cmd = "cd ~/nixos-tdx && rm -f boot.img && cp guest-vm-result/boot.img . && chmod +rw boot.img"
-            remote_execute(config, setup_cmd)
-
-            qemu_cmd = f"""
-cd ~/nixos-tdx &&
-qemu-system-x86_64 \\
-  -name guardian-tdx-vm \\
-  -machine q35,accel=kvm,kernel-irqchip=split,confidential-guest-support=tdx,hpet=off \\
-  -cpu host \\
-  -smp 8 \\
-  -m 16G \\
-  -object '{{"qom-type":"tdx-guest","id":"tdx","quote-generation-socket":{{"type":"vsock","cid":"2","port":"4050"}}}}' \\
-  -bios guest-vm-result/OVMF_DEBUG.fd \\
-  -drive file=boot.img,format=raw,if=virtio \\
-  -netdev user,id=net0,hostfwd=tcp::{SSH_PORT}-:22 \\
-  -device virtio-net-pci,netdev=net0 \\
-  -device vhost-vsock-pci,guest-cid=3 \\
-  -display none \\
-  -serial file:{VM_CONSOLE_LOG} \\
-  -daemonize
-"""
-
-            launch_result = remote_execute(config, qemu_cmd.strip())
-
-            if launch_result.returncode != 0:
-                error_msg = launch_result.stderr or launch_result.stdout or "Unknown error"
-                return False, f"QEMU launch failed: {error_msg}"
-
-            return True, "Guest VM launched (user network)"
-
-    except Exception as e:
-        return False, f"Launch error: {str(e)}"
+    kill_all_vms(config)
+    print("All VMs stopped")

@@ -1,3 +1,7 @@
+// DEPRECATED: This file is kept for reference only.
+// Guardian now dynamically generates Zellij config via render_zellij_config()
+// in guardian_cli/utils/pane_manager.py
+//
 // Minimal Guardian-specific zellij config
 // This prevents loading user's config
 
@@ -7,13 +11,13 @@ default_mode "normal"
 keybinds {
     normal {
         bind "Ctrl 1" { 
-            Run "guardian" "switch-tab" "1" { close_on_exit true; }
+            Run "python3" "-m" "guardian_cli.commands.switch_tab" "1" { close_on_exit true; }
         }
         bind "Ctrl 2" { 
-            Run "guardian" "switch-tab" "2" { close_on_exit true; }
+            Run "python3" "-m" "guardian_cli.commands.switch_tab" "2" { close_on_exit true; }
         }
         bind "Ctrl 3" { 
-            Run "guardian" "switch-tab" "3" { close_on_exit true; }
+            Run "python3" "-m" "guardian_cli.commands.switch_tab" "3" { close_on_exit true; }
         }
         bind "Ctrl Left" { GoToPreviousTab; }
         bind "Ctrl Right" { GoToNextTab; }

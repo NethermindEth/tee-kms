@@ -56,5 +56,8 @@ pcr-*
 *.tmp
 *.temp
 
+# Direnv Cache
+.direnv/
+
 # VM tools (machine-specific bundles)
 vm-tools/

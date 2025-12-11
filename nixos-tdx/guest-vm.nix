@@ -61,8 +61,6 @@ let
         environment.systemPackages = with pkgs; [
           # Dev & Utils
           neovim
-          cargo
-          rustc
           gcc
           rsync
           tmux
@@ -103,7 +101,7 @@ let
 
         # Enable Nix experimental features (flakes, nix-command)
         nix.settings.experimental-features = [ "nix-command" "flakes" ];
-        
+
         # Set NIX_PATH so nix-shell works
         nix.nixPath = [
           "nixpkgs=${pkgs.path}"
@@ -300,7 +298,7 @@ let
     format = "raw";
     partitionTableType = "efi";
     diskSize = "auto";
-    additionalSpace = "2G";
+    additionalSpace = "20G";  # Add space for rust toolchain and compiling tests in guest
     installBootLoader = true;
     copyChannel = false;
   };

@@ -13,8 +13,8 @@ from pathlib import Path
 parent_dir = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(parent_dir))
 
-from guardian_cli.utils.pane_manager import PaneManager
-from guardian_cli.utils import load_config, sync_to_guest_vm, guest_execute
+from guardian_cli.utils.pane_manager import TabManager
+from guardian_cli.utils import load_config, sync_to_guest_vm, remote_execute
 from guardian_cli.utils.status_renderer import render_status_panel
 from rich.progress import Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
 
@@ -92,8 +92,8 @@ def main():
         except Exception:
             pass
 
-    # Initialize pane manager (tab manager)
-    pane_manager = PaneManager()
+    # Initialize tab manager
+    pane_manager = TabManager()
     pane_manager.register_tab(
         "Guardian", tab_index=1, command="python3", args=["-m", "guardian_cli.commands.run_unit_tests"]
     )
@@ -151,7 +151,8 @@ def main():
 
         test_output = []
         cmd = 'cd /workspace && python3 -m pytest tests/ -v -k "not test_chaos"'
-        for line in guest_execute(config, cmd, streaming=True):  # type: ignore
+        stream = remote_execute(config, cmd, streaming=True, target="localhost")
+        for line in stream:  # type: ignore
             print(line)
             test_output.append(line)
 

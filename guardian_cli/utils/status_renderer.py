@@ -82,14 +82,14 @@ def render_status_panel(title, panes, active_idx, metrics_content, progress_obj)
         pane_name = pane.get("name", f"Pane {i + 1}")
         status_indicator = "●" if pane.get("spawned", False) else "○"
         if i == active_idx:
-            pane_parts.append(f"[bold cyan]{status_indicator} {pane_name} (Ctrl+{i + 1})[/bold cyan]")
+            pane_parts.append(f"[bold cyan]{status_indicator} {pane_name} ({i + 1})[/bold cyan]")
         else:
-            pane_parts.append(f"[dim]{status_indicator} {pane_name} (Ctrl+{i + 1})[/dim]")
+            pane_parts.append(f"[dim]{status_indicator} {pane_name} ({i + 1})[/dim]")
 
     layout["bottom"]["tabs"].update(Text.from_markup(" | ".join(pane_parts)))
 
     # RIGHT BOTTOM: Help text
-    layout["bottom"]["help"].update(Text("Ctrl+Q to Exit", style="dim"))
+    layout["bottom"]["help"].update(Text("Ctrl+Q: Exit | Ctrl+1,2,3: Switch Tab | Ctrl+S: Scroll", style="dim"))
 
     # Wrap entire layout in single panel
     panel = Panel(
