@@ -1,219 +1,228 @@
+"""Guardian CLI utilities for SSH, rsync, and configuration management."""
+
+import shutil
 import subprocess
+import sys
 import time
 import yaml
 from pathlib import Path
-from typing import Generator, Dict, Optional
 from dataclasses import dataclass
+
+# Constants
+CONFIG_PATH = Path.home() / ".guardian" / "config.yaml"
+GUEST_VM_IP = "192.168.122.10"
+
+SSH_OPTIONS = [
+    "-o",
+    "StrictHostKeyChecking=no",
+    "-o",
+    "UserKnownHostsFile=/dev/null",
+    "-o",
+    "LogLevel=ERROR",
+    "-o",
+    "ControlMaster=auto",
+    "-o",
+    "ControlPath=~/.ssh/guardian-control-%r@%h:%p",
+    "-o",
+    "ControlPersist=10m",
+    "-o",
+    "ConnectTimeout=10",
+]
 
 
 @dataclass
 class SSHResult:
+    """Result from a non-streaming SSH command."""
+
     returncode: int
     stdout: str
     stderr: str
     duration: float
 
 
-def _build_ssh_cmd(config: dict, target: Optional[str] = None) -> list:
-    """Build SSH command with ControlMaster multiplexing.
+def _get_git_root() -> str:
+    """Get the git repository root directory."""
+    return subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+
+def _build_ssh_cmd(config: dict, target: str | None = None, tty: bool = False) -> list:
+    """Build SSH command with common options.
 
     Args:
         config: Guardian config dict
-        target: Optional target IP address (e.g., "192.168.122.10").
-                If None, connects to remote host.
-                If IP is provided, connects via ProxyJump to that bridge IP.
+        target: Optional target IP (uses ProxyJump if provided)
+        tty: If True, allocate PTY for interactive/colored output
     """
     remote = config["remote"]
+    cmd = ["ssh", "-i", remote["ssh_key"]] + SSH_OPTIONS
 
-    base_cmd = [
-        "ssh",
-        "-i",
-        remote["ssh_key"],
-        "-o",
-        "ConnectTimeout=10",
-        "-o",
-        "StrictHostKeyChecking=accept-new",
-        "-o",
-        "UserKnownHostsFile=/dev/null",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ControlMaster=auto",
-        "-o",
-        "ControlPath=~/.ssh/guardian-control-%r@%h:%p",
-        "-o",
-        "ControlPersist=10m",
-    ]
+    if tty:
+        if sys.stdout.isatty():
+            # Real terminal: use colors and pass terminal dimensions for progress bars
+            cols, lines = shutil.get_terminal_size(fallback=(120, 24))
+            cmd.extend(["-tt", "-o", f"SetEnv=TERM=xterm-256color COLUMNS={cols} LINES={lines}"])
+        else:
+            # CI/piped: use dumb terminal to disable progress bars gracefully
+            cmd.extend(["-tt", "-o", "SetEnv=TERM=dumb"])
+    else:
+        cmd.extend(["-o", "BatchMode=yes"])
 
     if target:
-        # Connect to bridge network VM via ProxyJump through remote host
-        base_cmd.extend(["-o", f"ProxyJump={remote['username']}@{remote['host']}", f"root@{target}"])
+        cmd.extend(["-o", f"ProxyJump={remote['username']}@{remote['host']}", f"root@{target}"])
     else:
         port = remote.get("port", 22)
         if port != 22:
-            base_cmd.extend(["-p", str(port)])
-        base_cmd.append(f"{remote['username']}@{remote['host']}")
+            cmd.extend(["-p", str(port)])
+        cmd.append(f"{remote['username']}@{remote['host']}")
 
-    return base_cmd
+    return cmd
 
 
-def _stream_ssh(ssh_cmd: list, timeout: int) -> Generator[str, None, None]:
-    """Stream SSH command output line by line.
-
-    Handles tools that use \r (carriage return) for progress updates by preserving
-    the line ending characters and only yielding the final state before each newline.
-    """
-    import io
-
-    # Open in binary mode to allow custom newline handling
-    process = subprocess.Popen(ssh_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    try:
-        if process.stdout:
-            # Wrap binary stream with TextIOWrapper to control newline handling
-            text_stream = io.TextIOWrapper(
-                process.stdout,
-                encoding="utf-8",
-                newline="",  # Preserve \r, don't treat as line separator
-                line_buffering=True,
-            )
-
-            for line in text_stream:
-                if line:
-                    # If line contains \r (progress updates), only yield final state
-                    if "\r" in line:
-                        parts = line.split("\r")
-                        # Yield only the last non-empty part (final progress state)
-                        final = parts[-1].rstrip("\n")
-                        if final.strip():  # Only yield if not just whitespace
-                            yield final
-                    else:
-                        # Normal line without \r, yield as-is
-                        yield line.rstrip()
-    finally:
-        process.wait(timeout=timeout)
+def _build_rsync_ssh_opts(config: dict, proxy_jump: str | None = None) -> str:
+    """Build SSH options string for rsync -e flag."""
+    remote = config["remote"]
+    opts = [f"-i {remote['ssh_key']}", "-o StrictHostKeyChecking=no", "-o UserKnownHostsFile=/dev/null"]
+    if proxy_jump:
+        opts.append(f"-o ProxyJump={proxy_jump}")
+    return " ".join(opts)
 
 
 def remote_execute(
-    config: dict, command: str, streaming: bool = False, timeout: int = 300, target: Optional[str] = None
-):
+    config: dict,
+    command: str,
+    streaming: bool = True,
+    timeout: int = 300,
+    target: str | None = None,
+    raise_on_nonzero: bool = False,
+) -> SSHResult | int:
     """Execute command via SSH.
 
     Args:
         config: Guardian config dict
         command: Shell command to execute
-        streaming: If True, returns Generator that yields lines. If False, returns SSHResult.
+        streaming: If True, stream to terminal (colors work). If False, capture output.
         timeout: Command timeout in seconds
-        target: Optional target IP. If None, runs on remote host. If IP, uses ProxyJump to bridge network.
+        target: Optional target IP (uses ProxyJump to reach VM)
+        raise_on_nonzero: If True, raise on non-zero exit code
 
     Returns:
-        SSHResult if streaming=False, Generator if streaming=True
+        int (exit code) if streaming=True, SSHResult if streaming=False
     """
-    start_time = time.time()
-    ssh_cmd = _build_ssh_cmd(config, target)
+    start = time.time()
+    ssh_cmd = _build_ssh_cmd(config, target, tty=streaming)
     ssh_cmd.append(command)
 
     if streaming:
-        return _stream_ssh(ssh_cmd, timeout)
+        # Stream directly to terminal - colors and PTY work automatically
+        result = subprocess.run(ssh_cmd, timeout=timeout)
+        if raise_on_nonzero and result.returncode != 0:
+            raise RuntimeError(f"Command failed with exit code {result.returncode}")
+        return result.returncode
     else:
         result = subprocess.run(ssh_cmd, capture_output=True, text=True, timeout=timeout)
-        return SSHResult(
-            returncode=result.returncode, stdout=result.stdout, stderr=result.stderr, duration=time.time() - start_time
+        ssh_result = SSHResult(
+            returncode=result.returncode,
+            stdout=result.stdout,
+            stderr=result.stderr,
+            duration=time.time() - start,
         )
+        if raise_on_nonzero and ssh_result.returncode != 0:
+            raise RuntimeError(f"Command failed: {ssh_result.stderr or ssh_result.stdout}")
+        return ssh_result
 
 
-def sync_to_guest_vm(config: Optional[dict] = None) -> bool:
-    """Sync local workspace to guest VM via ProxyJump rsync."""
+def sync_to_guest_vm(config: dict | None = None) -> bool:
+    """Sync local workspace to guest VM via ProxyJump."""
     if config is None:
         config = load_config()
 
     remote = config["remote"]
+    git_root = _get_git_root()
+    ssh_opts = _build_rsync_ssh_opts(config, proxy_jump=f"{remote['username']}@{remote['host']}")
 
-    try:
-        git_root = subprocess.run(
-            ["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=True
-        ).stdout.strip()
+    rsync_cmd = [
+        "rsync",
+        "-azv",
+        "--delete",
+        "-e",
+        f"ssh {ssh_opts}",
+        "--include=crates/***",
+        "--include=tests/***",
+        "--include=Cargo.toml",
+        "--include=Cargo.lock",
+        "--include=rust-toolchain.toml",
+        "--include=pyproject.toml",
+        "--include=flake.nix",
+        "--include=flake.lock",
+        "--include=.envrc",
+        "--exclude=*",
+        f"{git_root}/",
+        f"root@{GUEST_VM_IP}:/workspace/",
+    ]
 
-        rsync_cmd = f"""
-        rsync -azv --delete \
-          -e "ssh -i {remote["ssh_key"]} -o StrictHostKeyChecking=no -o ControlMaster=auto -o ControlPath=~/.ssh/guardian-control-%r@%h:%p -o ControlPersist=10m -o ProxyJump={remote["username"]}@{remote["host"]}" \
-          --include='crates/***' \
-          --include='tests/***' \
-          --include='Cargo.toml' \
-          --include='Cargo.lock' \
-          --include='rust-toolchain.toml' \
-          --include='pyproject.toml' \
-          --include='flake.nix' \
-          --include='flake.lock' \
-          --include='.envrc' \
-          --exclude='*' \
-          {git_root}/ root@192.168.122.10:/workspace/
-        """
-
-        result = subprocess.run(rsync_cmd, shell=True, text=True, timeout=300)
-        return result.returncode == 0
-
-    except Exception as e:
-        print(f"Sync failed: {e}")
-        return False
+    result = subprocess.run(rsync_cmd, timeout=300)
+    return result.returncode == 0
 
 
 def sync_nixos_to_remote(config: dict) -> None:
     """Sync nixos-tdx directory to remote host."""
     remote = config["remote"]
+    nixos_path = Path(_get_git_root()) / "nixos-tdx"
 
-    git_root = subprocess.run(
-        ["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=True
-    ).stdout.strip()
-
-    nixos_path = Path(git_root) / "nixos-tdx"
     if not nixos_path.exists():
-        raise Exception(f"nixos-tdx not found at {nixos_path}")
+        raise FileNotFoundError(f"nixos-tdx not found at {nixos_path}")
 
-    rsync_cmd = f"""
-    rsync -azv --delete \
-      --exclude='logs/' \
-      --exclude='*.qcow2' \
-      --exclude='result' \
-      -e "ssh -i {remote["ssh_key"]} -o StrictHostKeyChecking=no" \
-      {nixos_path}/ {remote["username"]}@{remote["host"]}:~/nixos-tdx/
-    """
+    ssh_opts = _build_rsync_ssh_opts(config)
+    rsync_cmd = [
+        "rsync",
+        "-azv",
+        "--delete",
+        "--exclude=logs/",
+        "--exclude=*.qcow2",
+        "--exclude=result",
+        "-e",
+        f"ssh {ssh_opts}",
+        f"{nixos_path}/",
+        f"{remote['username']}@{remote['host']}:~/nixos-tdx/",
+    ]
 
-    result = subprocess.run(rsync_cmd, shell=True, text=True)
-
+    result = subprocess.run(rsync_cmd)
     if result.returncode != 0:
-        raise Exception("Failed to sync nixos-tdx")
+        raise RuntimeError("Failed to sync nixos-tdx")
 
 
-def format_table(rows, headers=None):
-    """Simple column formatting for CLI output."""
+def format_table(rows: list, headers: list | None = None) -> str:
+    """Format rows as aligned columns for CLI output."""
     if not rows:
         return ""
 
     all_rows = [headers] + rows if headers else rows
     col_widths = [max(len(str(row[i])) for row in all_rows) for i in range(len(all_rows[0]))]
 
-    lines = []
-    for row in all_rows:
-        line = "\t".join(str(cell).ljust(col_widths[i]) for i, cell in enumerate(row))
-        lines.append(line)
-
-    return "\n".join(lines)
+    return "\n".join("\t".join(str(cell).ljust(col_widths[i]) for i, cell in enumerate(row)) for row in all_rows)
 
 
-CONFIG_PATH = Path.home() / ".guardian" / "config.yaml"
-
-
-def load_config() -> Dict:
+def load_config() -> dict:
+    """Load guardian config from ~/.guardian/config.yaml."""
     if not CONFIG_PATH.exists():
         return {}
     try:
-        with open(CONFIG_PATH, "r") as f:
+        with open(CONFIG_PATH) as f:
             return yaml.safe_load(f) or {}
-    except:
+    except Exception:
         return {}
 
 
-def save_config(config: Dict):
+def save_config(config: dict) -> None:
+    """Save guardian config to ~/.guardian/config.yaml."""
     CONFIG_PATH.parent.mkdir(exist_ok=True)
     with open(CONFIG_PATH, "w") as f:
         yaml.dump(config, f, default_flow_style=False)
+
+
+# Keep old name for compatibility
+def _get_ssh_options_string(config: dict, proxy_jump: str | None = None) -> str:
+    """Alias for _build_rsync_ssh_opts for backward compatibility."""
+    return _build_rsync_ssh_opts(config, proxy_jump)

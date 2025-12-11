@@ -152,6 +152,12 @@ let
         documentation.nixos.enable = false;
         programs.command-not-found.enable = false;
 
+        # Enable direnv with bash hook for dev environment caching
+        programs.direnv = {
+          enable = true;
+          silent = true;
+        };
+
         systemd.services.sshd.wantedBy = lib.mkForce [ "multi-user.target" ];
 
         system.stateVersion = "25.05";

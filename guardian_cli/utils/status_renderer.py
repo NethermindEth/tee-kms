@@ -6,11 +6,44 @@ Includes progress utilities and background rendering.
 
 import time
 import threading
+from contextlib import contextmanager
+from pathlib import Path
 from rich.console import Console
 from rich.layout import Layout
 from rich.text import Text
 from rich.panel import Panel
-from rich.progress import Progress, TimeElapsedColumn, Task
+from rich.progress import Progress, TimeElapsedColumn, Task, SpinnerColumn, BarColumn, TextColumn
+
+
+class ScrollingProgress(Progress):
+    """
+    Progress wrapper that auto-hides old tasks when exceeding max_visible.
+    Maintains FIFO queue of tasks - oldest tasks scroll off when new ones are added.
+    """
+
+    def __init__(self, *args, max_visible=5, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._task_queue = []  # Ordered list of task IDs (FIFO)
+        self._max_visible = max_visible
+
+    def add_task(self, description, start=True, total=100.0, completed=0, visible=True, **fields):
+        """Add task and auto-hide oldest if exceeding max_visible."""
+        task_id = super().add_task(
+            description, start=start, total=total, completed=completed, visible=visible, **fields
+        )
+        self._task_queue.append(task_id)
+
+        # Hide oldest tasks if we exceed max_visible
+        visible_count = sum(1 for tid in self._task_queue if self.tasks[tid].visible)
+        while visible_count > self._max_visible:
+            # Find oldest visible task and hide it
+            for tid in self._task_queue:
+                if self.tasks[tid].visible:
+                    self.update(tid, visible=False)
+                    visible_count -= 1
+                    break
+
+        return task_id
 
 
 class ConciseTimeElapsedColumn(TimeElapsedColumn):
@@ -166,3 +199,80 @@ def start_background_renderer(
         renderer_running["value"] = False
 
     return stop_renderer, renderer
+
+
+@contextmanager
+def guardian_tui(title, tabs_config, metrics):
+    """
+    Context manager for Guardian TUI setup and teardown.
+    Handles all tab management, progress rendering, and cleanup automatically.
+
+    Args:
+        title: Panel title (e.g. "Guardian Unit Tests")
+        tabs_config: List of tab dicts with {name, tab_index, command, args, is_main}
+        metrics: TestMetrics instance with to_metrics_list() method
+
+    Yields:
+        Tuple of (pane_manager, progress) for use in test commands
+
+    Example:
+        metrics = TestMetrics()
+        with guardian_tui("Unit Tests", tabs, metrics) as (mgr, prog):
+            task = prog.add_task("Running tests", total=100)
+            # ... run tests ...
+            prog.update(task, completed=100)
+    """
+    from .pane_manager import TabManager
+
+    # Cleanup old state files
+    for f in ["/tmp/guardian_status.txt", "/tmp/guardian_panes.json", "/tmp/guardian_state.json"]:
+        try:
+            Path(f).unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    # Initialize tab manager
+    pane_manager = TabManager()
+    for tab in tabs_config:
+        pane_manager.register_tab(
+            name=tab["name"],
+            tab_index=tab["tab_index"],
+            command=tab.get("command"),
+            args=tab.get("args", []),
+            is_main=tab.get("is_main", False),
+        )
+
+    # Start control server for tab switching
+    pane_manager.start_control_server()
+
+    # Initialize Progress object with scrolling (max 5 visible tasks)
+    progress = ScrollingProgress(
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(bar_width=None),
+        SpinnerColumn(spinner_name="dots"),
+        ConciseTimeElapsedColumn(),
+        expand=True,
+        max_visible=5,
+    )
+
+    # Start background renderer
+    stop_renderer, _ = start_background_renderer(
+        title=title,
+        pane_manager=pane_manager,
+        progress_obj=progress,
+        metrics_callback=metrics.to_metrics_list,
+    )
+
+    try:
+        yield pane_manager, progress
+
+        # Keep running so user can switch tabs
+        print("\nPress Ctrl+C to exit")
+        try:
+            while True:
+                time.sleep(1)
+        except KeyboardInterrupt:
+            pass
+    finally:
+        if stop_renderer:
+            stop_renderer()

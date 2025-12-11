@@ -1,209 +1,150 @@
 #!/usr/bin/env python3
 """
 Integration tests command for Guardian TUI.
-Runs pytest integration tests in guest VM with progress tracking.
+Launches 5 test VMs on bridge network, rebuilds test-vm.nix, and runs integration tests.
 """
 
+import asyncio
 import sys
 import time
-import threading
 from pathlib import Path
 
 # Add parent directory to path
 parent_dir = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(parent_dir))
 
-from guardian_cli.utils.pane_manager import TabManager
-from guardian_cli.utils import load_config, sync_to_guest_vm, remote_execute
-from guardian_cli.utils.status_renderer import render_status_panel
-from rich.progress import Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
+from guardian_cli.utils import load_config, remote_execute, sync_nixos_to_remote
+from guardian_cli.vm import build_vm_image, launch_vm, kill_all_vms, wait_for_vm_ready
+from guardian_cli.utils.status_renderer import guardian_tui
 
-# Global state for renderer
-progress = None
-renderer_running = False
-pane_manager = None
-vm_status = "unknown"
-tests_passed = 0
-tests_failed = 0
-
-# Task IDs for progress tracking
-task_ids = {}
+# Constants for test VMs
+TEST_VM_IPS = [f"192.168.122.{20 + i}" for i in range(5)]
+TEST_VM_MACS = [f"52:54:00:12:34:{20 + i:02x}" for i in range(5)]
+TEST_VM_CIDS = [20 + i for i in range(5)]
 
 
-def build_metrics_content():
-    """Build metrics content for status panel."""
-    metrics = []
+class TestMetrics:
+    """Metrics tracking for integration tests."""
 
-    if vm_status == "ready":
-        metrics.append("[green]● VM Ready[/green]")
-    elif vm_status == "launching":
-        metrics.append("[yellow]◐ VM Launching[/yellow]")
-    elif vm_status == "not-ready":
-        metrics.append("[red]○ VM Not Ready[/red]")
-    else:
-        metrics.append("[dim]○ VM Unknown[/dim]")
+    def __init__(self):
+        self.build_status = "pending"
+        self.cluster_ready = 0
+        self.tests_passed = 0
+        self.tests_failed = 0
 
-    metrics.append(f"[green]✓ {tests_passed}[/green] [red]✗ {tests_failed}[/red] tests")
+    def to_metrics_list(self):
+        """Convert state to metrics display format."""
+        metrics = []
 
-    return metrics
+        if self.build_status == "building":
+            metrics.append("[yellow]◐ Building test-vm.nix[/yellow]")
+        elif self.build_status == "complete":
+            metrics.append("[green]● Build Complete[/green]")
+        elif self.build_status == "failed":
+            metrics.append("[red]✗ Build Failed[/red]")
+        else:
+            metrics.append("[dim]○ Build Pending[/dim]")
 
+        if self.cluster_ready > 0:
+            metrics.append(f"[green]● {self.cluster_ready}/5 VMs Ready[/green]")
+        else:
+            metrics.append("[dim]○ Cluster Not Launched[/dim]")
 
-def background_renderer():
-    """Background thread that renders status to file."""
-    global progress, renderer_running, pane_manager
+        if self.tests_passed > 0 or self.tests_failed > 0:
+            metrics.append(f"[green]✓ {self.tests_passed}[/green] [red]✗ {self.tests_failed}[/red] tests")
 
-    while renderer_running:
-        try:
-            # Get tabs and active index from pane manager
-            if pane_manager is None:
-                time.sleep(0.1)
-                continue
-
-            tabs = pane_manager.get_tabs_for_display()
-            active_idx = pane_manager.get_active_tab_index()
-
-            # Build metrics content
-            metrics_content = build_metrics_content()
-
-            output = render_status_panel(
-                title="Guardian Integration Tests",
-                panes=tabs,
-                active_idx=active_idx,
-                metrics_content=metrics_content,
-                progress_obj=progress,
-            )
-
-            with open("/tmp/guardian_status.txt", "w") as f:
-                f.write(output)
-        except Exception:
-            pass  # Ignore errors, keep rendering
-
-        time.sleep(0.1)
-
+        return metrics
 
 def main():
     """Main entry point for integration tests command."""
-    global progress, renderer_running, pane_manager, vm_status, tests_passed, tests_failed, task_ids
-
-    # Clean up old state files
-    for f in ["/tmp/guardian_status.txt", "/tmp/guardian_panes.json", "/tmp/guardian_state.json"]:
-        try:
-            Path(f).unlink(missing_ok=True)
-        except Exception:
-            pass
-
-    # Initialize tab manager
-    pane_manager = TabManager()
-    pane_manager.register_tab(
-        "Guardian", tab_index=1, command="python3", args=["-m", "guardian_cli.commands.run_unit_tests"]
-    )
-    pane_manager.register_tab("VM-SSH", tab_index=2, command="guardian", args=["ssh"])
-    pane_manager.register_tab("Integration", tab_index=3, is_main=True)
-
-    # Start control server for tab switching
-    pane_manager.start_control_server()
-
-    # Initialize Progress object with task-based display
-    progress = Progress(
-        TextColumn("[bold cyan]{task.description}"),
-        SpinnerColumn(spinner_name="dots"),
-        TimeElapsedColumn(),
-        expand=False,
-    )
-
-    # Start background renderer
-    renderer_running = True
-    renderer = threading.Thread(target=background_renderer, daemon=True)
-    renderer.start()
-
+    print("=" * 60)
     print("Guardian Integration Tests")
-    print("=" * 40 + "\n")
+    print("=" * 60)
+    print()
 
     config = load_config()
+    metrics = TestMetrics()
 
-    try:
-        # Task 1: Check VM Status
-        task_id = progress.add_task("Check VM Status", total=None)
-        task_ids["vm_check"] = task_id
-        print("Checking guest VM status...")
+    # Setup tabs configuration
+    tabs_config = [
+        {"name": "Guardian", "tab_index": 1, "command": "echo", "args": ["Integration Test Process"], "is_main": True}
+    ]
 
-        # Assume VM is already running for integration tests
-        vm_status = "ready"
-        progress.update(task_id, completed=1, total=1)
-        print("✅ Guest VM ready")
+    # Add VM tabs
+    remote = config["remote"]
+    for i in range(5):
+        vm_ip = TEST_VM_IPS[i]
+        vm_name = f"VM-{i + 1}"
 
-        # Task 2: Sync Code to Guest
-        task_id = progress.add_task("Sync Code to Guest", total=None)
-        task_ids["sync_code"] = task_id
-        print("\nSyncing code to guest VM...")
-        if not sync_to_guest_vm():
-            print("❌ Failed to sync code")
-            return 1
+        # SSH command that tails the attestation service log
+        ssh_cmd_parts = [
+            "ssh",
+            "-i",
+            remote["ssh_key"],
+            "-o",
+            "StrictHostKeyChecking=no",
+            "-o",
+            f"ProxyJump={remote['username']}@{remote['host']}",
+            f"root@{vm_ip}",
+            "tail -f /tmp/attestation-service.log 2>/dev/null || echo 'Log not available yet. Press Ctrl+C and run commands manually.'",
+        ]
 
-        progress.update(task_id, completed=1, total=1)
-        print("✅ Code synced to guest VM")
+        tabs_config.append(
+            {"name": vm_name, "tab_index": i + 2, "command": "sh", "args": ["-c", " ".join(ssh_cmd_parts)]}
+        )
 
-        # Task 3: Run Integration Tests
-        task_id = progress.add_task("Run Integration Tests", total=None)
-        task_ids["pytest"] = task_id
-        print("\nRunning pytest integration tests in guest VM...")
-        print("-" * 40)
+    with guardian_tui("Guardian Integration Tests", tabs_config, metrics) as (pane_manager, progress):
+        sync_and_build_task = progress.add_task("Sync Latest & Build VM Images", total=None)
+        build_vm_image(
+            config,
+            local_path=Path(__file__).parent.parent.parent,
+            remote_path="~/guardian-workspace",
+            build_cmd="nix build .#hydraJobs.test-vm.all -L -o test-vm-result",
+            rsync_includes=["crates/***", "releases/***", "", "Cargo.*", "flake.*"],
+            rsync_excludes=["*"],
+            progress=progress,
+        )
+        progress.update(sync_and_build_task, completed=1)
 
-        test_output = []
-        cmd = 'cd /workspace && python3 -m pytest tests/ -v -k "not test_chaos"'
-        stream = remote_execute(config, cmd, streaming=True, target="localhost")
-        for line in stream:  # type: ignore
-            print(line)
-            test_output.append(line)
 
-        # Parse test results
-        full_output = "\n".join(test_output)
-        if "passed" in full_output or "failed" in full_output:
-            import re
+        async def _launch_vm(vm_index: int):
+            print(f"Launching VM-{vm_index + 1} ({TEST_VM_IPS[vm_index]})...")
+            lauch_vm_task = progress.add_task(f"Launch VM-{vm_index + 1}", total=None)
 
-            passed_match = re.search(r"(\d+) passed", full_output)
-            failed_match = re.search(r"(\d+) failed", full_output)
+            launch_vm(
+                config,
+                name=f"guardian-test-vm-{vm_index}",
+                ip=TEST_VM_IPS[vm_index],
+                mac=TEST_VM_MACS[vm_index],
+                cid=TEST_VM_CIDS[vm_index],
+                disk_path="~/guardian-workspace/releases/test-vm-result/boot.img",
+                bios_path="~/guardian-workspace/releases/test-vm-result/OVMF_DEBUG.fd",
+                tdx=True,
+            )
 
-            if passed_match:
-                tests_passed = int(passed_match.group(1))
-            if failed_match:
-                tests_failed = int(failed_match.group(1))
+        # Launch all 5 vms concurrently
+        asyncio.gather(*[_launch_vm(i) for i in range(5)])
 
-        # Mark task complete
-        progress.update(task_id, completed=1, total=1)
+        # Task 5: Run integration tests
+        task_id = progress.add_task("Run integration tests", total=None)
 
-        # Determine success/failure
-        if "failed" not in full_output.lower() or tests_failed == 0:
+        if run_integration_tests(config, metrics):
             print("\n✅ Integration tests passed")
             exit_code = 0
         else:
             print("\n❌ Integration tests failed")
-            exit_code = 1
+             exit_code = 1
 
-        # Keep running so user can see output
-        print("\nPress Ctrl+2 to switch to VM-SSH, or Ctrl+C to exit")
-        try:
-            while True:
-                time.sleep(1)
-        except KeyboardInterrupt:
-            pass
+        progress.update(task_id, completed=1, total=1)
+
+        # Keep running so user can switch to VM tabs
+        print("\n" + "=" * 60)
+        print("Tests complete. Switch to VM tabs to inspect logs:")
+        print("  Ctrl+2 = VM-1, Ctrl+3 = VM-2, etc.")
+        print("  Press Ctrl+C in VM tab to stop tail and run commands")
+        print("=" * 60)
 
         return exit_code
-
-    except Exception as e:
-        print(f"\n❌ Error: {e}")
-        vm_status = "not-ready"
-
-        print("\nPress Ctrl+C to exit")
-        try:
-            while True:
-                time.sleep(1)
-        except KeyboardInterrupt:
-            pass
-
-        return 1
-    finally:
-        renderer_running = False
 
 
 if __name__ == "__main__":

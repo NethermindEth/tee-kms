@@ -1,7 +1,10 @@
 import click
 import json
 import time
+import subprocess
+from typing import Optional
 from .utils import remote_execute, load_config
+from rich.progress import Progress
 
 
 BRIDGE_NAME = "br0"
@@ -46,80 +49,60 @@ def build_qemu_command(name: str, ip: str, mac: str, cid: int, disk: str, bios: 
     return " \\\n  ".join(parts)
 
 
-def is_vm_running(config, name: str) -> bool:
-    """Check if VM process is running."""
-    result = remote_execute(config, f"pgrep -f '{name}'", streaming=False)
-    return result.returncode == 0  # type: ignore
+def check_vm_status(config, target_ip: Optional[str] = None, name: Optional[str] = None) -> str:
+    """
+    Check VM status. Returns 'running', 'starting', or 'stopped'.
+
+    Args:
+        config: Guardian config
+        target_ip: IP to check SSH connectivity (optional)
+        name: VM process name to check (optional)
+    """
+    from .utils import remote_execute
+
+    # Check if process is running by name
+    if name is not None:
+        try:
+            remote_execute(config, f"pgrep -f '{name}'", streaming=False, raise_on_nonzero=True)
+            # If no exception, process is running
+        except:
+            return "stopped"
+
+    # Check SSH connectivity if target_ip provided
+    if target_ip is not None:
+        # Fast TCP port check using netcat (bypasses SSH handshake overhead)
+        check_cmd = f"nc -z -w1 {target_ip} 22 >/dev/null 2>&1 && echo 'open'"
+        try:
+            result = remote_execute(config, check_cmd, timeout=3, streaming=False)
+            if "open" in result.stdout:  # type: ignore
+                return "running"
+        except:
+            pass
+        return "starting"
+
+    return "running" if name is not None else "stopped"
 
 
-def launch_vm(config, name: str, ip: str, mac: str, cid: int, disk_path: str, bios_path: str, tdx: bool = True):
-    """Launch a VM on remote host."""
-    if is_vm_running(config, name):
-        return
+def wait_for_vm_ready(config, target_ip: str, timeout: int = 60):
+    """Wait for VM to reach 'running' state."""
+    for i in range(timeout // 2):
+        status = check_vm_status(config, target_ip=target_ip)
+        if status == "running":
+            return
 
-    vm_dir = f"/tmp/guardian-vms/{name}"
-    disk_file = f"{vm_dir}/boot.img"
+        if i % 5 == 0:
+            print(f"Waiting for VM... ({i * 2}s)")
+        time.sleep(2)
 
-    setup_cmd = f"mkdir -p {vm_dir} && rm -f {disk_file} && cp {disk_path} {disk_file} && chmod +rw {disk_file}"
-    result = remote_execute(config, setup_cmd, streaming=False)
-    if result.returncode != 0:  # type: ignore
-        raise Exception(f"Disk setup failed: {result.stderr}")  # type: ignore
-
-    qemu_cmd = build_qemu_command(name, ip, mac, cid, disk_file, bios_path, tdx)
-    result = remote_execute(config, qemu_cmd, streaming=False)
-    if result.returncode != 0:  # type: ignore
-        raise Exception(f"QEMU launch failed: {result.stderr or result.stdout}")  # type: ignore
+    raise Exception(f"VM at {target_ip} failed to become ready")
 
 
 def kill_all_vms(config):
     """Kill all Guardian VMs."""
+    from .utils import remote_execute
+
     remote_execute(config, "pkill -f 'guardian-' || true", streaming=False)
     remote_execute(config, "rm -rf /tmp/guardian-vms", streaming=False)
-
-
-def list_running_vms(config):
-    """List running Guardian VMs."""
-    result = remote_execute(config, "pgrep -fa 'guardian-' || true", streaming=False)
-    if result.returncode == 0 and result.stdout:  # type: ignore
-        return [line.strip() for line in result.stdout.strip().split("\n") if line.strip()]  # type: ignore
-    return []
-
-
-def wait_for_ssh(config, target_ip: str, timeout: int = 60) -> bool:
-    """Wait for SSH to be available on VM."""
-    for _ in range(timeout // 2):
-        try:
-            check_cmd = f"timeout 2 ssh -o StrictHostKeyChecking=no -o ConnectTimeout=2 root@{target_ip} 'echo ready' 2>/dev/null"
-            result = remote_execute(config, check_cmd, timeout=5, streaming=False)
-            if result.returncode == 0 and "ready" in result.stdout:  # type: ignore
-                return True
-        except:
-            pass
-        time.sleep(2)
-    return False
-
-
-def is_vm_running_and_ready(config) -> bool:
-    """Check if dev VM is running and SSH ready via bridge network."""
-    result = remote_execute(config, "cd /workspace && echo ready", streaming=False, target="192.168.122.10")
-    return result.returncode == 0 and "ready" in result.stdout  # type: ignore
-
-
-def wait_for_vm_ready(config, timeout=60):
-    """Wait for dev VM SSH to be ready via bridge network."""
-    for i in range(timeout // 2):
-        try:
-            result = remote_execute(config, "echo ready", streaming=False, target="192.168.122.10", timeout=10)
-            if result.returncode == 0 and "ready" in result.stdout:  # type: ignore
-                return
-        except:
-            pass
-
-        if i % 5 == 0:
-            print(f"Waiting... ({i * 2}s)")
-        time.sleep(2)
-
-    raise Exception("VM failed to become ready")
 
 
 def setup_trust_authority_config(config):
@@ -174,57 +157,136 @@ def setup_trust_authority_config(config):
         print(f"Trust Authority setup failed: {e}")
 
 
-def launch_dev_vm(config) -> bool:
-    """Launch the single development VM."""
-    disk_path = "~/nixos-tdx/guest-vm-result/boot.img"
-    bios_path = "~/nixos-tdx/guest-vm-result/OVMF_DEBUG.fd"
+def build_vm_image(
+    config,
+    local_path: str,
+    remote_path: str = "~/nixos-tdx",
+    build_cmd: str = "nix build -f guest-vm.nix -L -o guest-vm-result",
+    rsync_excludes: Optional[list] = None,
+    rsync_includes: Optional[list] = None,
+    progress: Optional[Progress] = None,
+):
+    """
+    Build a VM image with configurable source sync and build command.
 
-    name = "guardian-dev-vm-0"
-    ip = DEV_VM_IP
-    mac = "52:54:00:12:34:0a"
-    cid = 10
+    Args:
+        config: Guardian config
+        local_path: Local directory to sync (default: auto-detect git root)
+        remote_path: Remote destination path
+        build_cmd: Build command to execute in remote_path
+        rsync_excludes: List of patterns to exclude from rsync
+        progress: Optional Rich Progress object for detailed progress tracking
 
-    if is_vm_running(config, name):
-        return False
+    Raises:
+        Exception: If sync or build fails
+    """
 
-    launch_vm(config, name, ip, mac, cid, disk_path, bios_path, tdx=True)
-    return True
+    if rsync_excludes is None:
+        rsync_excludes = ["logs/", "*.qcow2", "result", "*-result"]
+
+    # Progress tracking
+    sync_task = None
+    build_task = None
+
+    if progress:
+        sync_task = progress.add_task("Syncing files to remote", total=100)
+
+    print(f"Syncing {local_path} to {remote_path}...")
+
+    # Build rsync exclude args
+    exclude_args = " ".join([f"--exclude='{pattern}'" for pattern in rsync_excludes])
+    include_args = " ".join([f"--include='{pattern}'" for pattern in rsync_includes]) if rsync_includes else ""
+
+    # Use shared SSH configuration
+    from .utils import _build_rsync_ssh_opts
+
+    ssh_opts = _build_rsync_ssh_opts(config)
+
+    remote_config = config["remote"]
+    rsync_cmd = f"""
+    rsync -azv --delete {exclude_args} {include_args} \
+      -e "ssh {ssh_opts}" \
+      {local_path}/ {remote_config["username"]}@{remote_config["host"]}:{remote_path}/
+    """
+
+    result = subprocess.run(rsync_cmd, shell=True, text=True)
+    if result.returncode != 0:
+        raise Exception("Failed to sync files to remote")
+
+    if progress and sync_task is not None:
+        progress.update(sync_task, completed=100)
+
+    print("✅ Sync complete\n")
+
+    # Build phase
+    if progress:
+        build_task = progress.add_task("Building VM image", total=100)
+        progress.update(build_task, completed=10)
+
+    print("Building VM image (this may take several minutes)...")
+
+    remote_execute(config, f"cd {remote_path} && {build_cmd}", streaming=True, raise_on_nonzero=True)
+
+    if progress and build_task is not None:
+        progress.update(build_task, completed=100)
+
+    print("\n✅ VM image built successfully\n")
 
 
-@click.group()
-def vm():
-    pass
+def launch_vm(
+    config: dict,
+    name: str,
+    mac: str,
+    ip: str,
+    cid: int,
+    bios_path: str,
+    disk_path: str,
+    cleanup_existing: bool = True,
+    progress: Optional[Progress] = None,
+):
+    """Launch a VM with a given name, MAC address, CID, BIOS path, and disk image path."""
 
+    vm_status = check_vm_status(config, target_ip=ip)
 
-@vm.command()
-def launch():
-    """Launch the dev VM"""
-    config = load_config()
+    if vm_status == "running" and cleanup_existing:
+        print(f"VM already running at {ip}... Killing existing VM")
+        remote_execute(config, f"pkill -f 'qemu.*{mac}' || true", streaming=False)
 
-    was_launched = launch_dev_vm(config)
-    if was_launched:
-        print(f"Dev VM launched at {DEV_VM_IP}")
-    else:
-        print("Dev VM already running")
+        while True:
+            qemu_pid = remote_execute(config, f"pgrep -f 'qemu.*{mac}' || true", streaming=False)
+            if qemu_pid.stdout.strip() == "":  # type: ignore
+                print("Existing VM killed")
+                break
+            time.sleep(1)
 
+    elif vm_status == "running" and not cleanup_existing:
+        print(f"VM already running at {ip}...")
+        return
 
-@vm.command()
-def status():
-    """Show VM status"""
-    config = load_config()
+    # Copy boot image to writable location (Nix store paths are read-only)
+    writable_boot_path = f"/tmp/guardian-{name}.img"
+    remote_execute(config, f"rm -f {writable_boot_path}", streaming=False)
 
-    vms = list_running_vms(config)
-    if vms:
-        print("Running VMs:")
-        for vm in vms:
-            print(f"  {vm}")
-    else:
-        print("No VMs running")
+    print("Copying boot image to writable location...")
+    remote_execute(
+        config,
+        f"cp {disk_path} {writable_boot_path} && chmod 644 {writable_boot_path}",
+        streaming=False,
+        raise_on_nonzero=True,
+    )
 
+    qemu_cmd = build_qemu_command(name, ip, mac, cid, writable_boot_path, bios_path, tdx=True)
 
-@vm.command()
-def kill():
-    """Kill all VMs"""
-    config = load_config()
-    kill_all_vms(config)
-    print("All VMs stopped")
+    launch_vm_task = None
+    if progress:
+        launch_vm_task = progress.add_task(f"Launching VM ({name})", total=None)
+        progress.update(launch_vm_task, completed=1)
+
+    remote_execute(config, qemu_cmd, streaming=False, raise_on_nonzero=True)
+
+    vm_status = check_vm_status(config, target_ip=ip)
+    if vm_status == "running":
+        print(f"VM launched at {ip}")
+
+    if progress and launch_vm_task is not None:
+        progress.update(launch_vm_task, completed=100)

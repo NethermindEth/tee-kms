@@ -2,8 +2,6 @@ import click
 import subprocess
 import os
 from pathlib import Path
-from .utils import load_config, sync_to_guest_vm, remote_execute, sync_nixos_to_remote
-from .vm import is_vm_running_and_ready, launch_dev_vm, wait_for_vm_ready, setup_trust_authority_config
 from .utils.pane_manager import TabManager, render_zellij_config
 
 
@@ -55,80 +53,24 @@ def unit(no_tui):
         launch_zellij_ui(tab_name="unit-tests", command="python3", args=["-m", "guardian_cli.commands.run_unit_tests"])
         return
 
-    config = load_config()
+    # Non-interactive mode: run the main() function directly
+    from guardian_cli.commands.run_unit_tests import main as run_unit_tests
 
-    print("Checking guest VM status...")
-    if not is_vm_running_and_ready(config):
-        print("Guest VM not ready, launching...")
-
-        sync_nixos_to_remote(config)
-
-        print("Building guest VM (may take a while)...")
-        build_failed = False
-        stream = remote_execute(
-            config, "cd ~/nixos-tdx && nix build -f guest-vm.nix -L -o guest-vm-result 2>&1", streaming=True
-        )
-        for line in stream:
-            if line and "error:" in line.lower():
-                build_failed = True
-                print(line)
-            elif line and not line.startswith(("copying path", "Warning:")):
-                print(line)
-
-        if build_failed:
-            print("Build failed")
-            raise SystemExit(1)
-
-        print("Guest VM built")
-
-        vm_was_launched = launch_dev_vm(config)
-        print("Waiting for SSH...")
-        wait_for_vm_ready(config, timeout=60)
-        print("Guest VM ready")
-
-        if vm_was_launched:
-            setup_trust_authority_config(config)
-    else:
-        print("Guest VM already running")
-
-    print("\nSyncing code...")
-    if not sync_to_guest_vm():
-        print("Sync failed")
-        raise SystemExit(1)
-
-    print("\nRunning cargo test...\n")
-    stream = remote_execute(config, "cd /workspace && cargo test", streaming=True, target="192.168.122.10")
-    for line in stream:
-        print(line)
-
-    print("\nTests completed")
+    raise SystemExit(run_unit_tests())
 
 
 @test.command()
 @click.option("--no-tui", is_flag=True, help="Run without TUI")
 def integration(no_tui):
-    """Run Python integration tests"""
-    if not no_tui:
+    """Run integration tests with 5-node test cluster"""
+
+    if no_tui is False:
         launch_zellij_ui(
             tab_name="integration-tests", command="python3", args=["-m", "guardian_cli.commands.run_integration_tests"]
         )
         return
 
-    config = load_config()
+    # Non-interactive mode: run the main() function directly
+    from guardian_cli.commands.run_integration_tests import main as run_tests
 
-    print("Syncing code...")
-    if not sync_to_guest_vm():
-        print("Sync failed")
-        raise SystemExit(1)
-
-    print("\nRunning pytest...\n")
-    stream = remote_execute(
-        config,
-        'cd /workspace && python3 -m pytest tests/ -v -k "not test_chaos"',
-        streaming=True,
-        target="192.168.122.10",
-    )
-    for line in stream:
-        print(line)
-
-    print("\nTests completed")
+    raise SystemExit(run_tests())

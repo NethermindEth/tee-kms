@@ -81,7 +81,7 @@ def render_tab_layout(command: str, args: List[str]) -> str:
     tab split_direction="horizontal" {{
         pane size=9 {{
             command "bash"
-            args "-c" "while true; do clear; cat /tmp/guardian_status.txt 2>/dev/null || true; sleep 0.1; done"
+            args "-c" "while true; do tput cup 0 0; cat /tmp/guardian_status.txt 2>/dev/null; sleep 0.1; done"
         }}
         pane focus=true {{
             command "{command}"
@@ -179,7 +179,7 @@ class TabManager:
     tab name="{first_tab_name}" focus=true split_direction="horizontal" {{
         pane size=9 {{
             command "bash"
-            args "-c" "while true; do clear; cat /tmp/guardian_status.txt 2>/dev/null || true; sleep 0.1; done"
+            args "-c" "while true; do tput cup 0 0; cat /tmp/guardian_status.txt 2>/dev/null; sleep 0.1; done"
         }}
         pane focus=true {{
             command "{first_tab["command"]}"
