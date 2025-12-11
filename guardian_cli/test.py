@@ -1,8 +1,12 @@
 import click
 import subprocess
+import sys
+import socket
 import os
 from pathlib import Path
 from .utils.pane_manager import TabManager, render_zellij_config
+
+SOCKET_PATH = "/tmp/guardian_control.sock"
 
 
 @click.group()
@@ -19,6 +23,19 @@ def launch_zellij_ui(tab_name: str, command: str, args: list):
         command: Command to run (e.g. "python3")
         args: Command arguments (e.g. ["-m", "guardian_cli.commands.run_unit_tests"])
     """
+
+    # Check if the communication socket is active
+    if os.path.exists(SOCKET_PATH):
+        try:
+            test_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            test_sock.settimeout(0.5)
+            test_sock.connect(SOCKET_PATH)
+            test_sock.close()
+            print("Another Guardian Test Session is active. Please wait for it to complete.")
+            return
+        except (socket.error, socket.timeout, FileNotFoundError):
+            pass  # Socket exists but not active, safe to proceed
+
     # Clean up old status file
     Path("/tmp/guardian_status.txt").unlink(missing_ok=True)
 
@@ -63,7 +80,6 @@ def unit(no_tui):
 @click.option("--no-tui", is_flag=True, help="Run without TUI")
 def integration(no_tui):
     """Run integration tests with 5-node test cluster"""
-
     if no_tui is False:
         launch_zellij_ui(
             tab_name="integration-tests", command="python3", args=["-m", "guardian_cli.commands.run_integration_tests"]
