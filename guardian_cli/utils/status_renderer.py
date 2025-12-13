@@ -2,17 +2,25 @@
 Shared status rendering for Guardian CLI.
 Renders Rich Panel to string for file-based display.
 Includes progress utilities and background rendering.
+
+IMPORTANT: This module uses completely isolated Console instances that write
+to StringIO buffers, NOT to stdout/stderr. This prevents any interference
+with subprocess streams (like cargo test output) and the shared console used
+elsewhere in the application.
 """
 
 import time
 import threading
-from contextlib import contextmanager
-from pathlib import Path
+import atexit
+import io
 from rich.console import Console
 from rich.layout import Layout
 from rich.text import Text
 from rich.panel import Panel
 from rich.progress import Progress, TimeElapsedColumn, Task, SpinnerColumn, BarColumn, TextColumn
+
+
+from .tab_manager import TabManager
 
 
 class ScrollingProgress(Progress):
@@ -73,13 +81,13 @@ class ConciseTimeElapsedColumn(TimeElapsedColumn):
         return text
 
 
-def render_status_panel(title, panes, active_idx, metrics_content, progress_obj):
+def render_status_panel(title, tabs, active_idx, metrics_content, progress_obj):
     """
     Render status panel to ANSI string.
 
     Args:
         title: Panel title (e.g. "Guardian Unit Tests")
-        panes: List of pane dicts with name, spawned (from PaneManager)
+        tabs: List of tabs dicts with name, spawned (from PaneManager)
         active_idx: Index of active pane
         metrics_content: List of strings (with markup) or single Rich renderable for left area
         progress_obj: Rich Progress object (persistent, stateful)
@@ -87,8 +95,19 @@ def render_status_panel(title, panes, active_idx, metrics_content, progress_obj)
     Returns:
         ANSI-formatted string ready to write to file
     """
-    # Force exact dimensions: auto-width, 6 lines content (6 + 2 border = 8 total)
-    console = Console(force_terminal=True, width=None, height=6, legacy_windows=False)
+    # Create completely isolated console for rendering (never touches stdout/stderr)
+    # This console is ONLY used for capturing rendered output to string
+    import io
+
+    isolated_buffer = io.StringIO()
+    console = Console(
+        file=isolated_buffer,
+        force_terminal=True,
+        width=None,
+        height=6,
+        legacy_windows=False,
+        force_interactive=False,
+    )
 
     # Create main layout: top row split left/right, bottom row split left/right
     layout = Layout()
@@ -110,16 +129,16 @@ def render_status_panel(title, panes, active_idx, metrics_content, progress_obj)
     layout["bottom"].split_row(Layout(name="tabs", ratio=2), Layout(name="help", ratio=1))
 
     # LEFT BOTTOM: Pane bar
-    pane_parts = []
-    for i, pane in enumerate(panes):
-        pane_name = pane.get("name", f"Pane {i + 1}")
-        status_indicator = "●" if pane.get("spawned", False) else "○"
+    tab_parts = []
+    for i, tab in enumerate(tabs):
+        pane_name = tab.get("name", f"Pane {i + 1}")
+        status_indicator = "●" if tab.get("spawned", False) else "○"
         if i == active_idx:
-            pane_parts.append(f"[bold cyan]{status_indicator} {pane_name} ({i + 1})[/bold cyan]")
+            tab_parts.append(f"[bold cyan]{status_indicator} {pane_name} ({i + 1})[/bold cyan]")
         else:
-            pane_parts.append(f"[dim]{status_indicator} {pane_name} ({i + 1})[/dim]")
+            tab_parts.append(f"[dim]{status_indicator} {pane_name} ({i + 1})[/dim]")
 
-    layout["bottom"]["tabs"].update(Text.from_markup(" | ".join(pane_parts)))
+    layout["bottom"]["tabs"].update(Text.from_markup(" | ".join(tab_parts)))
 
     # RIGHT BOTTOM: Help text
     layout["bottom"]["help"].update(Text("Ctrl+Q: Exit | Ctrl+1,2,3: Switch Tab | Ctrl+S: Scroll", style="dim"))
@@ -129,27 +148,27 @@ def render_status_panel(title, panes, active_idx, metrics_content, progress_obj)
         layout, title=f"[bold cyan]{title}[/bold cyan]", title_align="left", border_style="cyan", padding=(0, 1)
     )
 
-    # Render to string
-    with console.capture() as capture:
-        console.print(panel)
+    # Render to isolated buffer (never touches stdout)
+    console.print(panel)
 
-    return capture.get().rstrip("\n")
+    # Get rendered output from isolated buffer
+    output = isolated_buffer.getvalue().rstrip("\n")
+    return output
 
 
 def start_background_renderer(
     title,
-    pane_manager,
-    progress_obj,
+    tab_manager,
     metrics_callback,
     output_file="/tmp/guardian_status.txt",
     interval=0.1,
-):
+) -> Progress:
     """
     Start a background thread that continuously renders status to file.
 
     Args:
         title: Panel title (e.g. "Guardian Unit Tests")
-        pane_manager: PaneManager instance for tab management
+        tab_manager: TabManager instance for tab management
         progress_obj: Rich Progress object to display
         metrics_callback: Callable that returns list of metric strings
         output_file: Path to write rendered status
@@ -160,27 +179,46 @@ def start_background_renderer(
     """
     renderer_running = {"value": True}
 
+    progress_buffer = io.StringIO()
+    isolated_progress_console = Console(
+        file=progress_buffer,
+        force_terminal=True,
+        force_interactive=False,
+        legacy_windows=False,
+    )
+
+    # Initialize Progress object with isolated console and scrolling (max 5 visible tasks)
+    progress = ScrollingProgress(
+        TextColumn("[progress.description]{task.description}"),
+        BarColumn(bar_width=None),
+        SpinnerColumn(spinner_name="dots"),
+        ConciseTimeElapsedColumn(),
+        console=isolated_progress_console,
+        expand=True,
+        max_visible=5,
+    )
+
     def background_renderer():
         """Background thread that renders status to file."""
         while renderer_running["value"]:
             try:
-                if pane_manager is None:
+                if tab_manager is None:
                     time.sleep(interval)
                     continue
 
                 # Get tabs and active index from pane manager
-                tabs = pane_manager.get_tabs_for_display()
-                active_idx = pane_manager.get_active_tab_index()
+                tabs = tab_manager.get_tabs_for_display()
+                active_idx = tab_manager.get_active_tab_index()
 
                 # Get metrics content from callback
                 metrics_content = metrics_callback()
 
                 output = render_status_panel(
                     title=title,
-                    panes=tabs,
+                    tabs=tabs,
                     active_idx=active_idx,
                     metrics_content=metrics_content,
-                    progress_obj=progress_obj,
+                    progress_obj=progress,
                 )
 
                 with open(output_file, "w") as f:
@@ -198,81 +236,6 @@ def start_background_renderer(
     def stop_renderer():
         renderer_running["value"] = False
 
-    return stop_renderer, renderer
+    atexit.register(stop_renderer)
 
-
-@contextmanager
-def guardian_tui(title, tabs_config, metrics):
-    """
-    Context manager for Guardian TUI setup and teardown.
-    Handles all tab management, progress rendering, and cleanup automatically.
-
-    Args:
-        title: Panel title (e.g. "Guardian Unit Tests")
-        tabs_config: List of tab dicts with {name, tab_index, command, args, is_main}
-        metrics: TestMetrics instance with to_metrics_list() method
-
-    Yields:
-        Tuple of (pane_manager, progress) for use in test commands
-
-    Example:
-        metrics = TestMetrics()
-        with guardian_tui("Unit Tests", tabs, metrics) as (mgr, prog):
-            task = prog.add_task("Running tests", total=100)
-            # ... run tests ...
-            prog.update(task, completed=100)
-    """
-    from .pane_manager import TabManager
-
-    # Cleanup old state files
-    for f in ["/tmp/guardian_status.txt", "/tmp/guardian_panes.json", "/tmp/guardian_state.json"]:
-        try:
-            Path(f).unlink(missing_ok=True)
-        except Exception:
-            pass
-
-    # Initialize tab manager
-    pane_manager = TabManager()
-    for tab in tabs_config:
-        pane_manager.register_tab(
-            name=tab["name"],
-            tab_index=tab["tab_index"],
-            command=tab.get("command"),
-            args=tab.get("args", []),
-            is_main=tab.get("is_main", False),
-        )
-
-    # Start control server for tab switching
-    pane_manager.start_control_server()
-
-    # Initialize Progress object with scrolling (max 5 visible tasks)
-    progress = ScrollingProgress(
-        TextColumn("[progress.description]{task.description}"),
-        BarColumn(bar_width=None),
-        SpinnerColumn(spinner_name="dots"),
-        ConciseTimeElapsedColumn(),
-        expand=True,
-        max_visible=5,
-    )
-
-    # Start background renderer
-    stop_renderer, _ = start_background_renderer(
-        title=title,
-        pane_manager=pane_manager,
-        progress_obj=progress,
-        metrics_callback=metrics.to_metrics_list,
-    )
-
-    try:
-        yield pane_manager, progress
-
-        # Keep running so user can switch tabs
-        print("\nPress Ctrl+C to exit")
-        try:
-            while True:
-                time.sleep(1)
-        except KeyboardInterrupt:
-            pass
-    finally:
-        if stop_renderer:
-            stop_renderer()
+    return progress

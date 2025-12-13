@@ -171,6 +171,7 @@
     rustc
     cargo
     gcc
+    docker-compose
   ];
 
   # uv needs basic libs to run downloaded python executables (.venv/bin/python)
@@ -202,7 +203,7 @@
   config.networking = {
     useNetworkd = true;
     enableIPv6 = false;
-    firewall.enable = false;
+    firewall.enable = true;
   };
 
   # Bridge device definition for TDX guest VMs
@@ -233,21 +234,22 @@
     "net.ipv6.conf.all.disable_ipv6" = 1;
     "net.ipv6.conf.default.disable_ipv6" = 1;
     "net.ipv6.conf.lo.disable_ipv6" = 1;
-
-    # Enable IP forwarding for bridge VMs
-    "net.ipv4.ip_forward" = 1;
   };
 
   config.services.openssh.settings.AllowTcpForwarding = true;
 
-  config.services.dnsmasq = {  # DHCP server for guest VMs on br0 bridge
+  config.services.dnsmasq = {  # DHCP and DNS server for guest VMs on br0 bridge
     enable = true;
     settings = {
       interface = "br0";  # Listen only on br0 bridge interface
       bind-interfaces = true;
 
-      # DHCP range for dynamic leases (if needed)
-      dhcp-range = "192.168.122.50,192.168.122.99,12h";
+      # Domain configuration
+      domain = "guardian.local";
+      expand-hosts = true;  # Auto-append .guardian.local to short names
+      local = "/guardian.local/";  # Never forward queries for this domain
+
+      dhcp-range = "192.168.122.128,192.168.122.254,infinite";  # Dynamic DHCP Range
 
       dhcp-host = [  # Static DHCP leases
         # Dev VM - for unit tests
@@ -264,13 +266,26 @@
       # DHCP options
       dhcp-option = [
         "option:router,192.168.122.1"           # Gateway
-        "option:dns-server,8.8.8.8,1.1.1.1"     # DNS servers
+        "option:dns-server,192.168.122.1"       # DNS server (host dnsmasq)
       ];
 
-      # Local domain
-      domain = "guardian.local";
+      # Forward *.guardian.local queries to DNS proxy container
+      # DNS proxy watches Docker and returns current container IPs
+      server = [
+        "/guardian.local/127.0.0.1#5454"
+        "8.8.8.8"
+        "1.1.1.1"
+      ];
 
-      # Enable DHCP logging for debugging
+      # DNS caching
+      cache-size = 1000;
+      no-negcache = true;  # Don't cache NXDOMAIN responses
+
+      # Security options
+      bogus-priv = true;  # Don't forward private IPs upstream
+      stop-dns-rebind = true;  # Reject upstream responses with private IPs
+      localise-queries = true;  # Return IP based on source interface
+
       log-dhcp = true;
       log-queries = true;
     };
@@ -282,6 +297,61 @@
   };
 
   config.networking.firewall.trustedInterfaces = [ "br0" ];
+
+  # QEMU bridge helper configuration
+  config.environment.etc."qemu/bridge.conf" = {
+    text = ''
+      allow br0
+    '';
+    mode = "0644";
+  };
+
+  config.virtualisation.docker = {
+    enable = true;
+    daemon.settings.features.buildkit = true;
+    enableOnBoot = true;
+    autoPrune = {
+      enable = true;
+      dates = "weekly";
+      flags = [ "--all" ];
+    };
+  };
+
+  # DNS proxy container for Docker service discovery
+  config.virtualisation.oci-containers = {
+    backend = "docker";
+    containers.dns-proxy = {
+      image = "defreitas/dns-proxy-server:latest";
+      ports = [ "127.0.0.1:5454:53/udp" "127.0.0.1:5454:53/tcp" ];
+      extraOptions = [ "--cap-add=NET_ADMIN" ];
+      volumes = [ "/var/run/docker.sock:/var/run/docker.sock:ro" ];
+      networks = [ "guardian" ];
+      autoStart = true;
+    };
+  };
+
+  # Create guardian Docker network with explicit subnet
+  config.systemd.services.init-guardian-network = {
+    description = "Create guardian Docker network";
+    after = [ "docker.service" ];
+    wantedBy = [ "docker-dns-proxy.service" ];
+    serviceConfig.Type = "oneshot";
+    script = ''
+      ${pkgs.docker}/bin/docker network inspect guardian >/dev/null 2>&1 || \
+      ${pkgs.docker}/bin/docker network create --driver bridge --subnet 172.20.0.0/24 guardian
+    '';
+  };
+
+  # Firewall rules for VM <-> guardian network communication
+  config.networking.firewall.extraCommands = ''
+    # Allow forwarding for VM bridge network
+    iptables -A FORWARD -i br0 -j ACCEPT        # From VMs
+    iptables -A FORWARD -o br0 -j ACCEPT        # To VMs
+
+    # Allow VM <-> Docker guardian network traffic
+    iptables -A FORWARD -s 172.20.0.0/24 -d 192.168.122.0/24 -j ACCEPT
+    iptables -A FORWARD -s 192.168.122.0/24 -d 172.20.0.0/24 -j ACCEPT
+  '';
 
   # TDX attestation with QGS + MPA registration + PCCS
   config.services.tdx-host-attestation = {

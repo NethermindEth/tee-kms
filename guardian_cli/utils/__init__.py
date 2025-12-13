@@ -7,6 +7,17 @@ import time
 import yaml
 from pathlib import Path
 from dataclasses import dataclass
+from rich.console import Console
+
+# Setup Guardian logging (must be called before creating loggers)
+from .logging_handler import setup_guardian_logging
+
+setup_guardian_logging()
+
+# Shared thread-safe console for all Guardian CLI output
+# NOTE: Prefer using logging.getLogger("guardian.X") over console for output
+# console is kept for backwards compatibility and isolated status rendering
+console = Console(log_time=False, log_path=False)
 
 # Constants
 CONFIG_PATH = Path.home() / ".guardian" / "config.yaml"
@@ -47,25 +58,22 @@ def _get_git_root() -> str:
     ).stdout.strip()
 
 
-def _build_ssh_cmd(config: dict, target: str | None = None, tty: bool = False) -> list:
+def _build_ssh_cmd(config: dict, target: str | None = None, tty: bool = False, interactive: bool = False) -> list:
     """Build SSH command with common options.
 
     Args:
         config: Guardian config dict
         target: Optional target IP (uses ProxyJump if provided)
-        tty: If True, allocate PTY for interactive/colored output
+        tty: If True, allocate PTY for interactive sessions (changes local terminal mode)
+        interactive: If True, this is an interactive session (implies tty=True)
     """
     remote = config["remote"]
     cmd = ["ssh", "-i", remote["ssh_key"]] + SSH_OPTIONS
 
-    if tty:
-        if sys.stdout.isatty():
-            # Real terminal: use colors and pass terminal dimensions for progress bars
-            cols, lines = shutil.get_terminal_size(fallback=(120, 24))
-            cmd.extend(["-tt", "-o", f"SetEnv=TERM=xterm-256color COLUMNS={cols} LINES={lines}"])
-        else:
-            # CI/piped: use dumb terminal to disable progress bars gracefully
-            cmd.extend(["-tt", "-o", "SetEnv=TERM=dumb"])
+    if interactive or tty:
+        # Interactive session: allocate PTY (puts local terminal in raw mode)
+        # Only use for truly interactive sessions like `guardian ssh`
+        cmd.extend(["-t"])
     else:
         cmd.extend(["-o", "BatchMode=yes"])
 
@@ -95,33 +103,57 @@ def remote_execute(
     streaming: bool = True,
     timeout: int = 300,
     target: str | None = None,
-    raise_on_nonzero: bool = False,
+    raise_on_nonzero: bool = True,
+    allocate_tty: bool = False,
+    script_mode: bool = False,
 ) -> SSHResult | int:
     """Execute command via SSH.
 
     Args:
         config: Guardian config dict
-        command: Shell command to execute
-        streaming: If True, stream to terminal (colors work). If False, capture output.
+        command: Shell command to execute (or multi-line script if script_mode=True)
+        streaming: If True, stream to terminal. If False, capture output.
         timeout: Command timeout in seconds
         target: Optional target IP (uses ProxyJump to reach VM)
         raise_on_nonzero: If True, raise on non-zero exit code
+        allocate_tty: If True, allocate PTY for interactive sessions
+        script_mode: If True, pipe command as script via stdin (preserves newlines)
 
     Returns:
         int (exit code) if streaming=True, SSHResult if streaming=False
+
+    Note:
+        For colored output without PTY, use FORCE_COLOR=1 or --color=always
+        in the command itself. PTY allocation (-t) is only used for interactive
+        sessions as it puts the local terminal in raw mode.
+
+        Use script_mode=True for multi-line bash scripts to preserve newlines.
     """
     start = time.time()
-    ssh_cmd = _build_ssh_cmd(config, target, tty=streaming)
-    ssh_cmd.append(command)
+    ssh_cmd = _build_ssh_cmd(config, target, tty=allocate_tty, interactive=allocate_tty)
+
+    if script_mode:
+        # Pipe multi-line script via stdin to preserve newlines
+        ssh_cmd.extend(["bash", "-s"])
+    else:
+        # Append command as argument (traditional mode)
+        ssh_cmd.append(command)
 
     if streaming:
-        # Stream directly to terminal - colors and PTY work automatically
-        result = subprocess.run(ssh_cmd, timeout=timeout)
+        # Stream directly to terminal without PTY
+        # Remote commands should use --color=always or FORCE_COLOR=1 for colors
+        if script_mode:
+            result = subprocess.run(ssh_cmd, input=command, text=True, timeout=timeout)
+        else:
+            result = subprocess.run(ssh_cmd, timeout=timeout)
         if raise_on_nonzero and result.returncode != 0:
             raise RuntimeError(f"Command failed with exit code {result.returncode}")
         return result.returncode
     else:
-        result = subprocess.run(ssh_cmd, capture_output=True, text=True, timeout=timeout)
+        if script_mode:
+            result = subprocess.run(ssh_cmd, input=command, capture_output=True, text=True, timeout=timeout)
+        else:
+            result = subprocess.run(ssh_cmd, capture_output=True, text=True, timeout=timeout)
         ssh_result = SSHResult(
             returncode=result.returncode,
             stdout=result.stdout,
@@ -131,6 +163,31 @@ def remote_execute(
         if raise_on_nonzero and ssh_result.returncode != 0:
             raise RuntimeError(f"Command failed: {ssh_result.stderr or ssh_result.stdout}")
         return ssh_result
+
+
+def build_shell_wrapper(initial_command: str, working_dir: str | None = None) -> str:
+    """Build bash wrapper that runs initial command then drops to shell.
+
+    Args:
+        initial_command: Command to run initially
+        working_dir: Optional working directory
+
+    Returns:
+        Bash command string that runs command then exec's shell
+    """
+    cd_part = f"cd {working_dir} && " if working_dir else ""
+    escaped_cmd = initial_command.replace("'", "'\"'\"'")
+
+    return f"""bash -c '
+echo "──────────────────────────────────────────"
+echo "Running: {escaped_cmd}"
+echo "Press Ctrl+C to stop and return to shell"
+echo "──────────────────────────────────────────"
+{cd_part}{initial_command}
+echo ""
+echo "Command exited. Dropping to shell..."
+exec bash
+'"""
 
 
 def sync_to_guest_vm(config: dict | None = None) -> bool:

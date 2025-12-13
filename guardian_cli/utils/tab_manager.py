@@ -31,13 +31,13 @@ def render_zellij_config() -> str:
 
 keybinds {
     normal {
-        bind "Ctrl 1" { 
+        bind "Ctrl 1" {
             Run "python3" "-m" "guardian_cli.commands.switch_tab" "1" { close_on_exit true; }
         }
-        bind "Ctrl 2" { 
+        bind "Ctrl 2" {
             Run "python3" "-m" "guardian_cli.commands.switch_tab" "2" { close_on_exit true; }
         }
-        bind "Ctrl 3" { 
+        bind "Ctrl 3" {
             Run "python3" "-m" "guardian_cli.commands.switch_tab" "3" { close_on_exit true; }
         }
         bind "Ctrl Left" { GoToPreviousTab; }
@@ -117,20 +117,20 @@ class TabManager:
         self.running = False
         self.socket_server = None
 
-    def register_tab(self, name, tab_index, command=None, args=None, is_main=False):
+    def register_tab(self, name, command=None, args=None, is_main=False):
         """
         Register a Zellij tab.
 
         Args:
             name: Display name (e.g. "Guardian", "VM-SSH")
-            tab_index: Tab number (1-indexed, for Zellij GoToTab)
             command: Command to run in tab (e.g. "guardian", "python3")
             args: List of command arguments (e.g. ["ssh"] or ["-m", "guardian_cli.commands.run_integration_tests"])
             is_main: Whether this is the main tab (already exists)
         """
+
         tab = {
             "name": name,
-            "tab_index": tab_index,
+            "tab_index": len(self.tabs) + 1,
             "command": command,
             "args": args or [],
             "spawned": is_main,  # Main tab already exists
@@ -138,7 +138,7 @@ class TabManager:
         }
         self.tabs.append(tab)
         if is_main:
-            self.active_idx = tab_index - 1  # Convert to 0-indexed
+            self.active_idx = 0
 
     def render_initial_layout(self, first_tab_name: str) -> str:
         """
@@ -189,16 +189,20 @@ class TabManager:
 }}'''
         return layout
 
-    def spawn_tab(self, tab_index):
+    def spawn_tab(self, tab_index, focus=True):
         """
         Spawn a Zellij tab dynamically without layout files.
 
         Args:
             tab_index: Tab number (1-indexed)
+            focus: If False, switch back to current tab after spawning (default: True)
 
         Returns:
             bool: True if spawned successfully, False otherwise
         """
+        # Save current tab before spawning (1-indexed)
+        current_tab_index = self.active_idx + 1
+
         # Find tab by index
         tab = None
         for t in self.tabs:
@@ -238,7 +242,19 @@ class TabManager:
 
             if process.returncode == 0:
                 tab["spawned"] = True
-                print(f"✅ Tab {tab_index} ({tab['name']}) spawned")
+
+                # If focus=False, switch back to original tab
+                if not focus:
+                    subprocess.run(
+                        ["zellij", "action", "go-to-tab", str(current_tab_index)],
+                        capture_output=True,
+                    )
+                    print(f"✅ Tab {tab_index} ({tab['name']}) spawned in background")
+                else:
+                    # Update active index since we're now on the new tab
+                    self.active_idx = tab_index - 1
+                    print(f"✅ Tab {tab_index} ({tab['name']}) spawned")
+
                 return True
             else:
                 print(f"Failed to spawn tab {tab_index}: {stderr}")

@@ -47,6 +47,7 @@ hex = "0.4"
 # Local dependencies
 attestation = { path = "../attestation" }
 verification = { path = "../verification" }
+common = { path = "../common" }
 
 [dev-dependencies]
 # Testing framework

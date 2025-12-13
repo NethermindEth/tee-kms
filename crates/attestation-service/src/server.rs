@@ -25,9 +25,15 @@ pub struct ServerConfig {
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
-            bind_address: "0.0.0.0:8443".parse().unwrap(),
-            request_timeout_seconds: 30,
-            max_request_size: 1024 * 1024, // 1MB
+            bind_address: format!(
+                "{}:{}",
+                common::ATTESTATION_SERVICE_BIND_ADDR,
+                common::ATTESTATION_SERVICE_PORT
+            )
+            .parse()
+            .unwrap(),
+            request_timeout_seconds: common::ATTESTATION_SERVICE_REQUEST_TIMEOUT_SECS,
+            max_request_size: common::ATTESTATION_SERVICE_MAX_REQUEST_SIZE,
         }
     }
 }

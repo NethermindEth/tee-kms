@@ -115,13 +115,10 @@ let
           system("/usr/bin/ssh-keygen -t ed25519 -f /etc/ssh/ssh_host_ed25519_key -N \"\" >/dev/null 2>&1");
           system("/usr/bin/sshd -f /etc/ssh/sshd_config");
 
-          printf("Network...\n");
+          printf("Network (DHCP)...\n");
           system("ip link set lo up");
-          if (system("test -e /sys/class/net/eth0") == 0) {
-              system("ip link set eth0 up");
-              system("ip addr add 10.0.2.15/24 dev eth0 2>/dev/null");
-              system("ip route add default via 10.0.2.2 2>/dev/null");
-          }
+          system("ip link set eth0 up");
+          system("udhcpc -i eth0 -f -q");
 
           printf("Dropping to shell...\n");
           execl("/bin/busybox", "sh", NULL);

@@ -11,16 +11,29 @@ from pathlib import Path
 parent_dir = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(parent_dir))
 
+import time
+import logging
+import atexit
+
 from guardian_cli.utils import load_config, sync_to_guest_vm, remote_execute
-from guardian_cli.vm import check_vm_status, build_vm_image, launch_vm, wait_for_vm_ready
-from guardian_cli.utils.status_renderer import guardian_tui
+from guardian_cli.utils.vm import build_vm_image, launch_vm, setup_trust_authority_config
+from guardian_cli.tui import startup_tui, wait_for_user_exit
+from guardian_cli.utils.vm_monitor import VMMonitor, VMStatus, VMState
+from rich.progress import Progress
+
+logger = logging.getLogger("guardian.unit_tests")
+
+UNIT_TESTS_TAB_CONF = [
+    {"name": "Guardian", "is_main": True},
+    {"name": "VM-SSH", "command": "guardian", "args": ["ssh"]},
+]
 
 
 class TestMetrics:
-    """Metrics tracking for unit tests."""
+    """Metrics tracking for unit tests with VM monitor."""
 
-    def __init__(self):
-        self.vm_status = "unknown"
+    def __init__(self, monitor: VMMonitor | None):
+        self.monitor = monitor
         self.tests_passed = 0
         self.tests_failed = 0
 
@@ -28,14 +41,23 @@ class TestMetrics:
         """Convert state to metrics display format."""
         metrics = []
 
-        if self.vm_status == "launching":
-            metrics.append("[yellow]◐ VM Launching[/yellow]")
-        elif self.vm_status == "ready":
-            metrics.append("[green]● VM Ready[/green]")
-        elif self.vm_status == "not-ready":
-            metrics.append("[red]✗ VM Not Ready[/red]")
-        else:
-            metrics.append("[dim]○ VM Status Unknown[/dim]")
+        # Get VM state from monitor (skip if no monitor)
+        if self.monitor and self.monitor.vms:
+            vm = self.monitor.vms[0]
+
+            # Status with process info
+            if vm.status == VMStatus.BOOTING:
+                ssh_status = "SSH pending" if vm.ssh_port else "N/A"
+                metrics.append(f"[yellow]◐ VM Booting[/yellow] ({ssh_status})")
+            elif vm.status == VMStatus.READY:
+                pid_info = f"PID: {vm.qemu_pid}" if vm.qemu_pid else "?"
+                metrics.append(f"[green]● VM Ready[/green] ({pid_info}, SSH ✓)")
+            elif vm.status == VMStatus.STOPPED:
+                metrics.append("[dim]○ VM Stopped[/dim]")
+            elif vm.status == VMStatus.FAILED:
+                metrics.append(f"[red]✗ VM Failed[/red]: {vm.error_message or 'unknown'}")
+            else:
+                metrics.append(f"[dim]○ VM {vm.status.value}[/dim]")
 
         if self.tests_passed > 0 or self.tests_failed > 0:
             metrics.append(f"[green]✓ {self.tests_passed}[/green] [red]✗ {self.tests_failed}[/red] tests")
@@ -43,91 +65,116 @@ class TestMetrics:
         return metrics
 
 
-def main():
-    """Main entry point for unit tests command."""
-    print("\nGuardian Unit Tests")
-    print("=" * 40)
+def main(launch_tui=True):
+    """Main entry point for unit tests command.
+
+    Args:
+        launch_tui: If True, launch TUI with status renderer and tab manager
+    """
+    logger.info("\nGuardian Unit Tests")
+    logger.info("=" * 40)
 
     config = load_config()
-    metrics = TestMetrics()
 
-    # Setup tabs configuration
-    tabs_config = [
-        {"name": "Guardian", "tab_index": 1, "is_main": True},
-        {"name": "VM-SSH", "tab_index": 2, "command": "guardian", "args": ["ssh"]},
-    ]
+    # Create dev VM state for monitoring
+    dev_vm = VMState(
+        vm_id="Guest-VM",
+        ip="192.168.122.10",
+        process_pattern="guardian-dev-vm-0",
+        ssh_port=22,
+        health_url=None,
+    )
+    monitor = VMMonitor(config, [dev_vm], check_interval=2.0)
+    monitor.start()
 
-    with guardian_tui("Guardian Unit Tests", tabs_config, metrics) as (pane_manager, progress):
-        print("\n🔍 Checking guest VM status...")
-        vm_status = check_vm_status(config, target_ip="192.168.122.10")
+    if launch_tui:
+        _, progress = startup_tui("Guardian Unit Tests", UNIT_TESTS_TAB_CONF, TestMetrics(monitor))
+    else:
+        progress = Progress(disable=True)
 
-        if vm_status != "running":
-            print("🚀 Guest VM not ready, Syncing VM Config & Building Image...")
-            metrics.vm_status = "launching"
+    logger.info("\n🔍 Checking guest VM status...")
+    # Wait briefly for initial check
+    time.sleep(1)
 
-            build_vm_image(
-                config,
-                local_path=str(Path(__file__).parent.parent.parent / "nixos-tdx"),
-                remote_path="~/nixos-tdx",
-                build_cmd="nix build -f guest-vm.nix -L -o guest-vm-result 2>&1",
-                rsync_excludes=["logs/", "*.qcow2", "*result*"],
-                progress=progress,
-            )
+    if dev_vm.status in (VMStatus.STOPPED, VMStatus.UNKNOWN):
+        logger.info("🚀 Guest VM not ready, Syncing VM Config & Building Image...")
 
-            print("Guest VM Built, launching...")
-            vm_launch_task = progress.add_task("Launching Guest VM", total=100, completed=0)
-            launch_vm(
-                config,
-                name="guardian-dev-vm-0",
-                ip="192.168.122.10",
-                mac="52:54:00:12:34:0a",
-                cid=10,
-                bios_path="~/nixos-tdx/guest-vm-result/OVMF_DEBUG.fd",
-                disk_path="~/nixos-tdx/guest-vm-result/boot.img",
-            )
-            wait_for_vm_ready(config, target_ip="192.168.122.10", timeout=120)
-            progress.update(vm_launch_task, completed=100)
-            metrics.vm_status = "ready"
-
-        else:
-            print("✅ Guest VM already running")
-            metrics.vm_status = "ready"
-
-        print("Syncing Cargo Files to Guest VM...")
-        cargo_sync_task = progress.add_task("Syncing Cargo Files", total=100, completed=0)
-        sync_to_guest_vm()
-        progress.update(cargo_sync_task, completed=100)
-
-        # Check if direnv is allowed, cache exists, and flake files haven't changed
-        cache_check = remote_execute(
+        build_vm_image(
             config,
-            "cd /workspace && "
-            'direnv status 2>&1 | grep -q "Found RC allowed 0" && '
-            "CACHE=$(ls -t .direnv/flake-profile-*.rc 2>/dev/null | head -1) && "
-            '[ -n "$CACHE" ] && '
-            '[ ! flake.nix -nt "$CACHE" ] && '
-            '[ ! flake.lock -nt "$CACHE" ] && '
-            "echo ready || echo needs-setup",
-            streaming=False,
-            target="192.168.122.10",
+            local_path=str(Path(__file__).parent.parent.parent / "nixos-tdx"),
+            remote_path="~/nixos-tdx",
+            build_cmd="nix build -f guest-vm.nix -L -o guest-vm-result 2>&1",
+            rsync_excludes=["logs/", "*.qcow2", "*result*"],
+            progress=progress,
         )
-        needs_setup = getattr(cache_check, "stdout", "").strip() != "ready"
 
-        if needs_setup:
-            print("\n🔄 Building dev environment...")
-            dev_env_task = progress.add_task("Building Dev Environment", total=100, completed=0)
-            remote_execute(config, "cd /workspace && direnv allow && direnv exec . true", target="192.168.122.10")
-            progress.update(dev_env_task, completed=100)
-            print("✅ Dev environment ready\n")
+        logger.info("Guest VM Built, launching...")
+        vm_launch_task = progress.add_task("Launching Guest VM", total=100, completed=0)
 
-        print("🧪 Running cargo test in guest VM...")
-        test_task = progress.add_task("Running Tests", total=100, completed=0)
-        remote_execute(
+        launch_vm(
             config,
-            'cd /workspace && source "$(ls -t .direnv/flake-profile-*.rc | head -1)" >/dev/null 2>&1 && cargo test',
-            target="192.168.122.10",
+            name="guardian-dev-vm-0",
+            mac="52:54:00:12:34:0a",
+            ip="192.168.122.10",
+            cid=10,
+            bios_path="~/nixos-tdx/guest-vm-result/OVMF_DEBUG.fd",
+            disk_path="~/nixos-tdx/guest-vm-result/boot.img",
         )
-        progress.update(test_task, completed=100)
+
+        logger.info("⏳ Waiting for guest VM to be ready...")
+        monitor.wait_for_status(dev_vm, VMStatus.READY, timeout=120)
+        progress.update(vm_launch_task, completed=100)
+
+        # Setup Trust Authority if configured
+        if config.get("trustauthority", {}).get("api_key"):
+            logger.info("🔐 Setting up Trust Authority...")
+            setup_trust_authority_config(config)
+
+    elif dev_vm.status == VMStatus.BOOTING:
+        logger.info("⏳ Guest VM booting, waiting for ready status...")
+        monitor.wait_for_status(dev_vm, VMStatus.READY, timeout=120)
+    else:
+        logger.info("✅ Guest VM already running")
+
+    logger.info("Syncing Cargo Files to Guest VM...")
+    cargo_sync_task = progress.add_task("Syncing Cargo Files", total=100, completed=0)
+    sync_to_guest_vm()
+    progress.update(cargo_sync_task, completed=100)
+
+    # Check if direnv is allowed, cache exists, and flake files haven't changed
+    cache_check = remote_execute(
+        config,
+        "cd /workspace && "
+        'direnv status 2>&1 | grep -q "Found RC allowed 0" && '
+        "CACHE=$(ls -t .direnv/flake-profile-*.rc 2>/dev/null | head -1) && "
+        '[ -n "$CACHE" ] && '
+        '[ ! flake.nix -nt "$CACHE" ] && '
+        '[ ! flake.lock -nt "$CACHE" ] && '
+        "echo ready || echo needs-setup",
+        streaming=False,
+        target="192.168.122.10",
+    )
+    needs_setup = getattr(cache_check, "stdout", "").strip() != "ready"
+
+    if needs_setup:
+        logger.info("\n🔄 Building dev environment...")
+        dev_env_task = progress.add_task("Building Dev Environment", total=100, completed=0)
+        remote_execute(config, "cd /workspace && direnv allow && direnv exec . true", target="192.168.122.10")
+        progress.update(dev_env_task, completed=100)
+        logger.info("✅ Dev environment ready\n")
+
+    logger.info("🧪 Running cargo test in guest VM...")
+    test_task = progress.add_task("Running Tests", total=100, completed=0)
+    remote_execute(
+        config,
+        'cd /workspace && source "$(ls -t .direnv/flake-profile-*.rc | head -1)" >/dev/null 2>&1 && cargo test --color=always',
+        target="192.168.122.10",
+    )
+    progress.update(test_task, completed=100)
+
+    # Wait for user to exit (only in TUI mode)
+    if launch_tui:
+        wait_for_user_exit()
 
 
 if __name__ == "__main__":

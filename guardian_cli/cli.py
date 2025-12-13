@@ -38,18 +38,33 @@ def config():
 
 
 @cli.command()
-@click.argument("command", nargs=-1)
-def ssh(command):
-    """SSH into dev VM via ProxyJump"""
-    from .utils import load_config, remote_execute, _build_ssh_cmd, GUEST_VM_IP, SSHResult
+@click.argument("command", nargs=-1, required=False)
+@click.option("--target", "-t", type=int, default=10, help="Bridge network address suffix (expands to 192.168.122.N)")
+@click.option(
+    "--initial-command", "-i", default=None, help="Command to run initially (Ctrl+C to exit and continue in shell)"
+)
+@click.option("--workdir", "-w", default=None, help="Working directory for initial command")
+def ssh(command, target, initial_command, workdir):
+    """SSH into VM on bridge network (192.168.122.0/24)
+
+    Uses ProxyJump through remote host. Common targets: 10 (guest), 20-24 (test VMs).
+
+    \b
+    Examples:
+      guardian ssh                    # SSH to guest VM (192.168.122.10)
+      guardian ssh --target 20        # SSH to test VM 1
+      guardian ssh "cargo test"       # Run command in guest VM
+      guardian ssh -t 20 -i "tail -f /var/log/messages"
+    """
+    from .utils import load_config, remote_execute, build_shell_wrapper, SSHResult
     import subprocess
 
     config = load_config()
+    target_ip = f"192.168.122.{target}"
 
     if command:
         # Execute command with captured output (non-streaming)
-        result = remote_execute(config, " ".join(command), streaming=False, target=GUEST_VM_IP)
-        # Type narrowing: streaming=False returns SSHResult
+        result = remote_execute(config, " ".join(command), streaming=False, target=target_ip)
         assert isinstance(result, SSHResult)
         click.echo(result.stdout, nl=False)
         if result.stderr:
@@ -57,11 +72,38 @@ def ssh(command):
         if result.returncode != 0:
             raise SystemExit(result.returncode)
     else:
-        # Interactive shell - use optimized SSH command with connection multiplexing
-        ssh_cmd = _build_ssh_cmd(config, target=GUEST_VM_IP, tty=True)
-        result = subprocess.run(ssh_cmd)
-        if result.returncode != 0:
-            raise SystemExit(result.returncode)
+        # Interactive shell with optional initial command
+        cmd = build_shell_wrapper(initial_command, workdir) if initial_command else "bash"
+        exit_code = remote_execute(
+            config, cmd, streaming=True, target=target_ip, allocate_tty=True, raise_on_nonzero=False
+        )
+        if exit_code != 0:
+            raise SystemExit(exit_code)
+
+
+@cli.command()
+@click.option(
+    "--initial-command", "-i", default=None, help="Command to run initially (Ctrl+C to exit and continue in shell)"
+)
+@click.option("--workdir", "-w", default=None, help="Working directory for initial command")
+def ssh_host(initial_command, workdir):
+    """SSH directly to remote host with full TTY
+
+    Connects directly to the remote host (no ProxyJump).
+
+    \b
+    Examples:
+      guardian ssh-host                              # Interactive shell
+      guardian ssh-host -i "docker compose up"       # Start Docker
+      guardian ssh-host -w ~/workspace -i "ls -la"   # Run in directory
+    """
+    from .utils import load_config, remote_execute, build_shell_wrapper
+
+    config = load_config()
+    cmd = build_shell_wrapper(initial_command, workdir) if initial_command else "bash"
+    exit_code = remote_execute(config, cmd, streaming=True, target=None, allocate_tty=True, raise_on_nonzero=False)
+    if exit_code != 0:
+        raise SystemExit(exit_code)
 
 
 if __name__ == "__main__":

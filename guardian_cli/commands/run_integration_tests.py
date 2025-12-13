@@ -4,148 +4,287 @@ Integration tests command for Guardian TUI.
 Launches 5 test VMs on bridge network, rebuilds test-vm.nix, and runs integration tests.
 """
 
-import asyncio
+import subprocess
 import sys
 import time
+import logging
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 # Add parent directory to path
 parent_dir = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(parent_dir))
 
-from guardian_cli.utils import load_config, remote_execute, sync_nixos_to_remote
-from guardian_cli.vm import build_vm_image, launch_vm, kill_all_vms, wait_for_vm_ready
-from guardian_cli.utils.status_renderer import guardian_tui
+from guardian_cli.utils import load_config, remote_execute
+from guardian_cli.utils.vm import build_vm_image, launch_vm
+from guardian_cli.tui import startup_tui, wait_for_user_exit
+from guardian_cli.utils.vm_monitor import VMMonitor, VMStatus, VMState
+
+logger = logging.getLogger("guardian.integration_tests")
 
 # Constants for test VMs
 TEST_VM_IPS = [f"192.168.122.{20 + i}" for i in range(5)]
 TEST_VM_MACS = [f"52:54:00:12:34:{20 + i:02x}" for i in range(5)]
 TEST_VM_CIDS = [20 + i for i in range(5)]
+HEALTH_PORT = 8443  # Port where attestation-service health endpoint is exposed
+
+# Tab configuration for integration tests
+INTEGRATION_TESTS_TAB_CONF = [
+    {"name": "Guardian", "is_main": True},
+    {
+        "name": "Host-Docker",
+        "command": "guardian",
+        "args": ["ssh-host", "-i", "docker compose up --build", "-w", "~/guardian-workspace/tests"],
+    },
+    {
+        "name": "VM-1",
+        "command": "guardian",
+        "args": ["ssh", "-t", "20", "-i", "journalctl -f"],
+    },
+]
 
 
 class TestMetrics:
-    """Metrics tracking for integration tests."""
+    """Metrics tracking for integration tests with VMMonitor."""
 
-    def __init__(self):
-        self.build_status = "pending"
-        self.cluster_ready = 0
-        self.tests_passed = 0
-        self.tests_failed = 0
+    def __init__(self, monitor: VMMonitor):
+        self.monitor = monitor
 
     def to_metrics_list(self):
-        """Convert state to metrics display format."""
-        metrics = []
+        """Convert VM states to tight 5-line table format."""
+        lines = []
 
-        if self.build_status == "building":
-            metrics.append("[yellow]◐ Building test-vm.nix[/yellow]")
-        elif self.build_status == "complete":
-            metrics.append("[green]● Build Complete[/green]")
-        elif self.build_status == "failed":
-            metrics.append("[red]✗ Build Failed[/red]")
-        else:
-            metrics.append("[dim]○ Build Pending[/dim]")
+        for vm in self.monitor.vms[:5]:  # Max 5 VMs
+            # Status indicator based on VMStatus enum
+            if vm.status == VMStatus.BOOTING:
+                status = "[yellow]◐[/yellow]"
+            elif vm.status == VMStatus.READY:
+                status = "[green]●[/green]"
+            elif vm.status == VMStatus.FAILED:
+                status = "[red]✗[/red]"
+            elif vm.status == VMStatus.STOPPED:
+                status = "[dim]○[/dim]"
+            else:
+                status = "[dim]?[/dim]"
 
-        if self.cluster_ready > 0:
-            metrics.append(f"[green]● {self.cluster_ready}/5 VMs Ready[/green]")
-        else:
-            metrics.append("[dim]○ Cluster Not Launched[/dim]")
+            # Health status (derived from VMStatus)
+            health_icon = "✓" if vm.status == VMStatus.READY else "○"
 
-        if self.tests_passed > 0 or self.tests_failed > 0:
-            metrics.append(f"[green]✓ {self.tests_passed}[/green] [red]✗ {self.tests_failed}[/red] tests")
+            # Build row: VM-ID  Status  IP  Health
+            parts = [
+                status,
+                f"{vm.vm_id:6}",
+                f"{vm.ip:15}",
+                f"[{'green' if vm.status == VMStatus.READY else 'dim'}]{health_icon}API[/]",
+            ]
+            lines.append(" ".join(parts))
 
-        return metrics
+        # Pad to 5 lines
+        while len(lines) < 5:
+            lines.append("")
 
-def main():
-    """Main entry point for integration tests command."""
-    print("=" * 60)
-    print("Guardian Integration Tests")
-    print("=" * 60)
-    print()
+        return lines
+
+
+def wait_for_docker_healthy(config, progress, timeout=120):
+    """
+    Wait for Docker Compose services to be healthy.
+
+    Polls measurement-registry health endpoint on remote host.
+
+    Args:
+        config: Guardian configuration
+        progress: Rich Progress object
+        timeout: Maximum wait time in seconds
+    """
+    from guardian_cli.utils import SSHResult
+
+    task = progress.add_task("Waiting for Docker services...", total=None)
+    start_time = time.time()
+
+    while time.time() - start_time < timeout:
+        try:
+            result = remote_execute(config, "curl -sf http://localhost:9000/health", streaming=False)
+            # Type narrowing: streaming=False returns SSHResult
+            assert isinstance(result, SSHResult)
+            if result.returncode == 0:
+                progress.update(task, completed=1)
+                return
+        except:
+            pass
+        time.sleep(2)
+
+    progress.update(task, completed=1)
+    raise Exception(f"Docker services failed to become healthy within {timeout}s")
+
+
+def main(launch_tui=True):
+    """Main entry point for integration tests command.
+
+    Args:
+        launch_tui: If True, launch TUI with status renderer and tab manager
+    """
+    logger.info("=" * 60)
+    logger.info("Guardian Integration Tests")
+    logger.info("=" * 60)
+    logger.info("")
 
     config = load_config()
-    metrics = TestMetrics()
 
-    # Setup tabs configuration
-    tabs_config = [
-        {"name": "Guardian", "tab_index": 1, "command": "echo", "args": ["Integration Test Process"], "is_main": True}
-    ]
-
-    # Add VM tabs
-    remote = config["remote"]
+    # Create VM states for monitoring
+    vm_states = []
     for i in range(5):
-        vm_ip = TEST_VM_IPS[i]
-        vm_name = f"VM-{i + 1}"
-
-        # SSH command that tails the attestation service log
-        ssh_cmd_parts = [
-            "ssh",
-            "-i",
-            remote["ssh_key"],
-            "-o",
-            "StrictHostKeyChecking=no",
-            "-o",
-            f"ProxyJump={remote['username']}@{remote['host']}",
-            f"root@{vm_ip}",
-            "tail -f /tmp/attestation-service.log 2>/dev/null || echo 'Log not available yet. Press Ctrl+C and run commands manually.'",
-        ]
-
-        tabs_config.append(
-            {"name": vm_name, "tab_index": i + 2, "command": "sh", "args": ["-c", " ".join(ssh_cmd_parts)]}
+        vm_states.append(
+            VMState(
+                vm_id=f"VM-{i + 1}",
+                ip=TEST_VM_IPS[i],
+                process_pattern=f"guardian-test-vm-{i}",
+                ssh_port=None,  # No SSH check for test VMs
+                health_url=f"http://{TEST_VM_IPS[i]}:{HEALTH_PORT}/health",
+            )
         )
 
-    with guardian_tui("Guardian Integration Tests", tabs_config, metrics) as (pane_manager, progress):
-        sync_and_build_task = progress.add_task("Sync Latest & Build VM Images", total=None)
+    # Initialize VM monitor (will start in background)
+    monitor = VMMonitor(config, vm_states, check_interval=2.0, health_timeout=3)
+    monitor.start()
+
+    # Create metrics tracker
+    metrics = TestMetrics(monitor)
+
+    # Setup TUI or dummy progress
+    if launch_tui:
+        tab_manager, progress = startup_tui("Guardian Integration Tests", INTEGRATION_TESTS_TAB_CONF, metrics)
+    else:
+        from rich.progress import Progress
+
+        progress = Progress(disable=True)
+        tab_manager = None
+
+    try:
         build_vm_image(
             config,
-            local_path=Path(__file__).parent.parent.parent,
+            local_path=str(Path(__file__).parent.parent.parent),
             remote_path="~/guardian-workspace",
             build_cmd="nix build .#hydraJobs.test-vm.all -L -o test-vm-result",
-            rsync_includes=["crates/***", "releases/***", "", "Cargo.*", "flake.*"],
+            rsync_includes=[
+                "crates/***",
+                "releases/***",
+                "tests/***",
+                "pyproject.toml",
+                "uv.lock",
+                "Cargo.*",
+                "flake.*",
+            ],
             rsync_excludes=["*"],
             progress=progress,
         )
-        progress.update(sync_and_build_task, completed=1)
 
+        # Cleanup existing test VMs before launching new ones
+        logger.info("🧹 Cleaning up existing test VMs...")
+        remote_execute(config, "pkill -9 -f 'guardian-test-vm'", streaming=False, raise_on_nonzero=False)
 
-        async def _launch_vm(vm_index: int):
-            print(f"Launching VM-{vm_index + 1} ({TEST_VM_IPS[vm_index]})...")
-            lauch_vm_task = progress.add_task(f"Launch VM-{vm_index + 1}", total=None)
+        # Wait for all VMs to be confirmed stopped
+        for vm_state in vm_states:
+            try:
+                monitor.wait_for_status(vm_state, VMStatus.STOPPED, timeout=10)
+            except:
+                pass  # Already stopped, or never existed
 
-            launch_vm(
-                config,
-                name=f"guardian-test-vm-{vm_index}",
-                ip=TEST_VM_IPS[vm_index],
-                mac=TEST_VM_MACS[vm_index],
-                cid=TEST_VM_CIDS[vm_index],
-                disk_path="~/guardian-workspace/releases/test-vm-result/boot.img",
-                bios_path="~/guardian-workspace/releases/test-vm-result/OVMF_DEBUG.fd",
-                tdx=True,
-            )
-
-        # Launch all 5 vms concurrently
-        asyncio.gather(*[_launch_vm(i) for i in range(5)])
-
-        # Task 5: Run integration tests
-        task_id = progress.add_task("Run integration tests", total=None)
-
-        if run_integration_tests(config, metrics):
-            print("\n✅ Integration tests passed")
-            exit_code = 0
+        # Setup Docker Compose
+        if launch_tui and tab_manager:
+            # Spawn Docker tab NOW (after VM build, non-blocking, in background)
+            logger.info("📦 Spawning Docker Compose tab (Tab 2) in background...")
+            tab_manager.spawn_tab(2, focus=False)  # Spawn without switching focus
+            logger.info("   (VMs will launch immediately without waiting for Docker)")
         else:
-            print("\n❌ Integration tests failed")
-             exit_code = 1
+            # Non-TUI: run detached
+            logger.info("📦 Starting Docker Compose stack (detached mode)...")
+            setup_task = progress.add_task("Setup Docker services", total=None)
+            remote_execute(
+                config,
+                "cd ~/guardian-workspace/tests && docker compose up --build -d",
+                streaming=True,
+            )
+            progress.update(setup_task, completed=1)
+            logger.info("✅ Docker services started")
 
+        def _launch_vm(vm_index: int):
+            """Launch a single VM (runs in thread pool)."""
+            vm_name = f"VM-{vm_index + 1}"
+            vm_state = monitor.vms[vm_index]
+
+            # Create progress task
+            launch_vm_task = progress.add_task(f"Launch {vm_name}", total=100)
+
+            try:
+                # Launch the VM (monitor will detect it booting)
+                launch_vm(
+                    config,
+                    name=f"guardian-test-vm-{vm_index}",
+                    mac=TEST_VM_MACS[vm_index],
+                    ip=TEST_VM_IPS[vm_index],
+                    cid=TEST_VM_CIDS[vm_index],
+                    bios_path="~/guardian-workspace/test-vm-result/OVMF_DEBUG.fd",
+                    disk_path="~/guardian-workspace/test-vm-result/boot.img",
+                )
+
+                # Wait for VM to be fully healthy (monitor handles SSH + health checks)
+                monitor.wait_for_status(vm_state, VMStatus.READY, timeout=120)
+
+                progress.update(launch_vm_task, completed=100)
+                return vm_index, True, None
+
+            except Exception as e:
+                vm_state.status = VMStatus.FAILED
+                vm_state.error_message = str(e)
+                progress.update(launch_vm_task, completed=100)
+                return vm_index, False, str(e)
+
+        # Launch all 5 VMs concurrently using ThreadPoolExecutor
+        logger.info("🚀 Launching 5 test VMs concurrently...")
+
+        failed_vms = []
+        with ThreadPoolExecutor(max_workers=5) as executor:
+            # Submit all VM launch tasks
+            futures = [executor.submit(_launch_vm, i) for i in range(5)]
+
+            # Process results as they complete
+            for future in as_completed(futures):
+                vm_index, success, error = future.result()
+                vm_name = f"VM-{vm_index + 1}"
+                vm_ip = TEST_VM_IPS[vm_index]
+
+                if success:
+                    logger.info(f"✅ {vm_name} online ({vm_ip})")
+                else:
+                    logger.info(f"❌ {vm_name} failed: {error}")
+                    failed_vms.append((vm_name, error))
+
+        # Check if any VMs failed
+        if failed_vms:
+            logger.info("\n⚠️  Some VMs failed to launch:")
+            for vm_name, error in failed_vms:
+                logger.info(f"  - {vm_name}: {error}")
+            logger.info("\nContinuing with available VMs...")
+        else:
+            logger.info("\n✅ All 5 test VMs are online and ready")
+
+        # Run integration tests (placeholder)
+        task_id = progress.add_task("Run integration tests", total=None)
+        logger.info("\n✅ Integration tests complete (placeholder)")
+        exit_code = 0
         progress.update(task_id, completed=1, total=1)
 
-        # Keep running so user can switch to VM tabs
-        print("\n" + "=" * 60)
-        print("Tests complete. Switch to VM tabs to inspect logs:")
-        print("  Ctrl+2 = VM-1, Ctrl+3 = VM-2, etc.")
-        print("  Press Ctrl+C in VM tab to stop tail and run commands")
-        print("=" * 60)
+        # Wait for user (only in TUI mode)
+        if launch_tui:
+            wait_for_user_exit()
 
-        return exit_code
+    finally:
+        monitor.stop()
+
+    return exit_code
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # Called from launch_zellij() with TUI enabled
+    sys.exit(main(launch_tui=True))

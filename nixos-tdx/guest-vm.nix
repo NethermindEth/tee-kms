@@ -127,6 +127,14 @@ let
           };
         };
 
+        # Prometheus Node Exporter - System Metrics
+        # Most collectors (cpu, memory, network, filesystem, etc.) are enabled by default
+        # We only enable non-default collectors that are useful for TDX VMs
+        services.prometheus.exporters.node = {
+          enable = true;
+          enabledCollectors = [ "diskstats" ];  # Disk I/O metrics (disabled by default)
+        };
+
         users = {
           mutableUsers = false;
           allowNoPasswordLogin = true;
