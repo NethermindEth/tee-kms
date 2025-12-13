@@ -159,7 +159,12 @@ def main(launch_tui=True):
     if needs_setup:
         logger.info("\n🔄 Building dev environment...")
         dev_env_task = progress.add_task("Building Dev Environment", total=100, completed=0)
-        remote_execute(config, "cd /workspace && direnv allow && direnv exec . true", target="192.168.122.10")
+        remote_execute(
+            config,
+            "cd /workspace && direnv allow && direnv exec . true",
+            target="192.168.122.10",
+            allocate_tty=launch_tui,
+        )
         progress.update(dev_env_task, completed=100)
         logger.info("✅ Dev environment ready\n")
 
@@ -169,6 +174,7 @@ def main(launch_tui=True):
         config,
         'cd /workspace && source "$(ls -t .direnv/flake-profile-*.rc | head -1)" >/dev/null 2>&1 && cargo test --color=always',
         target="192.168.122.10",
+        allocate_tty=launch_tui,
     )
     progress.update(test_task, completed=100)
 

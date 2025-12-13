@@ -58,7 +58,7 @@ def _get_git_root() -> str:
     ).stdout.strip()
 
 
-def _build_ssh_cmd(config: dict, target: str | None = None, tty: bool = False, interactive: bool = False) -> list:
+def _build_ssh_cmd(config: dict, target: str | None = None, tty: bool = False) -> list:
     """Build SSH command with common options.
 
     Args:
@@ -70,10 +70,8 @@ def _build_ssh_cmd(config: dict, target: str | None = None, tty: bool = False, i
     remote = config["remote"]
     cmd = ["ssh", "-i", remote["ssh_key"]] + SSH_OPTIONS
 
-    if interactive or tty:
-        # Interactive session: allocate PTY (puts local terminal in raw mode)
-        # Only use for truly interactive sessions like `guardian ssh`
-        cmd.extend(["-t"])
+    if tty:
+        cmd.extend(["-tt"])
     else:
         cmd.extend(["-o", "BatchMode=yes"])
 
@@ -130,7 +128,7 @@ def remote_execute(
         Use script_mode=True for multi-line bash scripts to preserve newlines.
     """
     start = time.time()
-    ssh_cmd = _build_ssh_cmd(config, target, tty=allocate_tty, interactive=allocate_tty)
+    ssh_cmd = _build_ssh_cmd(config, target, tty=allocate_tty)
 
     if script_mode:
         # Pipe multi-line script via stdin to preserve newlines
@@ -190,7 +188,7 @@ exec bash
 '"""
 
 
-def sync_to_guest_vm(config: dict | None = None) -> bool:
+def sync_to_guest_vm(config: dict | None = None):
     """Sync local workspace to guest VM via ProxyJump."""
     if config is None:
         config = load_config()
@@ -219,8 +217,7 @@ def sync_to_guest_vm(config: dict | None = None) -> bool:
         f"root@{GUEST_VM_IP}:/workspace/",
     ]
 
-    result = subprocess.run(rsync_cmd, timeout=300)
-    return result.returncode == 0
+    subprocess.run(rsync_cmd, timeout=300)
 
 
 def sync_nixos_to_remote(config: dict) -> None:
