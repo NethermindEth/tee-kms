@@ -15,7 +15,7 @@ import time
 import logging
 import atexit
 
-from guardian_cli.utils import load_config, sync_to_guest_vm, remote_execute
+from guardian_cli.utils import load_config, sync_to_guest_vm, remote_execute, ensure_ssh_connection
 from guardian_cli.utils.vm import build_vm_image, launch_vm, setup_trust_authority_config
 from guardian_cli.tui import startup_tui, wait_for_user_exit
 from guardian_cli.utils.vm_monitor import VMMonitor, VMStatus, VMState
@@ -54,8 +54,8 @@ class TestMetrics:
                 metrics.append(f"[green]● VM Ready[/green] ({pid_info}, SSH ✓)")
             elif vm.status == VMStatus.STOPPED:
                 metrics.append("[dim]○ VM Stopped[/dim]")
-            elif vm.status == VMStatus.FAILED:
-                metrics.append(f"[red]✗ VM Failed[/red]: {vm.error_message or 'unknown'}")
+            elif vm.status == VMStatus.KILLED:
+                metrics.append(f"[red]✗ VM Killed[/red]: {vm.error_message or 'unknown'}")
             else:
                 metrics.append(f"[dim]○ VM {vm.status.value}[/dim]")
 
@@ -75,6 +75,7 @@ def main(launch_tui=True):
     logger.info("=" * 40)
 
     config = load_config()
+    ensure_ssh_connection(config)
 
     # Create dev VM state for monitoring
     dev_vm = VMState(
@@ -93,7 +94,6 @@ def main(launch_tui=True):
         progress = Progress(disable=True)
 
     logger.info("\n🔍 Checking guest VM status...")
-    # Wait briefly for initial check
     time.sleep(1)
 
     if dev_vm.status in (VMStatus.STOPPED, VMStatus.UNKNOWN):

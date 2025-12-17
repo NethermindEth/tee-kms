@@ -58,6 +58,28 @@ def _get_git_root() -> str:
     ).stdout.strip()
 
 
+def ensure_ssh_connection(config: dict) -> None:
+    """Establish SSH connection to remote host, triggering pinentry if needed.
+
+    Must be called before concurrent SSH operations to ensure ControlMaster is established.
+    Exits on failure.
+    """
+    import logging
+
+    logger = logging.getLogger("guardian.ssh")
+
+    logger.info("🔐 Establishing SSH connection...")
+    try:
+        result = remote_execute(config, "echo 'SSH OK'", streaming=False, timeout=30, raise_on_nonzero=True)
+        if not isinstance(result, SSHResult) or "SSH OK" not in result.stdout:
+            logger.error("❌ SSH connection check failed")
+            sys.exit(1)
+        logger.info("✅ SSH connection established")
+    except Exception as e:
+        logger.error(f"❌ Cannot establish SSH connection: {e}")
+        sys.exit(1)
+
+
 def _build_ssh_cmd(config: dict, target: str | None = None, tty: bool = False) -> list:
     """Build SSH command with common options.
 

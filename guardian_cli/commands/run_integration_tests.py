@@ -15,7 +15,7 @@ from pathlib import Path
 parent_dir = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(parent_dir))
 
-from guardian_cli.utils import load_config, remote_execute
+from guardian_cli.utils import load_config, remote_execute, ensure_ssh_connection
 from guardian_cli.utils.vm import build_vm_image, launch_vm
 from guardian_cli.tui import startup_tui, wait_for_user_exit
 from guardian_cli.utils.vm_monitor import VMMonitor, VMStatus, VMState
@@ -60,7 +60,7 @@ class TestMetrics:
                 status = "[yellow]◐[/yellow]"
             elif vm.status == VMStatus.READY:
                 status = "[green]●[/green]"
-            elif vm.status == VMStatus.FAILED:
+            elif vm.status == VMStatus.KILLED:
                 status = "[red]✗[/red]"
             elif vm.status == VMStatus.STOPPED:
                 status = "[dim]○[/dim]"
@@ -130,6 +130,7 @@ def main(launch_tui=True):
     logger.info("")
 
     config = load_config()
+    ensure_ssh_connection(config)
 
     # Create VM states for monitoring
     vm_states = []
@@ -144,8 +145,8 @@ def main(launch_tui=True):
             )
         )
 
-    # Initialize VM monitor (will start in background)
-    monitor = VMMonitor(config, vm_states, check_interval=2.0, health_timeout=3)
+    # Initialize VM monitor
+    monitor = VMMonitor(config, vm_states, check_interval=2.0, health_timeout=5)
     monitor.start()
 
     # Create metrics tracker
@@ -235,7 +236,7 @@ def main(launch_tui=True):
                 return vm_index, True, None
 
             except Exception as e:
-                vm_state.status = VMStatus.FAILED
+                vm_state.status = VMStatus.KILLED
                 vm_state.error_message = str(e)
                 progress.update(launch_vm_task, completed=100)
                 return vm_index, False, str(e)
