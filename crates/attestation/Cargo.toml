@@ -40,6 +40,7 @@ der = "0.7"
 
 # Time handling
 time = { version = "0.3", features = ["formatting", "macros"] }
+chrono = { version = "0.4", features = ["serde"] }
 
 [dev-dependencies]
 rstest = "0.18"

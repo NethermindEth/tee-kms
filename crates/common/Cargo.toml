@@ -11,5 +11,23 @@ serde_json.workspace = true
 # Error handling
 thiserror.workspace = true
 
-[lints]
-workspace = true
+# Security - sensitive data protection
+zeroize = { workspace = true }
+
+# Logging and metrics
+tracing.workspace = true
+tracing-subscriber.workspace = true
+prometheus.workspace = true
+lazy_static = "1.4"
+
+# Cannot use workspace lints due to need to override unsafe_code
+[lints.rust]
+# Override workspace setting to allow unsafe code in sensitive.rs for zeroization
+unsafe_code = "warn"
+missing_docs = "warn"
+
+[lints.clippy]
+all = "warn"
+pedantic = "warn"
+nursery = "warn"
+cargo = "warn"

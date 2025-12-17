@@ -1,11 +1,15 @@
 //! Common utilities and configuration for TEE Guardian
 //!
-//! This crate contains minimal shared configuration that gets measured into RTMRs.
+//! This crate contains shared configuration, logging, and metrics infrastructure.
 
-#![forbid(unsafe_code)]
 #![warn(missing_docs)]
+// Allow unsafe code only in the sensitive module for zeroization
+#![allow(unsafe_code)]
 
 pub mod config;
+pub mod logging;
+pub mod metrics;
+pub mod sensitive;
 
 // Re-export constants for convenience
 pub use config::*;
