@@ -107,6 +107,7 @@ let
           mount("configfs", "/sys/kernel/config", "configfs", 0, NULL);
 
           printf("SSH setup...\n");
+          system("mkdir -p /var/empty");
           system("/usr/bin/ssh-keygen -t ed25519 -f /etc/ssh/ssh_host_ed25519_key -N \"\" >/dev/null 2>&1");
           system("/usr/bin/sshd -f /etc/ssh/sshd_config");
 
@@ -115,8 +116,15 @@ let
           system("ip link set eth0 up");
           system("udhcpc -i eth0 -q");
 
-          printf("Dropping to shell...\n");
-          execl("/bin/busybox", "sh", NULL);
+          printf("Creating log directory...\n");
+          system("mkdir -p /var/log");
+
+          printf("Starting Guardian service (foreground with auto-restart)...\n");
+          while(1) {
+              int status = system("/bin/guardian >> /var/log/guardian.log 2>&1");
+              printf("Guardian exited with status %d, restarting in 5 seconds...\n", status);
+              sleep(5);
+          }
       }
     ''}
   '';
@@ -532,11 +540,17 @@ let
 
     OUTPUT="''${1:-tdx-measurements.txt}"
     TEMP_DIR=$(mktemp -d)
-    trap "rm -rf $TEMP_DIR; kill %% 2>/dev/null || true" EXIT
+
+    cleanup() {
+      pkill -f "qemu-system.*tdx-measurement-extract" 2>/dev/null || true
+      rm -rf "$TEMP_DIR"
+    }
+    trap cleanup EXIT
 
     cp ${boot-image}/boot.img "$TEMP_DIR/boot.img"
 
     qemu-system-x86_64 \
+      -name "tdx-measurement-extract" \
       -machine q35,accel=kvm,kernel-irqchip=split,confidential-guest-support=tdx,hpet=off \
       -cpu host -smp 4 -m 4G \
       -object '{"qom-type":"tdx-guest","id":"tdx","quote-generation-socket":{"type":"vsock","cid":"2","port":"4050"}}' \
@@ -549,11 +563,11 @@ let
     echo "Waiting for SSH to be ready..."
     for i in {1..60}; do
       if ssh-keyscan -p 2222 -T 2 localhost 2>/dev/null | grep -q "ssh-ed25519"; then
-        echo "SSH is ready!"
         sleep 2
         ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-          -p 2222 root@localhost '/bin/tdx-info' | tee "$OUTPUT"
-        ssh -p 2222 root@localhost 'poweroff' 2>/dev/null || true
+          -o LogLevel=ERROR -p 2222 root@localhost '/bin/tdx-info' | tee "$OUTPUT"
+        echo ""
+        echo "Measurements saved to: $OUTPUT"
         exit 0
       fi
       sleep 2
