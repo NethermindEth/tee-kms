@@ -6,8 +6,25 @@ use tracing::info;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Initialize logging
-    if let Err(e) = common::logging::init_logging() {
+    // TODO: Load configuration from compiled-in constants or environment
+    let node_id = std::env::var("NODE_ID")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1u64);
+    let cluster_name = std::env::var("CLUSTER_NAME")
+        .unwrap_or_else(|_| "guardian-cluster".to_string());
+    let host = std::env::var("HOST")
+        .unwrap_or_else(|_| format!("node-{}", node_id));
+    
+    // Initialize logging with context
+    let log_context = common::logging::LogContext {
+        node_id,
+        cluster: cluster_name,
+        host: host.clone(),
+        role: Some("follower".to_string()), // Initial role, will be updated
+    };
+    
+    if let Err(e) = common::logging::init_logging_with_context(Some(log_context)) {
         eprintln!("Failed to initialize logging: {}", e);
     }
 
@@ -18,8 +35,6 @@ async fn main() -> Result<()> {
         tracing::warn!("TDX platform not available - attestation endpoints will not work");
     }
 
-    // TODO: Load configuration from compiled-in constants
-    let node_id = 1;
     let bind_addr = "0.0.0.0";
     let api_port = 8443;
 

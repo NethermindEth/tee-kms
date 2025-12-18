@@ -8,6 +8,9 @@ use prometheus::{
     HistogramOpts, HistogramVec, IntCounter,
     IntCounterVec, IntGauge, IntGaugeVec, Opts,
 };
+use std::sync::Once;
+
+static INIT: Once = Once::new();
 
 lazy_static! {
 
@@ -123,26 +126,41 @@ lazy_static! {
 }
 
 /// Initialize RAFT-specific metrics by registering them with the common registry
+/// This function is idempotent and thread-safe - it only registers metrics once.
 pub fn init_raft_metrics() -> Result<(), Box<dyn std::error::Error>> {
-    // Register RAFT metrics
-    common::metrics::METRICS_REGISTRY.register(Box::new(RAFT_LEADER_ELECTIONS.clone()))?;
-    common::metrics::METRICS_REGISTRY.register(Box::new(RAFT_TERM.clone()))?;
-    common::metrics::METRICS_REGISTRY.register(Box::new(RAFT_CLUSTER_SIZE.clone()))?;
-    common::metrics::METRICS_REGISTRY.register(Box::new(RAFT_IS_LEADER.clone()))?;
-    common::metrics::METRICS_REGISTRY.register(Box::new(RAFT_LOG_REPLICATION_LAG.clone()))?;
-    common::metrics::METRICS_REGISTRY.register(Box::new(RAFT_HEARTBEAT_LATENCY.clone()))?;
+    INIT.call_once(|| {
+        // Register RAFT metrics - panic on failure since this is critical setup
+        common::metrics::METRICS_REGISTRY.register(Box::new(RAFT_LEADER_ELECTIONS.clone()))
+            .expect("Failed to register raft_leader_elections_total metric");
+        common::metrics::METRICS_REGISTRY.register(Box::new(RAFT_TERM.clone()))
+            .expect("Failed to register raft_term metric");
+        common::metrics::METRICS_REGISTRY.register(Box::new(RAFT_CLUSTER_SIZE.clone()))
+            .expect("Failed to register raft_cluster_size metric");
+        common::metrics::METRICS_REGISTRY.register(Box::new(RAFT_IS_LEADER.clone()))
+            .expect("Failed to register raft_is_leader metric");
+        common::metrics::METRICS_REGISTRY.register(Box::new(RAFT_LOG_REPLICATION_LAG.clone()))
+            .expect("Failed to register raft_log_replication_lag_entries metric");
+        common::metrics::METRICS_REGISTRY.register(Box::new(RAFT_HEARTBEAT_LATENCY.clone()))
+            .expect("Failed to register raft_heartbeat_latency_ms metric");
 
-    // Register security metrics
-    common::metrics::METRICS_REGISTRY.register(Box::new(JOIN_REQUESTS_TOTAL.clone()))?;
-    common::metrics::METRICS_REGISTRY.register(Box::new(MEASUREMENT_REGISTRY_QUERIES.clone()))?;
-    common::metrics::METRICS_REGISTRY.register(Box::new(PENDING_JOIN_REQUESTS.clone()))?;
+        // Register security metrics
+        common::metrics::METRICS_REGISTRY.register(Box::new(JOIN_REQUESTS_TOTAL.clone()))
+            .expect("Failed to register consensus_join_requests_total metric");
+        common::metrics::METRICS_REGISTRY.register(Box::new(MEASUREMENT_REGISTRY_QUERIES.clone()))
+            .expect("Failed to register measurement_registry_queries_total metric");
+        common::metrics::METRICS_REGISTRY.register(Box::new(PENDING_JOIN_REQUESTS.clone()))
+            .expect("Failed to register pending_join_requests metric");
 
-    // Register performance metrics
-    common::metrics::METRICS_REGISTRY.register(Box::new(STORAGE_OPERATION_DURATION.clone()))?;
-    common::metrics::METRICS_REGISTRY.register(Box::new(STORAGE_OPERATIONS_TOTAL.clone()))?;
-    common::metrics::METRICS_REGISTRY.register(Box::new(NETWORK_OPERATIONS_TOTAL.clone()))?;
-    common::metrics::METRICS_REGISTRY.register(Box::new(NETWORK_ACTIVE_CONNECTIONS.clone()))?;
-
+        // Register performance metrics
+        common::metrics::METRICS_REGISTRY.register(Box::new(STORAGE_OPERATION_DURATION.clone()))
+            .expect("Failed to register storage_operation_duration_ms metric");
+        common::metrics::METRICS_REGISTRY.register(Box::new(STORAGE_OPERATIONS_TOTAL.clone()))
+            .expect("Failed to register storage_operations_total metric");
+        common::metrics::METRICS_REGISTRY.register(Box::new(NETWORK_OPERATIONS_TOTAL.clone()))
+            .expect("Failed to register network_operations_total metric");
+        common::metrics::METRICS_REGISTRY.register(Box::new(NETWORK_ACTIVE_CONNECTIONS.clone()))
+            .expect("Failed to register network_active_connections metric");
+    });
     Ok(())
 }
 

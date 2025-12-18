@@ -14,6 +14,7 @@ sys.path.insert(0, str(parent_dir))
 import time
 import logging
 import atexit
+import subprocess
 
 from guardian_cli.utils import load_config, sync_to_guest_vm, remote_execute, ensure_ssh_connection
 from guardian_cli.utils.vm import build_vm_image, launch_vm, setup_trust_authority_config
@@ -172,14 +173,14 @@ def main(launch_tui=True):
     test_task = progress.add_task("Running Tests", total=100, completed=0)
     remote_execute(
         config,
-        'cd /workspace && source "$(ls -t .direnv/flake-profile-*.rc | head -1)" >/dev/null 2>&1 && cargo test --color=always',
+        'cd /workspace && source "$(ls -t .direnv/flake-profile-*.rc | head -1)" >/dev/null 2>&1 && cargo test --lib --bins --tests --color=always',
         target="192.168.122.10",
         allocate_tty=launch_tui,
     )
     progress.update(test_task, completed=100)
 
-    # Wait for user to exit (only in TUI mode)
     if launch_tui:
+        subprocess.run(["zellij", "action", "switch-mode", "scroll"], capture_output=True)
         wait_for_user_exit()
 
 

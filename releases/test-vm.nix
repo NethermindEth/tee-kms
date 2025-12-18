@@ -38,6 +38,16 @@ let
       };
     };
     
+    # Native build inputs for build scripts
+    nativeBuildInputs = with pkgs.buildPackages; [
+      pkg-config
+    ];
+    
+    # Build inputs for the musl target
+    buildInputs = with pkgs.pkgsStatic; [
+      openssl
+    ];
+    
     # Build all binaries in the workspace
     # This will build: tdx-info, verification, and any other binaries
     cargoBuildFlags = [ "--workspace" "--bins" ];
@@ -54,6 +64,13 @@ let
     # Static linking configuration
     CARGO_BUILD_TARGET = "x86_64-unknown-linux-musl";
     CARGO_BUILD_RUSTFLAGS = "-C target-feature=+crt-static";
+    
+    # OpenSSL configuration for musl static linking
+    OPENSSL_STATIC = "1";
+    OPENSSL_LIB_DIR = "${pkgs.pkgsStatic.openssl.out}/lib";
+    OPENSSL_INCLUDE_DIR = "${pkgs.pkgsStatic.openssl.dev}/include";
+    OPENSSL_DIR = "${pkgs.pkgsStatic.openssl.dev}";
+    PKG_CONFIG_ALL_STATIC = "1";
     
     meta = {
       description = "TEE KMS workspace binaries";

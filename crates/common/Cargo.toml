@@ -3,6 +3,10 @@ name = "common"
 version = "0.1.0"
 edition.workspace = true
 
+[features]
+default = ["loki"]
+loki = ["reqwest"]
+
 [dependencies]
 # Serialization
 serde.workspace = true
@@ -17,8 +21,13 @@ zeroize = { workspace = true }
 # Logging and metrics
 tracing.workspace = true
 tracing-subscriber.workspace = true
+tracing-logfmt = "0.3"
 prometheus.workspace = true
 lazy_static = "1.4"
+
+# HTTP client for Loki push
+reqwest = { version = "0.11", features = ["json"], default-features = false, optional = true }
+tokio.workspace = true
 
 # Cannot use workspace lints due to need to override unsafe_code
 [lints.rust]

@@ -36,19 +36,28 @@ pub struct ApiState {
 /// Health check response
 #[derive(Debug, Serialize, Deserialize)]
 pub struct HealthResponse {
+    /// Service status (e.g., "healthy")
     pub status: String,
+    /// Uptime in seconds since service start
     pub uptime_seconds: u64,
+    /// RAFT node identifier
     pub node_id: u64,
+    /// Whether TDX attestation is available
     pub tdx_available: bool,
 }
 
 /// Cluster status response
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ConsensusStatusResponse {
+    /// RAFT node identifier
     pub node_id: u64,
+    /// Whether this node is the cluster leader
     pub is_leader: bool,
+    /// Current RAFT term
     pub term: u64,
+    /// Number of nodes in the cluster
     pub cluster_size: usize,
+    /// Whether consensus is healthy
     pub healthy: bool,
 }
 
@@ -68,9 +77,13 @@ pub struct AttestationResponse {
 /// RTMR state response
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RtmrStateResponse {
+    /// RTMR register 0 (hex-encoded)
     pub rtmr0: String,
+    /// RTMR register 1 (hex-encoded)
     pub rtmr1: String,
+    /// RTMR register 2 (hex-encoded)
     pub rtmr2: String,
+    /// RTMR register 3 (hex-encoded)
     pub rtmr3: String,
 }
 
@@ -84,8 +97,11 @@ pub struct VerifyAttestationRequest {
 /// Verify attestation response
 #[derive(Debug, Serialize, Deserialize)]
 pub struct VerifyAttestationResponse {
+    /// Whether the attestation passed verification
     pub verified: bool,
+    /// TCB status string
     pub tcb_status: String,
+    /// Error message if verification failed
     pub error: Option<String>,
 }
 
@@ -269,8 +285,11 @@ async fn verify_attestation_handler(
 /// API error type
 #[derive(Debug)]
 pub enum ApiError {
+    /// Invalid request parameters
     BadRequest(String),
+    /// Internal server error
     Internal(String),
+    /// Service temporarily unavailable
     ServiceUnavailable(String),
 }
 

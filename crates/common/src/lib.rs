@@ -8,6 +8,8 @@
 
 pub mod config;
 pub mod logging;
+#[cfg(feature = "loki")]
+pub mod loki;
 pub mod metrics;
 pub mod sensitive;
 

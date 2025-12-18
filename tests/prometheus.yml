@@ -1,24 +1,44 @@
 global:
-  scrape_interval: 5s # Scrape metrics every 15 seconds
+  scrape_interval: 5s # Scrape metrics every 5 seconds
 
   external_labels:
     cluster: "guardian-test-cluster"
 
 scrape_configs:
-  - job_name: "guardian-test-cluster"
+  # Guardian API metrics (port 8443, /metrics endpoint)
+  - job_name: "guardian-api"
+    static_configs:
+      - targets: 
+          - "192.168.122.20:8443"
+          - "192.168.122.21:8443"
+          - "192.168.122.22:8443"
+          - "192.168.122.23:8443"
+          - "192.168.122.24:8443"
+        labels:
+          component: "guardian"
+    metrics_path: /metrics
+    scheme: http
+
+  # Node exporter metrics (system-level: CPU, memory, disk)
+  - job_name: "node-exporter"
     static_configs:
       - targets: ["192.168.122.20:9100"]
         labels:
           vm_name: "test-vm-01"
+          component: "node-exporter"
       - targets: ["192.168.122.21:9100"]
         labels:
           vm_name: "test-vm-02"
+          component: "node-exporter"
       - targets: ["192.168.122.22:9100"]
         labels:
           vm_name: "test-vm-03"
+          component: "node-exporter"
       - targets: ["192.168.122.23:9100"]
         labels:
           vm_name: "test-vm-04"
+          component: "node-exporter"
       - targets: ["192.168.122.24:9100"]
         labels:
           vm_name: "test-vm-05"
+          component: "node-exporter"

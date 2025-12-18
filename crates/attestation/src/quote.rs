@@ -353,15 +353,21 @@ impl fmt::Display for QuoteV5Body {
 pub enum Quote {
     /// Quote version 4 (TDX 1.0)
     V4 {
+        /// Quote header containing version and attestation key type
         header: QuoteHeader,
+        /// TDX report body with measurements and configuration
         body: TdxReportBody,
     },
 
     /// Quote version 5 (TDX 1.0 or 1.5)
     V5 {
+        /// Quote header containing version and attestation key type
         header: QuoteHeader,
+        /// TDX version discriminator (1.0 or 1.5)
         quote_type: QuoteV5Type,
+        /// Size of the report body in bytes
         body_size: u32,
+        /// TDX report body with measurements and configuration
         body: QuoteV5Body,
     },
 }

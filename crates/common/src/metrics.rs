@@ -5,6 +5,9 @@
 
 use lazy_static::lazy_static;
 use prometheus::{IntGauge, Registry};
+use std::sync::Once;
+
+static INIT: Once = Once::new();
 
 lazy_static! {
     /// Global metrics registry
@@ -26,9 +29,15 @@ lazy_static! {
 }
 
 /// Initialize base metrics by registering them with the global registry
+/// This function is idempotent and thread-safe - it only registers metrics once.
 pub fn init_metrics() -> Result<(), Box<dyn std::error::Error>> {
-    METRICS_REGISTRY.register(Box::new(NODE_UPTIME_SECONDS.clone()))?;
-    METRICS_REGISTRY.register(Box::new(LAST_HEALTH_CHECK.clone()))?;
+    INIT.call_once(|| {
+        // Panic on registration failure since this is a critical setup step
+        METRICS_REGISTRY.register(Box::new(NODE_UPTIME_SECONDS.clone()))
+            .expect("Failed to register node_uptime_seconds metric");
+        METRICS_REGISTRY.register(Box::new(LAST_HEALTH_CHECK.clone()))
+            .expect("Failed to register last_health_check_timestamp metric");
+    });
     Ok(())
 }
 

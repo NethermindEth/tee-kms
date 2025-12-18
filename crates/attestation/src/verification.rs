@@ -217,21 +217,6 @@ mod tests {
     use super::*;
     use crate::types::{TcbVersion, TrustedMeasurements};
 
-    fn create_test_attestation() -> TdxAttestation {
-        let rtmr_state = RtmrState::new([1u8; 48], [2u8; 48], [3u8; 48], [4u8; 48]);
-        let current_time = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-
-        TdxAttestation {
-            quote: vec![],
-            rtmr_state,
-            report_data: [0u8; 64],
-            timestamp: current_time,
-        }
-    }
-
     fn create_test_policy() -> VerificationPolicy {
         VerificationPolicy {
             trusted_rtmrs: TrustedMeasurements::new(),

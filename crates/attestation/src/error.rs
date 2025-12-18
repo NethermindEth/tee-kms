@@ -65,7 +65,9 @@ pub enum Error {
     /// version required by the verification policy.
     #[error("TCB version too old: current {current}, minimum {minimum}")]
     TcbTooOld {
+        /// Current TCB version on the platform
         current: String,
+        /// Minimum required TCB version
         minimum: String,
     },
 
@@ -75,6 +77,7 @@ pub enum Error {
     /// match any of the trusted values in the verification policy.
     #[error("Untrusted RTMR value in register {register}")]
     UntrustedRtmr {
+        /// RTMR register number (0-3)
         register: u8,
     },
 
@@ -84,7 +87,9 @@ pub enum Error {
     /// allowed by the verification policy.
     #[error("Attestation expired: age {age_seconds}s exceeds maximum {max_age_seconds}s")]
     AttestationExpired {
+        /// Age of the attestation in seconds
         age_seconds: u64,
+        /// Maximum allowed age in seconds
         max_age_seconds: u64,
     },
 
@@ -101,7 +106,9 @@ pub enum Error {
     /// report data provided in the attestation structure.
     #[error("Report data mismatch: expected {expected}, got {actual}")]
     ReportDataMismatch {
+        /// Expected report data value
         expected: String,
+        /// Actual report data value found
         actual: String,
     },
 

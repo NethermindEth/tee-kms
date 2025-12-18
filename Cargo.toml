@@ -31,7 +31,7 @@ anyhow = "1.0"
 
 # Logging and metrics
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 prometheus = { version = "0.13", features = ["process"] }
 
 # Time handling

@@ -21,11 +21,11 @@ pub const CONSENSUS_API_PORT: u16 = 8444;
 
 /// Default log level (trace, debug, info, warn, error)
 pub const LOG_LEVEL: &str = "info";
-/// Log format: "json" for structured logging, "pretty" for human-readable
-pub const LOG_FORMAT: &str = "json";
-/// Log destination: "stdout" or HTTP endpoint for log aggregation
-/// Example: "http://loki.internal:3100/loki/api/v1/push"
-pub const LOG_PUSH_ENDPOINT: Option<&str> = None; // Set to Some("http://...") to enable push
+/// Log format: "logfmt" for structured key=value logging, "pretty" for human-readable
+pub const LOG_FORMAT: &str = "logfmt";
+/// Loki endpoint for log aggregation (HTTP push)
+/// Example: "http://loki:3100/loki/api/v1/push"
+pub const LOKI_ENDPOINT: Option<&str> = Some("http://loki:3100/loki/api/v1/push");
 /// Log push batch size (number of log entries before pushing)
 pub const LOG_PUSH_BATCH_SIZE: usize = 100;
 /// Log push interval in milliseconds

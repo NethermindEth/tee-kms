@@ -25,7 +25,8 @@ pub struct RaftNode {
     /// Network router (internally Arc'd, cheap to clone)
     router: Router,
     
-    /// Storage
+    /// Storage (reserved for future use)
+    #[allow(dead_code)]
     storage: crate::storage::Store,
     
     /// Attestation hook for join requests
