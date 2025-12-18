@@ -8,7 +8,13 @@ services:
       - guardian
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:9000/health')"]
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://localhost:9000/health')",
+        ]
       interval: 10s
       timeout: 3s
       retries: 3
@@ -19,17 +25,17 @@ services:
     networks:
       - guardian
     ports:
-      - "9090:9090"  # Expose Prometheus UI
+      - "9090:9090" # Expose Prometheus UI
     volumes:
-      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - prometheus-data:/prometheus
     command:
-      - '--config.file=/etc/prometheus/prometheus.yml'
-      - '--storage.tsdb.path=/prometheus'
-      - '--storage.tsdb.retention.time=30d'  # Keep metrics for 30 days
-      - '--web.enable-lifecycle'              # Enable reload via HTTP
-      - '--web.console.libraries=/usr/share/prometheus/console_libraries'
-      - '--web.console.templates=/usr/share/prometheus/consoles'
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=30d" # Keep metrics for 30 days
+      - "--web.enable-lifecycle" # Enable reload via HTTP
+      - "--web.console.libraries=/usr/share/prometheus/console_libraries"
+      - "--web.console.templates=/usr/share/prometheus/consoles"
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "wget", "--spider", "-q", "http://localhost:9090/-/healthy"]
@@ -43,9 +49,9 @@ services:
     networks:
       - guardian
     ports:
-      - "3100:3100"  # Loki HTTP API
+      - "3100:3100" # Loki HTTP API
     volumes:
-      - ./loki-config.yaml:/etc/loki/loki-config.yaml:ro
+      - ./observability/loki-config.yaml:/etc/loki/loki-config.yaml:ro
       - loki-data:/loki
     command: -config.file=/etc/loki/loki-config.yaml
     restart: unless-stopped
@@ -61,29 +67,29 @@ services:
     networks:
       - guardian
     ports:
-      - "3000:3000"  # Expose Grafana UI
+      - "3000:3000" # Expose Grafana UI
     environment:
       # Auth settings
       - GF_AUTH_ANONYMOUS_ENABLED=true
       - GF_AUTH_ANONYMOUS_ORG_ROLE=Admin
       - GF_SECURITY_ADMIN_PASSWORD=admin
-      
+
       # Prometheus datasource (auto-provisioning)
       - GF_DATASOURCES_DEFAULT_NAME=Prometheus
       - GF_DATASOURCES_DEFAULT_TYPE=prometheus
       - GF_DATASOURCES_DEFAULT_URL=http://prometheus:9090
       - GF_DATASOURCES_DEFAULT_ACCESS=proxy
       - GF_DATASOURCES_DEFAULT_IS_DEFAULT=true
-      
+
       # Loki datasource (auto-provisioning)
       - GF_DATASOURCES_LOKI_NAME=Loki
       - GF_DATASOURCES_LOKI_TYPE=loki
       - GF_DATASOURCES_LOKI_URL=http://loki:3100
       - GF_DATASOURCES_LOKI_ACCESS=proxy
-      
+
       # Dashboard settings
       - GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=/var/lib/grafana/dashboards/tdx-overview.json
-      
+
       # Performance
       - GF_LOG_LEVEL=info
     volumes:
@@ -95,7 +101,8 @@ services:
       loki:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "wget", "--spider", "-q", "http://localhost:3000/api/health"]
+      test:
+        ["CMD", "wget", "--spider", "-q", "http://localhost:3000/api/health"]
       interval: 30s
       timeout: 10s
       retries: 3

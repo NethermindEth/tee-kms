@@ -57,10 +57,10 @@ struct TrustedMeasurement {
 contract GuardianRegistry {
     struct Measurement {
         string namespace;
-        bytes48 rtmr0;
-        bytes48 rtmr1;
-        bytes48 rtmr2;
-        bytes48 rtmr3;
+        bytes rtmr0;
+        bytes rtmr1;
+        bytes rtmr2;
+        bytes rtmr3;
         bool revoked;
     }
 

@@ -9,18 +9,17 @@ let
   inherit (pkgs) lib stdenv buildPackages fetchFromGitHub applyPatches fetchpatch;
   inherit (pkgs.linuxKernel) buildLinux;
 
-  # Build entire Cargo workspace with all binaries
   rustWorkspace = pkgs.pkgsStatic.rustPlatform.buildRustPackage {
     pname = "tee-kms-workspace";
-    version = "0.1.0";
-    
+    version = "1.0.0-preview";
+
     src = lib.cleanSourceWith {
       src = ../.;
       filter = path: type:
-        let 
+        let
           baseName = baseNameOf path;
           relativePath = lib.removePrefix (toString ../. + "/") (toString path);
-        in 
+        in
           # Include workspace files
           (baseName == "Cargo.toml") ||
           (baseName == "Cargo.lock") ||
@@ -30,56 +29,35 @@ let
           # Include if it's the crates directory itself
           (baseName == "crates" && type == "directory");
     };
-    
-    cargoLock = {
-      lockFile = ../Cargo.lock;
-      outputHashes = {
-        # Add any git dependencies here if needed
-      };
-    };
-    
-    # Native build inputs for build scripts
-    nativeBuildInputs = with pkgs.buildPackages; [
-      pkg-config
-    ];
-    
-    # Build inputs for the musl target
-    buildInputs = with pkgs.pkgsStatic; [
-      openssl
-    ];
-    
-    # Build all binaries in the workspace
-    # This will build: tdx-info, verification, and any other binaries
+
+    cargoLock.lockFile = ../Cargo.lock;
+
+    nativeBuildInputs = with pkgs.buildPackages; [ pkg-config];
+
+    buildInputs = with pkgs.pkgsStatic; [openssl];
+
     cargoBuildFlags = [ "--workspace" "--bins" ];
-    
-    # Don't run tests during build (they require TDX hardware)
-    doCheck = false;
-    
-    # Enable parallel building
+
+    doCheck = false;  # Don't run tests during build (they require TDX hardware)
+
     enableParallelBuilding = true;
-    
-    # Explicitly set build jobs to use all available cores
-    CARGO_BUILD_JOBS = toString (pkgs.stdenv.hostPlatform.parsed.cpu.count or 1);
-    
+
     # Static linking configuration
     CARGO_BUILD_TARGET = "x86_64-unknown-linux-musl";
     CARGO_BUILD_RUSTFLAGS = "-C target-feature=+crt-static";
-    
+
     # OpenSSL configuration for musl static linking
     OPENSSL_STATIC = "1";
     OPENSSL_LIB_DIR = "${pkgs.pkgsStatic.openssl.out}/lib";
     OPENSSL_INCLUDE_DIR = "${pkgs.pkgsStatic.openssl.dev}/include";
     OPENSSL_DIR = "${pkgs.pkgsStatic.openssl.dev}";
     PKG_CONFIG_ALL_STATIC = "1";
-    
+
     meta = {
       description = "TEE KMS workspace binaries";
       platforms = [ "x86_64-linux" ];
     };
   };
-  
-  # Convenience alias for tdx-info specifically
-  tdxInfo = rustWorkspace;
 
   osRelease = pkgs.writeText "os-release" (lib.generators.toKeyValue {} {
     ID = "nixos";
@@ -135,7 +113,7 @@ let
           printf("Network (DHCP)...\n");
           system("ip link set lo up");
           system("ip link set eth0 up");
-          system("udhcpc -i eth0 -f -q");
+          system("udhcpc -i eth0 -q");
 
           printf("Dropping to shell...\n");
           execl("/bin/busybox", "sh", NULL);
@@ -153,14 +131,12 @@ let
       { object = pkgs.cacert; symlink = "/etc/ssl"; }
       # Add all workspace binaries
       { object = "${rustWorkspace}/bin/tdx-info"; symlink = "/bin/tdx-info"; }
-      { object = "${rustWorkspace}/bin/verification"; symlink = "/bin/verification"; }
-      { object = "${rustWorkspace}/bin/attestation-service"; symlink = "/bin/attestation-service"; }
+      { object = "${rustWorkspace}/bin/guardian"; symlink = "/bin/guardian"; }
     ];
     prepend = [
       (pkgs.runCommand "initrd-config" {
         nativeBuildInputs = [ pkgs.cpio pkgs.findutils ];
-        # Ensure reproducible timestamps
-        SOURCE_DATE_EPOCH = "1";
+        SOURCE_DATE_EPOCH = "1";   # Ensure reproducible timestamps
         passAsFile = [ "passwdContents" "groupContents" "sshdConfigContents" ];
         passwdContents = ''
           root::0:0:root:/:/bin/sh
@@ -183,8 +159,7 @@ let
         export SOURCE_DATE_EPOCH=1
         mkdir -p staging/{bin,sbin,etc/ssh}
 
-        # BusyBox symlinks
-        cd staging/bin
+        cd staging/bin   # BusyBox symlinks
         for applet in $(${staticBusybox}/bin/busybox --list-full | grep -v '^sbin/'); do
           ln -sf busybox $(basename $applet)
         done
@@ -550,9 +525,47 @@ let
     '';
   };
 
+  # Script to extract TDX measurements from production boot image
+  extract-measurements = pkgs.writeScriptBin "extract-tdx-measurements" ''
+    #!${pkgs.bash}/bin/bash
+    set -euo pipefail
+
+    OUTPUT="''${1:-tdx-measurements.txt}"
+    TEMP_DIR=$(mktemp -d)
+    trap "rm -rf $TEMP_DIR; kill %% 2>/dev/null || true" EXIT
+
+    cp ${boot-image}/boot.img "$TEMP_DIR/boot.img"
+
+    qemu-system-x86_64 \
+      -machine q35,accel=kvm,kernel-irqchip=split,confidential-guest-support=tdx,hpet=off \
+      -cpu host -smp 4 -m 4G \
+      -object '{"qom-type":"tdx-guest","id":"tdx","quote-generation-socket":{"type":"vsock","cid":"2","port":"4050"}}' \
+      -bios ${firmware}/OVMF.fd \
+      -drive file="$TEMP_DIR/boot.img",format=raw,if=virtio \
+      -netdev user,id=net0,hostfwd=tcp::2222-:22 \
+      -device virtio-net-pci,netdev=net0 \
+      -display none -daemonize
+
+    echo "Waiting for SSH to be ready..."
+    for i in {1..60}; do
+      if ssh-keyscan -p 2222 -T 2 localhost 2>/dev/null | grep -q "ssh-ed25519"; then
+        echo "SSH is ready!"
+        sleep 2
+        ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+          -p 2222 root@localhost '/bin/tdx-info' | tee "$OUTPUT"
+        ssh -p 2222 root@localhost 'poweroff' 2>/dev/null || true
+        exit 0
+      fi
+      sleep 2
+    done
+
+    echo "ERROR: Timeout waiting for SSH to be ready" >&2
+    exit 1
+  '';
+
   all = stdenv.mkDerivation {
     pname = "tdx-vm-artifacts";
-    version = "1.0.4";
+    version = "1.0.0-preview";
     dontUnpack = true;
 
     installPhase = ''
@@ -562,12 +575,13 @@ let
       ln -s ${initfs}/initrd $out/rootfs.img
       ln -s ${firmware}/OVMF.fd $out/OVMF_DEBUG.fd
       ln -s ${boot-image}/boot.img $out/boot.img
+      ln -s ${extract-measurements}/bin/extract-tdx-measurements $out/extract-tdx-measurements
     '';
   };
 
 in {
   # Expose individual components for reproducibility testing
-  inherit kernel initfs firmware boot-image tools-image all rustWorkspace tdxInfo;
+  inherit kernel initfs firmware boot-image tools-image extract-measurements rustWorkspace all;
 
   # Convenience: default output points to combined artifacts
   default = all;
