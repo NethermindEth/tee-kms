@@ -67,15 +67,29 @@ class TestMetrics:
             else:
                 status = "[dim]?[/dim]"
 
-            # Health status (derived from VMStatus)
-            health_icon = "✓" if vm.status == VMStatus.READY else "○"
+            # Get actual health status string from VM
+            health_status = vm.health_status or "unknown"
+
+            # Color and icon based on health status
+            if health_status == "healthy":
+                health_color = "green"
+                health_icon = "✓"
+            elif health_status == "offline":
+                health_color = "dim"
+                health_icon = "○"
+            elif health_status in ("verifying", "syncing", "leader", "follower"):
+                health_color = "yellow"
+                health_icon = "◐"
+            else:
+                health_color = "dim"
+                health_icon = "?"
 
             # Build row: VM-ID  Status  IP  Health
             parts = [
                 status,
                 f"{vm.vm_id:6}",
                 f"{vm.ip:15}",
-                f"[{'green' if vm.status == VMStatus.READY else 'dim'}]{health_icon}API[/]",
+                f"[{health_color}]{health_icon} {health_status.upper()}[/]",
             ]
             lines.append(" ".join(parts))
 

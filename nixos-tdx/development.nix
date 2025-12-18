@@ -172,6 +172,7 @@
     cargo
     gcc
     docker-compose
+    jq
   ];
 
   # uv needs basic libs to run downloaded python executables (.venv/bin/python)

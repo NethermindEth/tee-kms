@@ -53,6 +53,7 @@ class VMState:
     # Check results (ephemeral)
     qemu_pid: Optional[int] = None
     process_state: Optional[str] = None  # R/S/Z/etc
+    health_status: Optional[str] = None  # "healthy", "offline", "leader", "follower", etc.
 
 
 class VMMonitor:
@@ -203,14 +204,14 @@ printf '}}\\n'
 
         return f"""
 # VM {index}: {vm.vm_id} (fast path)
-if curl -sf {health_url} --max-time {self.health_timeout} 2>/dev/null | grep -q '"status":"healthy"'; then
+if curl -sf {health_url} --max-time {self.health_timeout} 2>/dev/null | jq -e '.status == "healthy"' >/dev/null 2>&1; then
   results[{index}]='"{index}": {{"health": "healthy"}}'
 else
   # Health failed, check process
   PID=$(pgrep -f {pattern} 2>/dev/null | head -1)
   if [ -n "$PID" ]; then
     STATE=$(awk '{{print $3}}' /proc/$PID/stat 2>/dev/null || echo "gone")
-    results[{index}]=$(printf '"{index}": {{"pid": "%s", "state": "%s", "health": "failed"}}' "$PID" "$STATE")
+    results[{index}]=$(printf '"{index}": {{"pid": "%s", "state": "%s", "health": "offline"}}' "$PID" "$STATE")
   else
     results[{index}]='"{index}": {{"status": "stopped"}}'
   fi
@@ -235,7 +236,7 @@ fi""".strip()
         if vm.health_url:
             health_url = shlex.quote(vm.health_url)
             script_parts.append(
-                f'  HEALTH=$(curl -sf {health_url} --max-time {self.health_timeout} 2>/dev/null && echo "healthy" || echo "failed")'
+                f'  HEALTH=$(curl -sf {health_url} --max-time {self.health_timeout} 2>/dev/null | jq -r .status 2>/dev/null || echo "offline")'
             )
         else:
             script_parts.append('  HEALTH="none"')
@@ -261,6 +262,7 @@ fi""".strip()
         if "health" in check_result and check_result["health"] == "healthy" and "pid" not in check_result:
             self._set_status(vm, VMStatus.READY)
             vm.error_message = None
+            vm.health_status = "healthy"
             return
 
         # Extract check results
@@ -273,6 +275,7 @@ fi""".strip()
         # Update ephemeral state
         vm.qemu_pid = int(pid) if pid and pid not in ("null", "none", "") else None
         vm.process_state = state if state not in ("null", "none", "gone", "") else None
+        vm.health_status = health if health not in ("null", "none", "") else None
 
         # State machine: match (pid, state, ssh, health) → VMStatus
         match (vm.qemu_pid, vm.process_state, ssh, health):
@@ -294,7 +297,7 @@ fi""".strip()
             case (pid, "R" | "S", "closed", _):  # Process running but SSH not ready
                 self._set_status(vm, VMStatus.BOOTING, "SSH not ready")
 
-            case (pid, "R" | "S", _, "failed"):  # Process running but health failing
+            case (pid, "R" | "S", _, "offline"):  # Process running but health failing
                 self._set_status(vm, VMStatus.BOOTING, "health not ready")
 
             case (pid, "R" | "S", "open", "none"):  # Process running, SSH ready, no health endpoint
