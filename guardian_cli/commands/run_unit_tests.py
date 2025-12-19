@@ -16,7 +16,7 @@ import logging
 import atexit
 import subprocess
 
-from guardian_cli.utils import load_config, sync_to_guest_vm, remote_execute, ensure_ssh_connection
+from guardian_cli.utils import load_config, sync_to_guest_vm, remote_execute
 from guardian_cli.utils.vm import build_vm_image, launch_vm, setup_trust_authority_config
 from guardian_cli.tui import startup_tui, wait_for_user_exit
 from guardian_cli.utils.vm_monitor import VMMonitor, VMStatus, VMState
@@ -76,7 +76,6 @@ def main(launch_tui=True):
     logger.info("=" * 40)
 
     config = load_config()
-    ensure_ssh_connection(config)
 
     # Create dev VM state for monitoring
     dev_vm = VMState(
