@@ -1,5 +1,6 @@
 import click
 from .test import test
+from .vm_control import vm
 
 
 @click.group()
@@ -9,6 +10,7 @@ def cli():
 
 
 cli.add_command(test)
+cli.add_command(vm)
 
 
 @cli.command()
