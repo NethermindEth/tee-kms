@@ -24,28 +24,34 @@ def render_zellij_config() -> str:
     This replaces the need for a static zellij-config.kdl file.
     Keybindings use python -m to call switch_tab command.
 
+    Uses shared_except to ensure keybindings work in all modes (normal, scroll, etc).
+    Dynamically generates Ctrl+1 through Ctrl+9 keybindings for tab switching.
+
     Returns:
         KDL config string ready to pipe to `zellij --config /dev/stdin`
     """
-    config = """default_mode "normal"
+    # Generate Ctrl+1 through Ctrl+9 keybindings
+    tab_keybinds = []
+    for i in range(1, 10):
+        tab_keybinds.append(f'''        bind "Ctrl {i}" {{
+            Run "python3" "-m" "guardian_cli.commands.switch_tab" "{i}" {{ close_on_exit true; }}
+        }}''')
 
-keybinds {
-    normal {
-        bind "Ctrl 1" {
-            Run "python3" "-m" "guardian_cli.commands.switch_tab" "1" { close_on_exit true; }
-        }
-        bind "Ctrl 2" {
-            Run "python3" "-m" "guardian_cli.commands.switch_tab" "2" { close_on_exit true; }
-        }
-        bind "Ctrl 3" {
-            Run "python3" "-m" "guardian_cli.commands.switch_tab" "3" { close_on_exit true; }
-        }
-        bind "Ctrl Left" { GoToPreviousTab; }
-        bind "Ctrl Right" { GoToNextTab; }
-        bind "Ctrl q" { Quit; }
-        bind "Ctrl c" { SwitchToMode "Normal"; }
-    }
-}
+    tab_keybinds_str = "\n".join(tab_keybinds)
+
+    config = f"""default_mode "normal"
+
+keybinds {{
+    shared_except "locked" {{
+{tab_keybinds_str}
+        bind "Ctrl s" {{ SwitchToMode "Scroll"; }}
+        bind "Ctrl q" {{ Quit; }}
+    }}
+    scroll {{
+        bind "Ctrl s" {{ SwitchToMode "Normal"; }}
+        bind "Ctrl c" {{ ScrollToBottom; SwitchToMode "Normal"; }}
+    }}
+}}
 
 theme "default"
 mouse_mode false
@@ -117,7 +123,7 @@ class TabManager:
         self.running = False
         self.socket_server = None
 
-    def register_tab(self, name, command=None, args=None, is_main=False):
+    def register_tab(self, name, command=None, args=None, is_main=False, default_mode="scroll"):
         """
         Register a Zellij tab.
 
@@ -126,7 +132,12 @@ class TabManager:
             command: Command to run in tab (e.g. "guardian", "python3")
             args: List of command arguments (e.g. ["ssh"] or ["-m", "guardian_cli.commands.run_integration_tests"])
             is_main: Whether this is the main tab (already exists)
+            default_mode: Default Zellij mode for this tab ("normal" or "scroll", default: "scroll")
         """
+
+        # Validate default_mode
+        if default_mode not in ["normal", "scroll"]:
+            raise ValueError(f"Invalid default_mode: {default_mode}. Must be 'normal' or 'scroll'")
 
         tab = {
             "name": name,
@@ -135,6 +146,7 @@ class TabManager:
             "args": args or [],
             "spawned": is_main,  # Main tab already exists
             "is_main": is_main,
+            "default_mode": default_mode,
         }
         self.tabs.append(tab)
         if is_main:
@@ -188,6 +200,21 @@ class TabManager:
     }}
 }}'''
         return layout
+
+    def spawn_multiple_tabs(self, tab_indices):
+        """
+        Spawn multiple Zellij tabs at once in the background.
+
+        Args:
+            tab_indices: List of tab indices to spawn (1-indexed)
+
+        Returns:
+            dict: {tab_index: success_bool}
+        """
+        results = {}
+        for idx in tab_indices:
+            results[idx] = self.spawn_tab(idx, focus=False)
+        return results
 
     def spawn_tab(self, tab_index, focus=True):
         """
@@ -267,6 +294,7 @@ class TabManager:
     def switch_to_tab(self, tab_index):
         """
         Switch to a tab (spawn if needed, then switch).
+        Automatically switches to the tab's default_mode.
 
         Args:
             tab_index: Tab number (1-indexed)
@@ -299,6 +327,16 @@ class TabManager:
                 check=True,
             )
             self.active_idx = tab_index - 1  # Update active index (0-indexed)
+
+            # Switch to default mode
+            mode = tab.get("default_mode", "scroll")
+            subprocess.run(
+                ["zellij", "action", "switch-mode", mode],
+                capture_output=True,
+                text=True,
+            )
+            # Note: No error checking - mode switch failure shouldn't fail the tab switch
+
             return True
 
         except subprocess.CalledProcessError as e:

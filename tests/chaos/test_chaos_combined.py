@@ -14,12 +14,12 @@ Tests cover:
 
 import pytest
 import random
-import asyncio
+import time
 
 
 @pytest.mark.chaos
 @pytest.mark.slow
-async def test_random_node_crashes(vm_monitor):
+def test_random_node_crashes(vm_monitor):
     """
     Randomly crash and restart nodes over 5 minutes.
 
@@ -31,15 +31,15 @@ async def test_random_node_crashes(vm_monitor):
     """
     # --- Setup: 5-node cluster
     # subprocess.call(["guardian", "cluster", "start", "--nodes", "5"])
-    # await vm_monitor.wait_for_all_healthy(timeout=30.0)
+    # vm_monitor.wait_for_all_healthy(timeout=30.0)
 
     # --- Write initial reference data
-    # leader = await get_leader(vm_monitor)
+    # leader = get_leader(vm_monitor)
     # reference_data = {}
     # for i in range(100):
     #     key = f"reference_{i}"
     #     value = f"value_{i}"
-    #     await write_key(leader.ip, key, value)
+    #     write_key(leader.ip, key, value)
     #     reference_data[key] = value
 
     # --- Track successful writes during chaos
@@ -62,14 +62,14 @@ async def test_random_node_crashes(vm_monitor):
     #
     #         if action == "kill":
     #             subprocess.call(["guardian", "vm", "kill", "--target", node.ip])
-    #             await asyncio.sleep(random.uniform(2, 5))
+    #             time.sleep(random.uniform(2, 5))
     #         elif action == "restart":
     #             subprocess.call(["guardian", "vm", "restart", "--target", node.ip])
-    #             await asyncio.sleep(random.uniform(5, 10))
+    #             time.sleep(random.uniform(5, 10))
     #
-    #         await asyncio.sleep(random.uniform(3, 10))
+    #         time.sleep(random.uniform(3, 10))
     #
-    # nemesis_task = asyncio.create_task(chaos_nemesis())
+    # nemesis_task = # asyncio.create_task(chaos_nemesis())
 
     # --- Concurrent client operations
     # async def client_operations():
@@ -77,46 +77,46 @@ async def test_random_node_crashes(vm_monitor):
     #     while not nemesis_task.done():
     #         try:
     #             # Try to find current leader
-    #             leader = await get_leader(vm_monitor)
+    #             leader = get_leader(vm_monitor)
     #
     #             # Write data
     #             key = f"chaos_write_{write_count}"
     #             value = f"value_{write_count}"
-    #             response = await write_key(leader.ip, key, value, timeout=5.0)
+    #             response = write_key(leader.ip, key, value, timeout=5.0)
     #
     #             if response.status == 200:
     #                 chaos_writes[key] = value
     #                 write_count += 1
     #         except Exception as e:
     #             # Expected during chaos - leader may be down
-    #             await asyncio.sleep(1.0)
+    #             time.sleep(1.0)
     #
-    #         await asyncio.sleep(random.uniform(0.1, 0.5))
+    #         time.sleep(random.uniform(0.1, 0.5))
     #
-    # client_task = asyncio.create_task(client_operations())
+    # client_task = # asyncio.create_task(client_operations())
 
     # --- Wait for chaos to complete
-    # await nemesis_task
+    # nemesis_task
     # client_task.cancel()
 
     # --- Heal all and wait for stabilization
     # subprocess.call(["guardian", "cluster", "heal-all"])
-    # await asyncio.sleep(30.0)
+    # time.sleep(30.0)
 
     # --- Verify: All reference data intact
     # for node in vm_monitor.nodes:
     #     for key, expected_value in reference_data.items():
-    #         value = await read_key(node.ip, key)
+    #         value = read_key(node.ip, key)
     #         assert value == expected_value, f"Reference data corrupted on node {node.id}"
 
     # --- Verify: All successful chaos writes are present
     # for node in vm_monitor.nodes:
     #     for key, expected_value in chaos_writes.items():
-    #         value = await read_key(node.ip, key)
+    #         value = read_key(node.ip, key)
     #         assert value == expected_value, f"Chaos write lost on node {node.id}"
 
     # --- Verify: All nodes have same final state
-    # final_log_indices = [await get_metrics(n.ip)["last_log_index"] for n in vm_monitor.nodes]
+    # final_log_indices = [get_metrics(n.ip)["last_log_index"] for n in vm_monitor.nodes]
     # assert len(set(final_log_indices)) == 1, "All nodes should converge to same log"
 
     pass
@@ -124,7 +124,7 @@ async def test_random_node_crashes(vm_monitor):
 
 @pytest.mark.chaos
 @pytest.mark.slow
-async def test_random_network_partitions(vm_monitor):
+def test_random_network_partitions(vm_monitor):
     """
     Create random network partitions for 5 minutes.
 
@@ -136,7 +136,7 @@ async def test_random_network_partitions(vm_monitor):
     """
     # --- Setup: 5-node cluster
     # subprocess.call(["guardian", "cluster", "start", "--nodes", "5"])
-    # await vm_monitor.wait_for_all_healthy(timeout=30.0)
+    # vm_monitor.wait_for_all_healthy(timeout=30.0)
 
     # --- Chaos nemesis
     # async def partition_nemesis():
@@ -170,12 +170,12 @@ async def test_random_network_partitions(vm_monitor):
     #         elif partition_type == "heal":
     #             subprocess.call(["guardian", "vm", "reconnect", "--all"])
     #
-    #         await asyncio.sleep(random.uniform(10, 30))
+    #         time.sleep(random.uniform(10, 30))
     #
     #     # Final heal
     #     subprocess.call(["guardian", "vm", "reconnect", "--all"])
     #
-    # nemesis_task = asyncio.create_task(partition_nemesis())
+    # nemesis_task = # asyncio.create_task(partition_nemesis())
 
     # --- Monitor for split-brain
     # split_brain_detected = False
@@ -185,7 +185,7 @@ async def test_random_network_partitions(vm_monitor):
     #         leaders_by_term = {}
     #         for node in vm_monitor.nodes:
     #             try:
-    #                 metrics = await get_metrics(node.ip, timeout=2.0)
+    #                 metrics = get_metrics(node.ip, timeout=2.0)
     #                 if metrics["raft_is_leader"] == 1:
     #                     term = metrics["raft_term"]
     #                     if term not in leaders_by_term:
@@ -199,27 +199,27 @@ async def test_random_network_partitions(vm_monitor):
     #                 split_brain_detected = True
     #                 pytest.fail(f"SPLIT-BRAIN! Term {term}: {leaders}")
     #
-    #         await asyncio.sleep(1.0)
+    #         time.sleep(1.0)
     #
-    # monitor_task = asyncio.create_task(monitor_split_brain())
+    # monitor_task = # asyncio.create_task(monitor_split_brain())
 
     # --- Wait for chaos
-    # await nemesis_task
+    # nemesis_task
     # monitor_task.cancel()
 
     # --- Verify: No split-brain occurred
     # assert not split_brain_detected
 
     # --- Verify: Cluster healthy
-    # await asyncio.sleep(30.0)
-    # await vm_monitor.wait_for_all_healthy(timeout=30.0)
+    # time.sleep(30.0)
+    # vm_monitor.wait_for_all_healthy(timeout=30.0)
 
     pass
 
 
 @pytest.mark.chaos
 @pytest.mark.slow
-async def test_combined_chaos(vm_monitor):
+def test_combined_chaos(vm_monitor):
     """
     Combined chaos: crashes + partitions + latency simultaneously.
 
@@ -233,12 +233,12 @@ async def test_combined_chaos(vm_monitor):
     """
     # --- Setup: 7-node cluster (larger for more chaos possibilities)
     # subprocess.call(["guardian", "cluster", "start", "--nodes", "7"])
-    # await vm_monitor.wait_for_all_healthy(timeout=30.0)
+    # vm_monitor.wait_for_all_healthy(timeout=30.0)
 
     # --- Write baseline data
-    # leader = await get_leader(vm_monitor)
+    # leader = get_leader(vm_monitor)
     # for i in range(50):
-    #     await write_key(leader.ip, f"baseline_{i}", f"value_{i}")
+    #     write_key(leader.ip, f"baseline_{i}", f"value_{i}")
 
     # --- Multiple concurrent chaos agents
     # async def crash_agent():
@@ -247,9 +247,9 @@ async def test_combined_chaos(vm_monitor):
     #     while time.time() - start < 600:  # 10 minutes
     #         node = random.choice(vm_monitor.nodes)
     #         subprocess.call(["guardian", "vm", "kill", "--target", node.ip])
-    #         await asyncio.sleep(random.uniform(10, 30))
+    #         time.sleep(random.uniform(10, 30))
     #         subprocess.call(["guardian", "vm", "restart", "--target", node.ip])
-    #         await asyncio.sleep(random.uniform(5, 15))
+    #         time.sleep(random.uniform(5, 15))
     #
     # async def partition_agent():
     #     """Randomly partition network"""
@@ -262,7 +262,7 @@ async def test_combined_chaos(vm_monitor):
     #             isolated = random.choice(vm_monitor.nodes)
     #             subprocess.call(["guardian", "vm", "disconnect",
     #                             "--target", isolated.ip])
-    #         await asyncio.sleep(random.uniform(15, 45))
+    #         time.sleep(random.uniform(15, 45))
     #
     # async def latency_agent():
     #     """Randomly inject latency"""
@@ -277,7 +277,7 @@ async def test_combined_chaos(vm_monitor):
     #             subprocess.call(["guardian", "vm", "add-latency",
     #                             "--target", node.ip,
     #                             "--latency", f"{latency}ms"])
-    #         await asyncio.sleep(random.uniform(20, 60))
+    #         time.sleep(random.uniform(20, 60))
     #
     # async def registry_chaos_agent():
     #     """Randomly block measurement registry"""
@@ -287,17 +287,17 @@ async def test_combined_chaos(vm_monitor):
     #             node = random.choice(vm_monitor.nodes)
     #             subprocess.call(["guardian", "registry", "block",
     #                             "--target", node.ip])
-    #             await asyncio.sleep(random.uniform(30, 60))
+    #             time.sleep(random.uniform(30, 60))
     #             subprocess.call(["guardian", "registry", "unblock",
     #                             "--target", node.ip])
-    #         await asyncio.sleep(random.uniform(30, 90))
+    #         time.sleep(random.uniform(30, 90))
 
     # --- Start all chaos agents
     # chaos_tasks = [
-    #     asyncio.create_task(crash_agent()),
-    #     asyncio.create_task(partition_agent()),
-    #     asyncio.create_task(latency_agent()),
-    #     asyncio.create_task(registry_chaos_agent())
+    #     # asyncio.create_task(crash_agent()),
+    #     # asyncio.create_task(partition_agent()),
+    #     # asyncio.create_task(latency_agent()),
+    #     # asyncio.create_task(registry_chaos_agent())
     # ]
 
     # --- Client operations during chaos
@@ -306,18 +306,18 @@ async def test_combined_chaos(vm_monitor):
     #     write_count = 0
     #     while any(not t.done() for t in chaos_tasks):
     #         try:
-    #             leader = await get_leader(vm_monitor)
+    #             leader = get_leader(vm_monitor)
     #             key = f"chaos_{write_count}"
     #             value = f"value_{write_count}"
-    #             response = await write_key(leader.ip, key, value, timeout=10.0)
+    #             response = write_key(leader.ip, key, value, timeout=10.0)
     #             if response.status == 200:
     #                 successful_writes[key] = value
     #                 write_count += 1
     #         except:
     #             pass
-    #         await asyncio.sleep(random.uniform(0.5, 2.0))
+    #         time.sleep(random.uniform(0.5, 2.0))
     #
-    # client_task = asyncio.create_task(client_operations())
+    # client_task = # asyncio.create_task(client_operations())
 
     # --- Monitor for invariant violations
     # violations = []
@@ -327,7 +327,7 @@ async def test_combined_chaos(vm_monitor):
     #         leaders_by_term = {}
     #         for node in vm_monitor.nodes:
     #             try:
-    #                 m = await get_metrics(node.ip, timeout=2.0)
+    #                 m = get_metrics(node.ip, timeout=2.0)
     #                 if m["raft_is_leader"] == 1:
     #                     term = m["raft_term"]
     #                     if term not in leaders_by_term:
@@ -340,46 +340,46 @@ async def test_combined_chaos(vm_monitor):
     #             if len(leaders) > 1:
     #                 violations.append(f"Split-brain in term {term}: {leaders}")
     #
-    #         await asyncio.sleep(2.0)
+    #         time.sleep(2.0)
     #
-    # monitor_task = asyncio.create_task(invariant_monitor())
+    # monitor_task = # asyncio.create_task(invariant_monitor())
 
     # --- Wait for chaos to complete
-    # await asyncio.gather(*chaos_tasks)
+    # # asyncio.gather(*chaos_tasks)
     # client_task.cancel()
     # monitor_task.cancel()
 
     # --- Heal everything
     # subprocess.call(["guardian", "cluster", "heal-all"])
-    # await asyncio.sleep(60.0)
+    # time.sleep(60.0)
 
     # --- Verify: No invariant violations
     # assert len(violations) == 0, f"Invariant violations: {violations}"
 
     # --- Verify: All nodes healthy
-    # await vm_monitor.wait_for_all_healthy(timeout=60.0)
+    # vm_monitor.wait_for_all_healthy(timeout=60.0)
 
     # --- Verify: All nodes converged to same state
-    # final_indices = [await get_metrics(n.ip)["last_log_index"] for n in vm_monitor.nodes]
+    # final_indices = [get_metrics(n.ip)["last_log_index"] for n in vm_monitor.nodes]
     # assert len(set(final_indices)) == 1
 
     # --- Verify: All successful writes present
     # for node in vm_monitor.nodes:
     #     for key, value in successful_writes.items():
-    #         actual = await read_key(node.ip, key)
+    #         actual = read_key(node.ip, key)
     #         assert actual == value, f"Write {key} lost or corrupted"
 
     # --- Verify: Baseline data still intact
     # for node in vm_monitor.nodes:
     #     for i in range(50):
-    #         value = await read_key(node.ip, f"baseline_{i}")
+    #         value = read_key(node.ip, f"baseline_{i}")
     #         assert value == f"value_{i}"
 
     pass
 
 
 @pytest.mark.chaos
-async def test_worst_case_scenario(vm_monitor):
+def test_worst_case_scenario(vm_monitor):
     """
     Orchestrated worst-case scenario: everything fails at once.
 
@@ -393,12 +393,12 @@ async def test_worst_case_scenario(vm_monitor):
     # --- Setup: 5-node cluster across "3 availability zones"
     # # Zones: [0,1], [2,3], [4]
     # subprocess.call(["guardian", "cluster", "start", "--nodes", "5"])
-    # await vm_monitor.wait_for_all_healthy(timeout=30.0)
+    # vm_monitor.wait_for_all_healthy(timeout=30.0)
 
     # --- Write critical data
-    # leader = await get_leader(vm_monitor)
+    # leader = get_leader(vm_monitor)
     # for i in range(100):
-    #     await write_key(leader.ip, f"critical_{i}", f"value_{i}")
+    #     write_key(leader.ip, f"critical_{i}", f"value_{i}")
 
     # --- Disaster: Entire AZ goes down + network partition
     # # Kill nodes 0 and 1 (simulating AZ failure)
@@ -415,18 +415,18 @@ async def test_worst_case_scenario(vm_monitor):
 
     # --- Only nodes 3,4 remain (minority!)
     # # Verify: Cluster unavailable (no quorum)
-    # await asyncio.sleep(10.0)
+    # time.sleep(10.0)
     # for node_id in [3, 4]:
-    #     metrics = await get_metrics(vm_monitor.nodes[node_id].ip)
+    #     metrics = get_metrics(vm_monitor.nodes[node_id].ip)
     #     # Should not have leader
     #     assert metrics["raft_is_leader"] == 0
 
     # --- Recovery: Bring back one node from dead AZ
     # subprocess.call(["guardian", "vm", "restart", "--target", vm_monitor.nodes[0].ip])
-    # await vm_monitor.wait_for_status(0, status="READY", timeout=30.0)
+    # vm_monitor.wait_for_status(0, status="READY", timeout=30.0)
 
     # --- Verify: Quorum restored, cluster operational
-    # await wait_for_condition(
+    # wait_for_condition(
     #     lambda: count_leaders(vm_monitor) == 1,
     #     timeout=15.0,
     #     description="Leader elected after partial recovery"
@@ -437,15 +437,15 @@ async def test_worst_case_scenario(vm_monitor):
 
     # --- Restart remaining dead node
     # subprocess.call(["guardian", "vm", "restart", "--target", vm_monitor.nodes[1].ip])
-    # await vm_monitor.wait_for_status(1, status="READY", timeout=30.0)
+    # vm_monitor.wait_for_status(1, status="READY", timeout=30.0)
 
     # --- Wait for full recovery
-    # await asyncio.sleep(30.0)
+    # time.sleep(30.0)
 
     # --- Verify: All critical data intact
     # for node in vm_monitor.nodes:
     #     for i in range(100):
-    #         value = await read_key(node.ip, f"critical_{i}")
+    #         value = read_key(node.ip, f"critical_{i}")
     #         assert value == f"value_{i}", "Critical data must survive disaster"
 
     pass

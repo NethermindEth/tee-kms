@@ -25,8 +25,8 @@ from rich.progress import Progress
 logger = logging.getLogger("guardian.unit_tests")
 
 UNIT_TESTS_TAB_CONF = [
-    {"name": "Guardian", "is_main": True},
-    {"name": "VM-SSH", "command": "guardian", "args": ["ssh"]},
+    {"name": "Guardian", "is_main": True, "default_mode": "scroll"},
+    {"name": "VM-SSH", "command": "guardian", "args": ["ssh"], "default_mode": "normal"},
 ]
 
 
@@ -42,23 +42,16 @@ class TestMetrics:
         """Convert state to metrics display format."""
         metrics = []
 
-        # Get VM state from monitor (skip if no monitor)
         if self.monitor and self.monitor.vms:
             vm = self.monitor.vms[0]
-
-            # Status with process info
-            if vm.status == VMStatus.BOOTING:
-                ssh_status = "SSH pending" if vm.ssh_port else "N/A"
-                metrics.append(f"[yellow]◐ VM Booting[/yellow] ({ssh_status})")
-            elif vm.status == VMStatus.READY:
-                pid_info = f"PID: {vm.qemu_pid}" if vm.qemu_pid else "?"
-                metrics.append(f"[green]● VM Ready[/green] ({pid_info}, SSH ✓)")
-            elif vm.status == VMStatus.STOPPED:
-                metrics.append("[dim]○ VM Stopped[/dim]")
-            elif vm.status == VMStatus.KILLED:
-                metrics.append(f"[red]✗ VM Killed[/red]: {vm.error_message or 'unknown'}")
-            else:
-                metrics.append(f"[dim]○ VM {vm.status.value}[/dim]")
+            status_display = {
+                VMStatus.STOPPED: "[dim]○ Stopped[/dim]",
+                VMStatus.BOOTING: "[yellow]◐ Booting[/yellow]",
+                VMStatus.SSH_ONLINE: "[green]● SSH Online[/green]",
+                VMStatus.OFFLINE: f"[red]✗ Offline[/red]: {vm.error_message or 'unreachable'}",
+            }
+            status_str = status_display.get(vm.status, f"[dim]○ {vm.status.value}[/dim]")
+            metrics.append(f"VM {status_str}")
 
         if self.tests_passed > 0 or self.tests_failed > 0:
             metrics.append(f"[green]✓ {self.tests_passed}[/green] [red]✗ {self.tests_failed}[/red] tests")
@@ -77,15 +70,9 @@ def main(launch_tui=True):
 
     config = load_config()
 
-    # Create dev VM state for monitoring
-    dev_vm = VMState(
-        vm_id="Guest-VM",
-        ip="192.168.122.10",
-        process_pattern="guardian-dev-vm-0",
-        ssh_port=22,
-        health_url=None,
-    )
-    monitor = VMMonitor(config, [dev_vm], check_interval=2.0)
+    # Create dev VM state for monitoring (no health_url = SSH-only check)
+    dev_vm = VMState(vm_id="Guest-VM", ip="192.168.122.10")
+    monitor = VMMonitor([dev_vm], check_interval=2.0)
     monitor.start()
 
     if launch_tui:
@@ -94,7 +81,7 @@ def main(launch_tui=True):
         progress = Progress(disable=True)
 
     logger.info("\n🔍 Checking guest VM status...")
-    time.sleep(1)
+    monitor.wait_for_update(dev_vm, timeout=10)
 
     if dev_vm.status in (VMStatus.STOPPED, VMStatus.UNKNOWN):
         logger.info("🚀 Guest VM not ready, Syncing VM Config & Building Image...")
@@ -121,8 +108,8 @@ def main(launch_tui=True):
             disk_path="~/nixos-tdx/guest-vm-result/boot.img",
         )
 
-        logger.info("⏳ Waiting for guest VM to be ready...")
-        monitor.wait_for_status(dev_vm, VMStatus.READY, timeout=120)
+        logger.info("⏳ Waiting for guest VM SSH...")
+        monitor.wait_for_status(dev_vm, VMStatus.SSH_ONLINE, timeout=120)
         progress.update(vm_launch_task, completed=100)
 
         # Setup Trust Authority if configured
@@ -131,8 +118,8 @@ def main(launch_tui=True):
             setup_trust_authority_config(config)
 
     elif dev_vm.status == VMStatus.BOOTING:
-        logger.info("⏳ Guest VM booting, waiting for ready status...")
-        monitor.wait_for_status(dev_vm, VMStatus.READY, timeout=120)
+        logger.info("⏳ Guest VM booting, waiting for SSH...")
+        monitor.wait_for_status(dev_vm, VMStatus.SSH_ONLINE, timeout=120)
     else:
         logger.info("✅ Guest VM already running")
 
@@ -154,7 +141,7 @@ def main(launch_tui=True):
         streaming=False,
         target="192.168.122.10",
     )
-    needs_setup = getattr(cache_check, "stdout", "").strip() != "ready"
+    needs_setup = cache_check.stdout.strip() != "ready"
 
     if needs_setup:
         logger.info("\n🔄 Building dev environment...")
@@ -162,6 +149,7 @@ def main(launch_tui=True):
         remote_execute(
             config,
             "cd /workspace && direnv allow && direnv exec . true",
+            streaming=True,
             target="192.168.122.10",
             allocate_tty=launch_tui,
         )
@@ -173,13 +161,13 @@ def main(launch_tui=True):
     remote_execute(
         config,
         'cd /workspace && source "$(ls -t .direnv/flake-profile-*.rc | head -1)" >/dev/null 2>&1 && cargo test --lib --bins --tests --color=always',
+        streaming=True,
         target="192.168.122.10",
         allocate_tty=launch_tui,
     )
     progress.update(test_task, completed=100)
 
     if launch_tui:
-        subprocess.run(["zellij", "action", "switch-mode", "scroll"], capture_output=True)
         wait_for_user_exit()
 
 

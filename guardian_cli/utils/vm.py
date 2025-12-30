@@ -3,8 +3,9 @@ import time
 import subprocess
 import logging
 from typing import Optional
+from dataclasses import dataclass
 from rich.progress import Progress
-from . import remote_execute, _build_rsync_ssh_opts
+from . import remote_execute, _build_rsync_ssh_opts, SSHResult
 
 logger = logging.getLogger("guardian.vm")
 
@@ -12,6 +13,50 @@ logger = logging.getLogger("guardian.vm")
 BRIDGE_NAME = "br0"
 DEV_VM_IP = "192.168.122.10"
 TEST_VM_BASE_IP = "192.168.122.20"
+
+
+@dataclass(slots=True, frozen=True)
+class VMTarget:
+    """VM target information derived from IP or octet."""
+
+    ip: str
+    mac: str
+    cid: int
+    name: str
+    octet: int
+
+
+def parse_vm_target(target: str | int) -> VMTarget:
+    """Parse VM target (IP address or octet) into full VM parameters.
+
+    Args:
+        target: Either full IP (e.g., "192.168.122.20") or last octet (e.g., "20" or 20)
+
+    Returns:
+        VMTarget with ip, mac, cid, name, and octet
+
+    Examples:
+        >>> parse_vm_target("20")
+        VMTarget(ip='192.168.122.20', mac='52:54:00:12:34:14', cid=20, name='guardian-test-vm-20', octet=20)
+        >>> parse_vm_target("192.168.122.21")
+        VMTarget(ip='192.168.122.21', mac='52:54:00:12:34:15', cid=21, name='guardian-test-vm-21', octet=21)
+    """
+    target_str = str(target)
+
+    # Extract last octet
+    if "." in target_str:
+        octet = int(target_str.split(".")[-1])
+        full_ip = target_str
+    else:
+        octet = int(target_str)
+        full_ip = f"192.168.122.{octet}"
+
+    # Derive MAC and CID from octet
+    mac = f"52:54:00:12:34:{octet:02x}"
+    cid = octet
+    name = f"guardian-test-vm-{octet}"
+
+    return VMTarget(ip=full_ip, mac=mac, cid=cid, name=name, octet=octet)
 
 
 def build_qemu_command(name: str, ip: str, mac: str, cid: int, disk: str, bios: str, tdx: bool = True) -> str:
@@ -28,8 +73,8 @@ def build_qemu_command(name: str, ip: str, mac: str, cid: int, disk: str, bios: 
         f"-name {name}",
         f"-machine {machine}",
         "-cpu host",
-        "-smp 8",
-        "-m 16G",
+        "-smp 4",  # Must match test-vm.nix
+        "-m 8G",  # Must match test-vm.nix
     ]
 
     if tdx_obj:
@@ -80,24 +125,19 @@ def setup_trust_authority_config(config):
 
     config_data = {**region_urls[region], "trustauthority_api_key": api_key}
     config_json = json.dumps(config_data, indent=2)
+    target = DEV_VM_IP
 
     try:
-        remote_execute(config, "mkdir -p /etc/trustauthority", streaming=False, target="192.168.122.10", timeout=10)
-
-        write_cmd = f"cat > /etc/trustauthority/config.json << 'EOF'\n{config_json}\nEOF"
-        remote_execute(config, write_cmd, streaming=False, target="192.168.122.10", timeout=10)
-
-        remote_execute(
-            config, "chmod 600 /etc/trustauthority/config.json", streaming=False, target="192.168.122.10", timeout=10
-        )
-        remote_execute(
-            config,
-            "chown root:root /etc/trustauthority/config.json",
-            streaming=False,
-            target="192.168.122.10",
-            timeout=10,
-        )
-
+        # Setup config file with proper permissions in a single command chain
+        setup_cmd = f"""
+        mkdir -p /etc/trustauthority && \\
+        cat > /etc/trustauthority/config.json << 'EOF'
+{config_json}
+EOF
+        chmod 600 /etc/trustauthority/config.json && \\
+        chown root:root /etc/trustauthority/config.json
+        """
+        remote_execute(config, setup_cmd, streaming=False, target=target, timeout=10)
         logger.info("Trust Authority configured")
     except Exception as e:
         logger.info(f"Trust Authority setup failed: {e}")
@@ -202,6 +242,11 @@ def launch_vm(
         bios_path: Path to BIOS file
         disk_path: Path to disk image
     """
+
+    # Check for duplicate MAC address
+    check = remote_execute(config, f"pgrep -f 'mac={mac}'", streaming=False, raise_on_nonzero=False)
+    if check.returncode == 0:
+        raise ValueError(f"MAC address {mac} is already in use by another VM")
 
     # Copy boot image & change to read/write
     writable_boot_path = f"/tmp/guardian-{name}.img"

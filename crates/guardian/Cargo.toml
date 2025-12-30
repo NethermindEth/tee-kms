@@ -9,27 +9,31 @@ common = { path = "../common" }
 attestation = { path = "../attestation" }
 consensus = { path = "../consensus" }
 
-# Async runtime
-tokio.workspace = true
-
-# HTTP server
+# Web framework
 axum = "0.7"
-tower-http = { version = "0.5", features = ["trace"] }
+tower = { version = "0.4", features = ["timeout"] }
+tower-http = { version = "0.6", features = ["trace"] }
+tokio = { version = "1", features = ["full"] }
 
 # Serialization
-serde.workspace = true
-serde_json.workspace = true
-
-# Logging
-tracing.workspace = true
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 
 # Error handling
-anyhow.workspace = true
-thiserror.workspace = true
+anyhow = "1.0"
+
+# Logging
+tracing = "0.1"
 
 # Encoding
-base64 = "0.22"
 hex = "0.4"
+base64 = "0.22"
+
+# Crypto
+sha2 = "0.10"
+
+# HTTP client
+reqwest = { version = "0.11", features = ["json"] }
 
 [lints.rust]
 unsafe_code = "forbid"

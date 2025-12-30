@@ -144,6 +144,7 @@
   # SGX hardware configuration managed by tdx-host-attestation module
 
   config.environment.systemPackages = with pkgs; [
+    python3  # Required for sshuttle
     qemu-tdx
     sgx-pck-id-retrieval-tool
     msr-tools
@@ -239,53 +240,80 @@
 
   config.services.openssh.settings.AllowTcpForwarding = true;
 
-  config.services.dnsmasq = {  # DHCP and DNS server for guest VMs on br0 bridge
+  config.services.dnsmasq = let
+
+    # Generate static DHCP leases for test VMs (IPs .20 to .119)
+    # Each VM gets: MAC address, IP, hostname, and DHCP option 224 (public IP identity)
+    generateTestVMs = start: end:
+      lib.lists.flatten (lib.genList (i: let
+        vmNum = start + i;
+        lastOctet = vmNum;
+        # MAC: 52:54:00:12:34:XX where XX is the last octet in hex
+        mac = "52:54:00:12:34:${lib.toLower (lib.toHexString lastOctet)}";
+        ip = "192.168.122.${toString lastOctet}";
+        hostname = "guardian-test-vm-${toString vmNum}";
+      in {
+        inherit mac ip hostname;
+      }) (end - start + 1));
+
+    testVMs = generateTestVMs 20 119;  # 100 test VMs (.20 to .119)
+
+  in {
     enable = true;
     settings = {
-      interface = "br0";  # Listen only on br0 bridge interface
+      interface = "br0";
       bind-interfaces = true;
 
       # Domain configuration
       domain = "guardian.local";
-      expand-hosts = true;  # Auto-append .guardian.local to short names
-      local = "/guardian.local/";  # Never forward queries for this domain
+      expand-hosts = true;
+      local = "/guardian.local/";
 
-      dhcp-range = "192.168.122.128,192.168.122.254,infinite";  # Dynamic DHCP Range
+      # Dynamic DHCP range for any other VMs
+      dhcp-range = "192.168.122.128,192.168.122.254,infinite";
 
-      dhcp-host = [  # Static DHCP leases
-        # Dev VM - for unit tests
-        "52:54:00:12:34:0a,192.168.122.10,guardian-dev-vm-0,infinite"
+      # Static DHCP leases with tags for option 224
+      dhcp-host =
+        [ "52:54:00:12:34:0a,set:dev,192.168.122.10,guardian-dev-vm-0,infinite"
+          "52:54:00:12:34:13,set:measure,192.168.122.19,guardian-measurements-vm,infinite"
+        ]
+        ++ (map (vm: let
+             lastOctet = toString (lib.toInt (lib.last (lib.splitString "." vm.ip)));
+           in "${vm.mac},set:vm${lastOctet},${vm.ip},${vm.hostname},infinite") testVMs);
 
-        # Test VMs - for integration tests
-        "52:54:00:12:34:14,192.168.122.20,guardian-test-vm-0,infinite"
-        "52:54:00:12:34:15,192.168.122.21,guardian-test-vm-1,infinite"
-        "52:54:00:12:34:16,192.168.122.22,guardian-test-vm-2,infinite"
-        "52:54:00:12:34:17,192.168.122.23,guardian-test-vm-3,infinite"
-        "52:54:00:12:34:18,192.168.122.24,guardian-test-vm-4,infinite"
-      ];
-
-      # DHCP options
+      # Global DHCP options
       dhcp-option = [
-        "option:router,192.168.122.1"           # Gateway
-        "option:dns-server,192.168.122.1"       # DNS server (host dnsmasq)
+        "option:router,192.168.122.1"
+        "option:dns-server,192.168.122.1"
       ];
 
-      # Forward *.guardian.local queries to DNS proxy container
-      # DNS proxy watches Docker and returns current container IPs
+      # Custom option 224 (public IP identity) using tags
+      dhcp-option-force =
+        [ "tag:dev,224,192.168.122.10"
+          "tag:measure,224,192.168.122.19"
+        ]
+        ++ (map (vm: let
+             lastOctet = toString (lib.toInt (lib.last (lib.splitString "." vm.ip)));
+           in "tag:vm${lastOctet},224,${vm.ip}") testVMs);
+
+      # DNS forwarding
       server = [
-        "/guardian.local/127.0.0.1#5454"
-        "8.8.8.8"
+        "/measurement-registry/127.0.0.1#5454"  # Forward measurement-registry to Docker DNS proxy
+        "/openobserve/127.0.0.1#5454"           # Forward openobserve to Docker DNS proxy
+        "8.8.8.8"                                # Upstream DNS for everything else
         "1.1.1.1"
       ];
 
       # DNS caching
       cache-size = 1000;
-      no-negcache = true;  # Don't cache NXDOMAIN responses
+      no-negcache = true;
 
-      # Security options
-      bogus-priv = true;  # Don't forward private IPs upstream
-      stop-dns-rebind = true;  # Reject upstream responses with private IPs
-      localise-queries = true;  # Return IP based on source interface
+      # Allow DNS responses with private IPs for Docker container hostnames
+      rebind-domain-ok = [
+        "/measurement-registry/"
+        "/openobserve/"
+      ];
+      localise-queries = true;
 
       log-dhcp = true;
       log-queries = true;

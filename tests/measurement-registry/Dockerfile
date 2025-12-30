@@ -15,7 +15,8 @@ RUN pip install --no-cache-dir \
     fastapi==0.109.0 \
     "uvicorn[standard]==0.27.0" \
     pydantic==2.5.3 \
-    pyyaml==6.0.1
+    pyyaml==6.0.1 \
+    watchdog==4.0.0
 
 # Create non-root user
 RUN adduser --disabled-password --gecos "" appuser && \

@@ -32,6 +32,24 @@ pub struct MeasurementVerificationResponse {
     pub verified_at: Option<String>,
 }
 
+/// Bootstrap node information from registry
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BootstrapNode {
+    /// IP address
+    pub ip_address: std::net::Ipv4Addr,
+    /// RAFT port
+    pub raft_port: u16,
+    /// API port
+    pub api_port: u16,
+}
+
+/// Node discovery response from registry
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeDiscoveryResponse {
+    /// List of bootstrap nodes
+    pub nodes: Vec<BootstrapNode>,
+}
+
 impl MeasurementRegistryClient {
     /// Create new registry client
     pub fn new(base_url: String) -> Self {
@@ -121,6 +139,49 @@ impl MeasurementRegistryClient {
 
         Ok(measurements)
     }
+
+    /// Get bootstrap nodes for namespace
+    pub async fn get_nodes(&self, namespace: &str) -> ConsensusResult<Vec<BootstrapNode>> {
+        let url = format!("{}/nodes?namespace={}", self.base_url, namespace);
+
+        debug!("Querying bootstrap nodes: {}", url);
+
+        let response = self
+            .client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| {
+                ConsensusError::Other(format!(
+                    "Failed to query bootstrap nodes: {}",
+                    e
+                ))
+            })?;
+
+        if response.status().is_success() {
+            let discovery_response: NodeDiscoveryResponse = response
+                .json()
+                .await
+                .map_err(|e| {
+                    ConsensusError::Other(format!(
+                        "Failed to parse node discovery response: {}",
+                        e
+                    ))
+                })?;
+            
+            Ok(discovery_response.nodes)
+        } else if response.status() == reqwest::StatusCode::NOT_FOUND {
+            // No nodes registered yet - empty list
+            Ok(vec![])
+        } else {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            Err(ConsensusError::Other(format!(
+                "Node discovery query failed with status {}: {}",
+                status, body
+            )))
+        }
+    }
 }
 
 /// Attestation verifier for join requests
@@ -183,9 +244,8 @@ impl AttestationJoinHook {
                 
                 error!(
                     node_id = request.node_id,
-                    error = %e,
                     duration_ms = duration_ms,
-                    "Attestation verification failed"
+                    "Attestation verification failed: {}", e
                 );
                 
                 ConsensusError::AttestationFailed(format!("Quote verification failed: {}", e))
@@ -199,10 +259,9 @@ impl AttestationJoinHook {
             
             error!(
                 node_id = request.node_id,
-                error = ?verification_result.error,
-                tcb_status = %verification_result.tcb_status,
                 duration_ms = duration_ms,
-                "Attestation verification failed"
+                "Attestation verification failed: {}",
+                verification_result.error.as_ref().unwrap_or(&"Unknown error".to_string())
             );
             
             return Err(ConsensusError::AttestationFailed(
@@ -214,8 +273,7 @@ impl AttestationJoinHook {
 
         info!(
             node_id = request.node_id,
-            tcb_status = %verification_result.tcb_status,
-            "TDX quote verified successfully"
+            "TDX quote verified"
         );
 
         // 2. Extract RTMR measurements
@@ -250,9 +308,8 @@ impl AttestationJoinHook {
             
             error!(
                 node_id = request.node_id,
-                measurement_hash = %measurement_hash,
                 namespace = %self.namespace,
-                "Measurement not in whitelist"
+                "Measurement {} not in registry", measurement_hash
             );
             
             return Err(ConsensusError::MeasurementNotTrusted(format!(
@@ -280,8 +337,7 @@ impl AttestationJoinHook {
                 
                 error!(
                     node_id = request.node_id,
-                    error = %e,
-                    "Nonce binding verification failed"
+                    "Nonce binding verification failed: {}", e
                 );
                 
                 e
@@ -295,7 +351,7 @@ impl AttestationJoinHook {
         info!(
             node_id = request.node_id,
             duration_ms = duration_ms,
-            "✅ Node admission approved"
+            "Node admission approved"
         );
         
         Ok(())

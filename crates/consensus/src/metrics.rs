@@ -123,6 +123,58 @@ lazy_static! {
         ),
         &["type"] // raft, api
     ).unwrap();
+
+    // ========== Gossip Protocol Metrics ==========
+
+    /// Number of peers in gossip cache
+    pub static ref GOSSIP_PEERS_CACHED: IntGauge = IntGauge::new(
+        "gossip_peers_cached",
+        "Number of peers discovered via gossip protocol"
+    ).unwrap();
+
+    /// Total peer advertisements received
+    pub static ref GOSSIP_ADVERTISEMENTS_RECEIVED: IntCounter = IntCounter::new(
+        "gossip_advertisements_received_total",
+        "Total peer advertisements received via gossip"
+    ).unwrap();
+
+    /// Peer advertisements rejected
+    pub static ref GOSSIP_ADVERTISEMENTS_REJECTED: IntCounterVec = IntCounterVec::new(
+        Opts::new(
+            "gossip_advertisements_rejected_total",
+            "Total peer advertisements rejected"
+        ),
+        &["reason"] // invalid_signature, too_old, invalid_format, etc.
+    ).unwrap();
+
+    /// Peer advertisements sent
+    pub static ref GOSSIP_ADVERTISEMENTS_SENT: IntCounter = IntCounter::new(
+        "gossip_advertisements_sent_total",
+        "Total peer advertisements sent to other nodes"
+    ).unwrap();
+
+    /// Peer list requests received
+    pub static ref GOSSIP_PEER_LIST_REQUESTS: IntCounter = IntCounter::new(
+        "gossip_peer_list_requests_total",
+        "Total peer list requests received"
+    ).unwrap();
+
+    // ========== IP Blacklist Metrics ==========
+
+    /// Number of currently blacklisted IPs
+    pub static ref IP_BLACKLIST_SIZE: IntGauge = IntGauge::new(
+        "ip_blacklist_size",
+        "Number of currently blacklisted IP addresses"
+    ).unwrap();
+
+    /// Total IPs added to blacklist
+    pub static ref IP_BLACKLIST_ADDITIONS: IntCounterVec = IntCounterVec::new(
+        Opts::new(
+            "ip_blacklist_additions_total",
+            "Total IP addresses added to blacklist"
+        ),
+        &["reason"] // attestation_failed, rate_limit_exceeded, etc.
+    ).unwrap();
 }
 
 /// Initialize RAFT-specific metrics by registering them with the common registry
@@ -160,6 +212,24 @@ pub fn init_raft_metrics() -> Result<(), Box<dyn std::error::Error>> {
             .expect("Failed to register network_operations_total metric");
         common::metrics::METRICS_REGISTRY.register(Box::new(NETWORK_ACTIVE_CONNECTIONS.clone()))
             .expect("Failed to register network_active_connections metric");
+
+        // Register gossip metrics
+        common::metrics::METRICS_REGISTRY.register(Box::new(GOSSIP_PEERS_CACHED.clone()))
+            .expect("Failed to register gossip_peers_cached metric");
+        common::metrics::METRICS_REGISTRY.register(Box::new(GOSSIP_ADVERTISEMENTS_RECEIVED.clone()))
+            .expect("Failed to register gossip_advertisements_received_total metric");
+        common::metrics::METRICS_REGISTRY.register(Box::new(GOSSIP_ADVERTISEMENTS_REJECTED.clone()))
+            .expect("Failed to register gossip_advertisements_rejected_total metric");
+        common::metrics::METRICS_REGISTRY.register(Box::new(GOSSIP_ADVERTISEMENTS_SENT.clone()))
+            .expect("Failed to register gossip_advertisements_sent_total metric");
+        common::metrics::METRICS_REGISTRY.register(Box::new(GOSSIP_PEER_LIST_REQUESTS.clone()))
+            .expect("Failed to register gossip_peer_list_requests_total metric");
+
+        // Register IP blacklist metrics
+        common::metrics::METRICS_REGISTRY.register(Box::new(IP_BLACKLIST_SIZE.clone()))
+            .expect("Failed to register ip_blacklist_size metric");
+        common::metrics::METRICS_REGISTRY.register(Box::new(IP_BLACKLIST_ADDITIONS.clone()))
+            .expect("Failed to register ip_blacklist_additions_total metric");
     });
     Ok(())
 }

@@ -15,6 +15,9 @@ from pathlib import Path
 import yaml
 import logging
 from hashlib import sha256
+import threading
+from watchdog.observers import Observer
+from watchdog.events import FileSystemEventHandler
 
 # Configure logging
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -64,6 +67,9 @@ measurements: Dict[str, Dict[str, TrustedMeasurement]] = {}
 # Structure: {namespace: [BootstrapNode]}
 bootstrap_nodes: Dict[str, List[BootstrapNode]] = {}
 
+# Thread lock for safe reloading
+registry_lock = threading.Lock()
+
 
 # --- Helper Functions ---
 
@@ -91,7 +97,7 @@ def compute_measurement_hash(rtmr0: str, rtmr1: str, rtmr2: str, rtmr3: str) -> 
 
 
 def load_registry(config_path: str = "/app/registry.yaml"):
-    """Load measurements and nodes from YAML config file"""
+    """Load measurements and nodes from YAML config file (thread-safe)"""
 
     path = Path(config_path)
     if not path.exists():
@@ -104,11 +110,15 @@ def load_registry(config_path: str = "/app/registry.yaml"):
         with open(path) as f:
             config = yaml.safe_load(f)
 
+        # Build new data structures
+        new_measurements: Dict[str, Dict[str, TrustedMeasurement]] = {}
+        new_bootstrap_nodes: Dict[str, List[BootstrapNode]] = {}
+
         # Load measurements
         if "measurements" in config:
             for namespace, entries in config["measurements"].items():
-                if namespace not in measurements:
-                    measurements[namespace] = {}
+                if namespace not in new_measurements:
+                    new_measurements[namespace] = {}
 
                 for entry in entries:
                     measurement_hash = compute_measurement_hash(
@@ -124,7 +134,7 @@ def load_registry(config_path: str = "/app/registry.yaml"):
                         revoked=entry.get("revoked", False),
                     )
 
-                    measurements[namespace][measurement_hash] = trusted
+                    new_measurements[namespace][measurement_hash] = trusted
 
                     revoked_str = "REVOKED" if trusted.revoked else "trusted"
                     desc = entry.get("description", "")
@@ -133,8 +143,15 @@ def load_registry(config_path: str = "/app/registry.yaml"):
         # Load bootstrap nodes
         if "nodes" in config:
             for namespace, node_list in config["nodes"].items():
-                bootstrap_nodes[namespace] = [BootstrapNode(**node) for node in node_list]
-                logger.info(f"  [{namespace}] Loaded {len(bootstrap_nodes[namespace])} bootstrap nodes")
+                new_bootstrap_nodes[namespace] = [BootstrapNode(**node) for node in node_list]
+                logger.info(f"  [{namespace}] Loaded {len(new_bootstrap_nodes[namespace])} bootstrap nodes")
+
+        # Atomically swap the global state with lock
+        with registry_lock:
+            measurements.clear()
+            measurements.update(new_measurements)
+            bootstrap_nodes.clear()
+            bootstrap_nodes.update(new_bootstrap_nodes)
 
         logger.info(
             f"Registry loaded: {sum(len(ns) for ns in measurements.values())} measurements, "
@@ -146,18 +163,43 @@ def load_registry(config_path: str = "/app/registry.yaml"):
         raise
 
 
+# --- File Watcher for Hot Reload ---
+
+
+class RegistryReloadHandler(FileSystemEventHandler):
+    """Watches registry.yaml and triggers reload on modifications"""
+
+    def __init__(self, config_path: str):
+        self.config_path = config_path
+        super().__init__()
+
+    def on_modified(self, event):
+        if event.src_path == self.config_path:
+            logger.info(f"Registry file changed: {event.src_path}, reloading...")
+            try:
+                load_registry(self.config_path)
+                logger.info("Registry reload complete")
+            except Exception as e:
+                logger.error(f"Failed to reload registry: {e}")
+
+
+# Global observer instance
+registry_observer = None
+
+
 # --- API Endpoints (matching spec) ---
 
 
 @app.get("/health")
 async def health():
     """Health check"""
-    return {
-        "status": "healthy",
-        "namespaces": list(measurements.keys()),
-        "total_measurements": sum(len(ns) for ns in measurements.values()),
-        "total_nodes": sum(len(ns) for ns in bootstrap_nodes.values()),
-    }
+    with registry_lock:
+        return {
+            "status": "healthy",
+            "namespaces": list(measurements.keys()),
+            "total_measurements": sum(len(ns) for ns in measurements.values()),
+            "total_nodes": sum(len(ns) for ns in bootstrap_nodes.values()),
+        }
 
 
 @app.get("/measurements/{namespace}/{measurement_hash}")
@@ -171,22 +213,23 @@ async def get_measurement(namespace: str, measurement_hash: str):
       200: Measurement found
       404: Measurement not found
     """
-    if namespace not in measurements:
-        raise HTTPException(status_code=404, detail="Namespace not found")
+    with registry_lock:
+        if namespace not in measurements:
+            raise HTTPException(status_code=404, detail="Namespace not found")
 
-    measurement = measurements[namespace].get(measurement_hash)
-    if not measurement:
-        raise HTTPException(status_code=404, detail="Measurement not found")
+        measurement = measurements[namespace].get(measurement_hash)
+        if not measurement:
+            raise HTTPException(status_code=404, detail="Measurement not found")
 
-    # Return format matching spec
-    return {
-        "namespace": measurement.namespace,
-        "rtmr0": measurement.rtmr0,
-        "rtmr1": measurement.rtmr1,
-        "rtmr2": measurement.rtmr2,
-        "rtmr3": measurement.rtmr3,
-        "revoked": measurement.revoked,
-    }
+        # Return format matching spec
+        return {
+            "namespace": measurement.namespace,
+            "rtmr0": measurement.rtmr0,
+            "rtmr1": measurement.rtmr1,
+            "rtmr2": measurement.rtmr2,
+            "rtmr3": measurement.rtmr3,
+            "revoked": measurement.revoked,
+        }
 
 
 @app.get("/nodes", response_model=NodesResponse)
@@ -198,21 +241,45 @@ async def get_nodes(namespace: Optional[str] = "guardian"):
 
     Returns list of bootstrap IPs for initial cluster discovery
     """
-    if namespace not in bootstrap_nodes:
-        # Return empty list instead of 404 (allows new clusters)
-        logger.warning(f"No bootstrap nodes found for namespace '{namespace}'")
-        return NodesResponse(nodes=[])
+    with registry_lock:
+        if namespace not in bootstrap_nodes:
+            # Return empty list instead of 404 (allows new clusters)
+            logger.warning(f"No bootstrap nodes found for namespace '{namespace}'")
+            return NodesResponse(nodes=[])
 
-    return NodesResponse(nodes=bootstrap_nodes[namespace])
+        return NodesResponse(nodes=bootstrap_nodes[namespace])
 
 
-# --- Startup ---
+# --- Startup & Shutdown ---
 
 
 @app.on_event("startup")
 async def startup_event():
-    """Load registry on startup"""
-    load_registry()
+    """Load registry on startup and start file watcher"""
+    global registry_observer
+
+    config_path = "/app/registry.yaml"
+
+    # Load initial registry
+    load_registry(config_path)
+
+    # Start file watcher for hot-reload
+    registry_observer = Observer()
+    event_handler = RegistryReloadHandler(config_path)
+    registry_observer.schedule(event_handler, path="/app", recursive=False)
+    registry_observer.start()
+    logger.info("Registry file watcher started - hot-reload enabled")
+
+
+@app.on_event("shutdown")
+async def shutdown_event():
+    """Stop file watcher on shutdown"""
+    global registry_observer
+
+    if registry_observer:
+        registry_observer.stop()
+        registry_observer.join(timeout=5)
+        logger.info("Registry file watcher stopped")
 
 
 if __name__ == "__main__":

@@ -52,7 +52,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// - Send the quote to a remote verification service (e.g., Intel Trust Authority)
 /// - Use a hardware-backed quote verification solution
 pub fn verify(attestation: &TdxAttestation, policy: &VerificationPolicy) -> Result<VerificationResult> {
-    info!("Starting TDX attestation verification");
+    debug!("Starting TDX attestation verification");
 
     // Step 1: Check attestation age
     let current_time = SystemTime::now()
@@ -98,7 +98,7 @@ pub fn verify(attestation: &TdxAttestation, policy: &VerificationPolicy) -> Resu
     verify_tcb_version(&quote, policy)?;
     debug!("TCB version verification passed");
 
-    info!("TDX attestation verification succeeded");
+    debug!("TDX attestation verification succeeded");
 
     Ok(VerificationResult {
         verified: true,

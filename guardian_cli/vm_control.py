@@ -20,21 +20,79 @@ def vm():
 
 
 @vm.command()
-@click.option("--target", "-t", required=True, help="Target VM IP address (e.g., 192.168.122.20)")
-def kill(target):
-    """Kill a VM process (SIGKILL)
+@click.option("--target", "-t", required=True, help="Target IP (e.g., '20', '192.168.122.20')")
+@click.option("--bios", "-b", help="BIOS path (default: workspace/test-vm-result/OVMF_DEBUG.fd)")
+@click.option("--disk", "-d", help="Disk image path (default: workspace/test-vm-result/boot.img)")
+def launch(target, bios, disk):
+    """Launch a test VM
+
+    The --target flag accepts either a full IP address or just the last octet.
+    MAC address and vsock CID are automatically derived from the IP address.
 
     Examples:
-        guardian vm kill --target 192.168.122.20
-        guardian vm kill -t 192.168.122.21
+        guardian vm launch --target 20                 # Launch VM at 192.168.122.20
+        guardian vm launch -t 192.168.122.21           # Launch VM at .21
+        guardian vm launch -t 22                       # Launch VM at .22
+    """
+    from guardian_cli.utils import load_config
+    from guardian_cli.utils.vm import launch_vm, parse_vm_target
+
+    config = load_config()
+    workspace = config["paths"]["workspace"]
+
+    # Parse target to get VM parameters
+    vm = parse_vm_target(target)
+
+    # Set default paths
+    bios_path = bios or f"{workspace}/test-vm-result/OVMF_DEBUG.fd"
+    disk_path = disk or f"{workspace}/test-vm-result/boot.img"
+
+    click.echo(f"🚀 Launching {vm.name} (IP: {vm.ip}, MAC: {vm.mac}, CID: {vm.cid})...")
+
+    try:
+        launch_vm(
+            config,
+            name=vm.name,
+            mac=vm.mac,
+            ip=vm.ip,
+            cid=vm.cid,
+            bios_path=bios_path,
+            disk_path=disk_path,
+        )
+        click.echo(f"✅ {vm.name} launched successfully")
+    except Exception as e:
+        click.echo(f"❌ Failed to launch {vm.name}: {e}", err=True)
+        raise SystemExit(1)
+
+
+@vm.command()
+@click.option("--all", "-a", is_flag=True, help="Kill all test VMs")
+@click.option("--target", "-t", help="Target VM IP or last octet (e.g., '20', '192.168.122.20')")
+def kill(all, target):
+    """Kill VM process(es) (SIGKILL)
+
+    Examples:
+        guardian vm kill --all                        # Kill all test VMs
+        guardian vm kill --target 20                  # Kill VM at 192.168.122.20
+        guardian vm kill -t 192.168.122.21            # Kill VM at .21
     """
     from guardian_cli.utils import load_config, remote_execute
+    from guardian_cli.utils.vm import parse_vm_target
 
     config = load_config()
 
-    click.echo(f"🔪 Killing VM at {target}...")
-
-    remote_execute(config, f"pkill -f qemu-system*{target}", streaming=False, raise_on_nonzero=True)
+    if all:
+        click.echo("💀 Killing all test VMs...")
+        remote_execute(config, "pkill -9 -f 'guardian-test-vm'", streaming=False, raise_on_nonzero=False)
+        click.echo("✅ All test VMs killed")
+    elif target:
+        vm = parse_vm_target(target)
+        click.echo(f"💀 Killing {vm.name} at {vm.ip}...")
+        remote_execute(config, f"pkill -9 -f '{vm.name}'", streaming=False, raise_on_nonzero=False)
+        click.echo(f"✅ {vm.name} killed")
+    else:
+        click.echo("❌ Must specify --all or --target", err=True)
+        raise SystemExit(1)
 
 
 @vm.command()
@@ -93,11 +151,11 @@ def disconnect(target, from_ip, direction):
 
 
 @vm.command()
-@click.option("--target", "-t", help="Target VM IP to reconnect (reconnects all if omitted)")
+@click.option("--target", "-t", required=True, help="Target VM IP to reconnect")
 def reconnect(target):
     """Reconnect VM to network (restore connectivity)
 
-    Removes iptables rules to restore network connectivity.
+    Removes all iptables rules affecting the target VM to restore network connectivity.
 
     Examples:
         guardian vm reconnect --target 192.168.122.20
@@ -105,20 +163,15 @@ def reconnect(target):
     from guardian_cli.utils import load_config, remote_execute
 
     config = load_config()
-
-    if not target:
-        click.echo("❌ Must specify --target", err=True)
-        raise SystemExit(1)
-
     click.echo(f"🔗 Reconnecting {target}...")
 
-    # Find and remove rules for this target
-    remaining_disconnects = []
-    rules_to_remove = []
+    # Remove all iptables rules affecting this target (both source and destination)
+    commands = [
+        f"iptables -D FORWARD -s {target} -j DROP 2>/dev/null || true",
+        f"iptables -D FORWARD -d {target} -j DROP 2>/dev/null || true",
+    ]
 
-    # DELETE all iptables rules for this vm
-    for rule in rules_to_remove:
-        delete_rule = rule.replace("-I ", "-D ")
-        result = remote_execute(config, delete_rule, streaming=False, raise_on_nonzero=False)
+    for cmd in commands:
+        remote_execute(config, cmd, streaming=False, raise_on_nonzero=False)
 
-    click.echo(f"✅ VM reconnected ({len(rules_to_remove)} rules removed)")
+    click.echo(f"✅ VM reconnected")

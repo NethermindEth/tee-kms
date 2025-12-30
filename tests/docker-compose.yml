@@ -6,6 +6,9 @@ services:
     hostname: measurement-registry
     networks:
       - guardian
+    volumes:
+      # Mount registry.yaml - auto-generated with real TDX measurements
+      - ./measurement-registry/registry.yaml:/app/registry.yaml:ro
     restart: unless-stopped
     healthcheck:
       test:
@@ -19,90 +22,28 @@ services:
       timeout: 3s
       retries: 3
 
-  prometheus:
-    image: prom/prometheus:latest
-    hostname: prometheus
+  openobserve:
+    image: public.ecr.aws/zinclabs/openobserve:latest
+    container_name: openobserve
+    hostname: openobserve
     networks:
       - guardian
     ports:
-      - "9090:9090" # Expose Prometheus UI
-    volumes:
-      - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
-      - prometheus-data:/prometheus
-    command:
-      - "--config.file=/etc/prometheus/prometheus.yml"
-      - "--storage.tsdb.path=/prometheus"
-      - "--storage.tsdb.retention.time=30d" # Keep metrics for 30 days
-      - "--web.enable-lifecycle" # Enable reload via HTTP
-      - "--web.console.libraries=/usr/share/prometheus/console_libraries"
-      - "--web.console.templates=/usr/share/prometheus/consoles"
-    restart: unless-stopped
-    healthcheck:
-      test: ["CMD", "wget", "--spider", "-q", "http://localhost:9090/-/healthy"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-
-  loki:
-    image: grafana/loki:2.9.0
-    hostname: loki
-    networks:
-      - guardian
-    ports:
-      - "3100:3100" # Loki HTTP API
-    volumes:
-      - ./observability/loki-config.yaml:/etc/loki/loki-config.yaml:ro
-      - loki-data:/loki
-    command: -config.file=/etc/loki/loki-config.yaml
-    restart: unless-stopped
-    healthcheck:
-      test: ["CMD", "wget", "--spider", "-q", "http://localhost:3100/ready"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-
-  grafana:
-    image: grafana/grafana:latest
-    hostname: grafana
-    networks:
-      - guardian
-    ports:
-      - "3000:3000" # Expose Grafana UI
+      - "5080:5080"  # HTTP API & UI
     environment:
-      # Auth settings
-      - GF_AUTH_ANONYMOUS_ENABLED=true
-      - GF_AUTH_ANONYMOUS_ORG_ROLE=Admin
-      - GF_SECURITY_ADMIN_PASSWORD=admin
-
-      # Prometheus datasource (auto-provisioning)
-      - GF_DATASOURCES_DEFAULT_NAME=Prometheus
-      - GF_DATASOURCES_DEFAULT_TYPE=prometheus
-      - GF_DATASOURCES_DEFAULT_URL=http://prometheus:9090
-      - GF_DATASOURCES_DEFAULT_ACCESS=proxy
-      - GF_DATASOURCES_DEFAULT_IS_DEFAULT=true
-
-      # Loki datasource (auto-provisioning)
-      - GF_DATASOURCES_LOKI_NAME=Loki
-      - GF_DATASOURCES_LOKI_TYPE=loki
-      - GF_DATASOURCES_LOKI_URL=http://loki:3100
-      - GF_DATASOURCES_LOKI_ACCESS=proxy
-
-      # Dashboard settings
-      - GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=/var/lib/grafana/dashboards/tdx-overview.json
-
-      # Performance
-      - GF_LOG_LEVEL=info
+      - ZO_ROOT_USER_EMAIL=root@example.com
+      - ZO_ROOT_USER_PASSWORD=Complexpass#123
+      - ZO_DATA_DIR=/data
+      - ZO_BASE_URI=/
+      # Enable Prometheus remote write
+      - ZO_PROMETHEUS_ENABLED=true
+      # Disable HTTP access logging
+      - ZO_HTTP_LOG_ENABLED=false
     volumes:
-      - grafana-data:/var/lib/grafana
+      - openobserve-data:/data
     restart: unless-stopped
-    depends_on:
-      prometheus:
-        condition: service_healthy
-      loki:
-        condition: service_healthy
     healthcheck:
-      test:
-        ["CMD", "wget", "--spider", "-q", "http://localhost:3000/api/health"]
+      test: ["CMD", "curl", "-f", "http://localhost:5080/healthz"]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -113,6 +54,4 @@ networks:
     name: guardian
 
 volumes:
-  grafana-data:
-  prometheus-data:
-  loki-data:
+  openobserve-data:

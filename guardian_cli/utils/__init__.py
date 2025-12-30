@@ -7,6 +7,7 @@ import time
 import yaml
 from pathlib import Path
 from dataclasses import dataclass
+from typing import overload, Literal
 from rich.console import Console
 
 # Setup Guardian logging (must be called before creating loggers)
@@ -38,6 +39,12 @@ SSH_OPTIONS = [
     "ControlPersist=10m",
     "-o",
     "ConnectTimeout=10",
+    "-o",
+    "ServerAliveInterval=15",
+    "-o",
+    "ServerAliveCountMax=3",
+    "-o",
+    "Ciphers=chacha20-poly1305@openssh.com",
 ]
 
 
@@ -58,8 +65,8 @@ def _get_git_root() -> str:
     ).stdout.strip()
 
 
-def ensure_ssh_connection(config: dict) -> None:
-    """Establish SSH connection to remote host, triggering pinentry if needed.
+def require_tdx_host_ssh(config: dict) -> None:
+    """Establish SSH connection to TDX host, triggering pinentry if needed.
 
     Must be called before concurrent SSH operations to ensure ControlMaster is established.
     Exits on failure.
@@ -71,13 +78,29 @@ def ensure_ssh_connection(config: dict) -> None:
     logger.info("🔐 Establishing SSH connection...")
     try:
         result = remote_execute(config, "echo 'SSH OK'", streaming=False, timeout=30, raise_on_nonzero=True)
-        if not isinstance(result, SSHResult) or "SSH OK" not in result.stdout:
+        if "SSH OK" not in result.stdout:
             logger.error("❌ SSH connection check failed")
             sys.exit(1)
         logger.info("✅ SSH connection established")
     except Exception as e:
         logger.error(f"❌ Cannot establish SSH connection: {e}")
         sys.exit(1)
+
+
+def require_tunnel(gateway_ip: str = "192.168.122.1", port: int = 22) -> None:
+    """Verify sshuttle tunnel is active. Exits with error if not."""
+    import socket
+
+    import click
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(2)
+    try:
+        sock.connect((gateway_ip, port))
+    except (socket.timeout, ConnectionRefusedError, OSError):
+        raise click.ClickException("Tunnel not running. Start with: guardian tunnel start")
+    finally:
+        sock.close()
 
 
 def _build_ssh_cmd(config: dict, target: str | None = None, tty: bool = False) -> list:
@@ -117,11 +140,37 @@ def _build_rsync_ssh_opts(config: dict, proxy_jump: str | None = None) -> str:
     return " ".join(opts)
 
 
+@overload
+def remote_execute(
+    config: dict,
+    command: str,
+    streaming: Literal[True],
+    timeout: int | None = 300,
+    target: str | None = None,
+    raise_on_nonzero: bool = True,
+    allocate_tty: bool = False,
+    script_mode: bool = False,
+) -> int: ...
+
+
+@overload
+def remote_execute(
+    config: dict,
+    command: str,
+    streaming: Literal[False],
+    timeout: int | None = 300,
+    target: str | None = None,
+    raise_on_nonzero: bool = True,
+    allocate_tty: bool = False,
+    script_mode: bool = False,
+) -> SSHResult: ...
+
+
 def remote_execute(
     config: dict,
     command: str,
     streaming: bool = True,
-    timeout: int = 300,
+    timeout: int | None = 300,
     target: str | None = None,
     raise_on_nonzero: bool = True,
     allocate_tty: bool = False,
@@ -133,7 +182,7 @@ def remote_execute(
         config: Guardian config dict
         command: Shell command to execute (or multi-line script if script_mode=True)
         streaming: If True, stream to terminal. If False, capture output.
-        timeout: Command timeout in seconds
+        timeout: Command timeout in seconds (None = no timeout, useful for interactive sessions)
         target: Optional target IP (uses ProxyJump to reach VM)
         raise_on_nonzero: If True, raise on non-zero exit code
         allocate_tty: If True, allocate PTY for interactive sessions
@@ -148,6 +197,8 @@ def remote_execute(
         sessions as it puts the local terminal in raw mode.
 
         Use script_mode=True for multi-line bash scripts to preserve newlines.
+
+        Set timeout=None for long-running interactive commands (like tail -f).
     """
     start = time.time()
     ssh_cmd = _build_ssh_cmd(config, target, tty=allocate_tty)
@@ -165,6 +216,7 @@ def remote_execute(
         if script_mode:
             result = subprocess.run(ssh_cmd, input=command, text=True, timeout=timeout)
         else:
+            # Pass timeout=None for no timeout (important for interactive sessions)
             result = subprocess.run(ssh_cmd, timeout=timeout)
         if raise_on_nonzero and result.returncode != 0:
             raise RuntimeError(f"Command failed with exit code {result.returncode}")
@@ -185,28 +237,30 @@ def remote_execute(
         return ssh_result
 
 
-def build_shell_wrapper(initial_command: str, working_dir: str | None = None) -> str:
-    """Build bash wrapper that runs initial command then drops to shell.
+def build_shell_wrapper(initial_command: str, working_dir: str | None = None, shell: str = "bash") -> str:
+    """Build shell wrapper that runs initial command then drops to shell.
 
     Args:
         initial_command: Command to run initially
         working_dir: Optional working directory
+        shell: Shell to use (default: bash)
 
     Returns:
-        Bash command string that runs command then exec's shell
+        Shell command string that runs command then exec's shell
     """
     cd_part = f"cd {working_dir} && " if working_dir else ""
     escaped_cmd = initial_command.replace("'", "'\"'\"'")
+    separator = "─" * 42
 
-    return f"""bash -c '
-echo "──────────────────────────────────────────"
+    return f"""{shell} -c '
+echo "{separator}"
 echo "Running: {escaped_cmd}"
 echo "Press Ctrl+C to stop and return to shell"
-echo "──────────────────────────────────────────"
+echo "{separator}"
 {cd_part}{initial_command}
 echo ""
 echo "Command exited. Dropping to shell..."
-exec bash
+exec {shell}
 '"""
 
 

@@ -1,6 +1,7 @@
 import click
 from .test import test
 from .vm_control import vm
+from .tunnel import tunnel
 
 
 @click.group()
@@ -11,6 +12,7 @@ def cli():
 
 cli.add_command(test)
 cli.add_command(vm)
+cli.add_command(tunnel)
 
 
 @cli.command()
@@ -67,7 +69,6 @@ def ssh(command, target, initial_command, workdir):
     if command:
         # Execute command with captured output (non-streaming)
         result = remote_execute(config, " ".join(command), streaming=False, target=target_ip)
-        assert isinstance(result, SSHResult)
         click.echo(result.stdout, nl=False)
         if result.stderr:
             click.echo(result.stderr, nl=False, err=True)
@@ -75,37 +76,52 @@ def ssh(command, target, initial_command, workdir):
             raise SystemExit(result.returncode)
     else:
         # Interactive shell with optional initial command
-        cmd = build_shell_wrapper(initial_command, workdir) if initial_command else "bash"
+        # Use bash for dev VM (target 10), sh for test VMs (busybox only has sh)
+        shell = "bash" if target == 10 else "sh"
+        cmd = build_shell_wrapper(initial_command, workdir, shell=shell) if initial_command else shell
+        # Interactive sessions should not have timeout (use None)
         exit_code = remote_execute(
-            config, cmd, streaming=True, target=target_ip, allocate_tty=True, raise_on_nonzero=False
+            config, cmd, streaming=True, target=target_ip, allocate_tty=True, raise_on_nonzero=False, timeout=None
         )
         if exit_code != 0:
             raise SystemExit(exit_code)
 
 
 @cli.command()
+@click.argument("command", nargs=-1, required=False)
 @click.option(
     "--initial-command", "-i", default=None, help="Command to run initially (Ctrl+C to exit and continue in shell)"
 )
 @click.option("--workdir", "-w", default=None, help="Working directory for initial command")
-def ssh_host(initial_command, workdir):
-    """SSH directly to remote host with full TTY
+def ssh_host(command, initial_command, workdir):
+    """SSH directly to remote host
 
     Connects directly to the remote host (no ProxyJump).
 
     \b
     Examples:
-      guardian ssh-host                              # Interactive shell
-      guardian ssh-host -i "docker compose up"       # Start Docker
-      guardian ssh-host -w ~/workspace -i "ls -la"   # Run in directory
+      guardian ssh-host                        # Interactive shell
+      guardian ssh-host "docker compose ps"    # Run command and exit
+      guardian ssh-host -i "docker compose up" -w /path  # Run command then shell
     """
     from .utils import load_config, remote_execute, build_shell_wrapper
 
     config = load_config()
-    cmd = build_shell_wrapper(initial_command, workdir) if initial_command else "bash"
-    exit_code = remote_execute(config, cmd, streaming=True, target=None, allocate_tty=True, raise_on_nonzero=False)
-    if exit_code != 0:
-        raise SystemExit(exit_code)
+
+    if command:
+        result = remote_execute(config, " ".join(command), streaming=False, target=None)
+        click.echo(result.stdout, nl=False)
+        if result.stderr:
+            click.echo(result.stderr, nl=False, err=True)
+        if result.returncode != 0:
+            raise SystemExit(result.returncode)
+    else:
+        cmd = build_shell_wrapper(initial_command, workdir) if initial_command else "bash"
+        exit_code = remote_execute(
+            config, cmd, streaming=True, target=None, allocate_tty=True, raise_on_nonzero=False, timeout=None
+        )
+        if exit_code != 0:
+            raise SystemExit(exit_code)
 
 
 if __name__ == "__main__":

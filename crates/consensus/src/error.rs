@@ -48,3 +48,127 @@ pub enum ConsensusError {
     #[error("{0}")]
     Other(String),
 }
+
+/// Result type for peer verification operations
+pub type PeerVerificationResult<T> = Result<T, PeerVerificationError>;
+
+/// Error types for peer verification
+///
+/// These errors are categorized to allow different handling:
+/// - Most errors: Retry with backoff (connection issues, timeouts, untrusted measurements)
+/// - Malicious errors: Blacklist the peer (invalid signatures, nonce mismatch, malformed data)
+#[derive(Debug, Error)]
+pub enum PeerVerificationError {
+    /// Connection failed - peer may not be ready yet
+    #[error("Connection failed: {0}")]
+    ConnectionFailed(String),
+
+    /// Request timeout - peer may be slow or overloaded
+    #[error("Request timeout: {0}")]
+    Timeout(String),
+
+    /// HTTP error from peer
+    #[error("HTTP error {status}: {message}")]
+    HttpError { status: u16, message: String },
+
+    /// Failed to parse response
+    #[error("Parse error: {0}")]
+    ParseError(String),
+
+    /// TDX quote verification failed - Intel has not signed/verified the CPU certs
+    #[error("Attestation failed: {0}")]
+    AttestationFailed(String),
+
+    /// Measurement not in registry - untrusted code (not malicious, just not whitelisted)
+    #[error("Measurement not trusted: {0}")]
+    MeasurementNotTrusted(String),
+
+    /// Nonce binding failed - replay attack or tampering
+    #[error("Nonce verification failed: {0}")]
+    NonceVerificationFailed(String),
+
+    /// Quote parsing failed - malformed attestation data
+    #[error("Invalid quote format: {0}")]
+    InvalidQuoteFormat(String),
+}
+
+impl PeerVerificationError {
+    /// Returns true if this error indicates potentially malicious behavior
+    /// that should result in blacklisting the peer.
+    ///
+    /// Blacklist-worthy errors:
+    /// - `AttestationFailed`: Intel has not signed/verified the CPU certs (fake attestation)
+    /// - `NonceVerificationFailed`: Nonce mismatch indicates replay attack or tampering
+    /// - `InvalidQuoteFormat`: Malformed attestation data suggests tampering
+    ///
+    /// NOT blacklisted:
+    /// - Connection errors (peer not ready)
+    /// - Timeouts (network issues)
+    /// - HTTP errors (peer issues)
+    /// - Parse errors (temporary issues)
+    /// - MeasurementNotTrusted (legitimate peer with outdated/different code)
+    pub fn should_blacklist(&self) -> bool {
+        matches!(
+            self,
+            PeerVerificationError::AttestationFailed(_)
+                | PeerVerificationError::NonceVerificationFailed(_)
+                | PeerVerificationError::InvalidQuoteFormat(_)
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_should_blacklist_attestation_failed() {
+        let err = PeerVerificationError::AttestationFailed("invalid signature".to_string());
+        assert!(err.should_blacklist());
+    }
+
+    #[test]
+    fn test_should_blacklist_nonce_verification_failed() {
+        let err = PeerVerificationError::NonceVerificationFailed("nonce mismatch".to_string());
+        assert!(err.should_blacklist());
+    }
+
+    #[test]
+    fn test_should_blacklist_invalid_quote_format() {
+        let err = PeerVerificationError::InvalidQuoteFormat("malformed data".to_string());
+        assert!(err.should_blacklist());
+    }
+
+    #[test]
+    fn test_should_not_blacklist_connection_failed() {
+        let err = PeerVerificationError::ConnectionFailed("connection refused".to_string());
+        assert!(!err.should_blacklist());
+    }
+
+    #[test]
+    fn test_should_not_blacklist_timeout() {
+        let err = PeerVerificationError::Timeout("request timed out".to_string());
+        assert!(!err.should_blacklist());
+    }
+
+    #[test]
+    fn test_should_not_blacklist_http_error() {
+        let err = PeerVerificationError::HttpError {
+            status: 500,
+            message: "internal server error".to_string(),
+        };
+        assert!(!err.should_blacklist());
+    }
+
+    #[test]
+    fn test_should_not_blacklist_parse_error() {
+        let err = PeerVerificationError::ParseError("invalid json".to_string());
+        assert!(!err.should_blacklist());
+    }
+
+    #[test]
+    fn test_should_not_blacklist_measurement_not_trusted() {
+        let err = PeerVerificationError::MeasurementNotTrusted("hash not in registry".to_string());
+        assert!(!err.should_blacklist());
+    }
+}

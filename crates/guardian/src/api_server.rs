@@ -2,8 +2,7 @@
 //!
 //! Main entrypoint that provides all Guardian API endpoints:
 //! - `/metrics` - Prometheus metrics scraping
-//! - `/health` - Health check
-//! - `/consensus/status` - Cluster status information
+//! - `/health` - Health check (returns node status and term)
 //! - `/node/attestation/{nonce}` - Generate TDX attestation with nonce
 
 use axum::{
@@ -25,40 +24,42 @@ use consensus::RaftNode;
 /// Shared application state
 #[derive(Clone)]
 pub struct ApiState {
-    /// RAFT consensus node
-    pub raft_node: Arc<RaftNode>,
+    /// RAFT consensus node (None during bootstrap)
+    pub raft_node: Arc<tokio::sync::RwLock<Option<Arc<RaftNode>>>>,
     /// Verification policy for attestations
     pub verification_policy: Arc<attestation::VerificationPolicy>,
     /// Service start time for uptime tracking
     pub start_time: std::time::Instant,
 }
 
+impl ApiState {
+    /// Create new API state (RAFT node will be set later)
+    pub fn new() -> Self {
+        Self {
+            raft_node: Arc::new(tokio::sync::RwLock::new(None)),
+            verification_policy: Arc::new(attestation::VerificationPolicy::default()),
+            start_time: std::time::Instant::now(),
+        }
+    }
+
+    /// Set RAFT node after bootstrap/join completes
+    pub async fn set_raft_node(&self, raft_node: Arc<RaftNode>) {
+        *self.raft_node.write().await = Some(raft_node);
+    }
+}
+
 /// Health check response
 #[derive(Debug, Serialize, Deserialize)]
 pub struct HealthResponse {
-    /// Service status (e.g., "healthy")
+    /// Node lifecycle state: BOOTSTRAPPING | INVALID | LEARNER | FOLLOWER | CANDIDATE | LEADER
     pub status: String,
-    /// Uptime in seconds since service start
-    pub uptime_seconds: u64,
-    /// RAFT node identifier
-    pub node_id: u64,
-    /// Whether TDX attestation is available
-    pub tdx_available: bool,
-}
-
-/// Cluster status response
-#[derive(Debug, Serialize, Deserialize)]
-pub struct ConsensusStatusResponse {
-    /// RAFT node identifier
-    pub node_id: u64,
-    /// Whether this node is the cluster leader
-    pub is_leader: bool,
     /// Current RAFT term
     pub term: u64,
-    /// Number of nodes in the cluster
+    /// Number of nodes in cluster
     pub cluster_size: usize,
-    /// Whether consensus is healthy
-    pub healthy: bool,
+    /// Current leader ID (if known)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub leader_id: Option<u64>,
 }
 
 /// Generate attestation response
@@ -105,9 +106,27 @@ pub struct VerifyAttestationResponse {
     pub error: Option<String>,
 }
 
+/// Set log context request
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SetLogContextRequest {
+    /// Context key to set or remove
+    pub key: String,
+    /// Context value (null or empty to remove the key)
+    pub value: Option<String>,
+}
+
+/// Set log context response
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SetLogContextResponse {
+    /// Operation status
+    pub status: String,
+    /// Current log context after operation
+    pub context: std::collections::HashMap<String, String>,
+}
+
 /// Start the Guardian API server
 pub async fn start_api_server(
-    raft_node: Arc<RaftNode>,
+    state: ApiState,
     bind_addr: &str,
     port: u16,
 ) -> anyhow::Result<()> {
@@ -120,12 +139,6 @@ pub async fn start_api_server(
     if let Err(e) = consensus::metrics::init_raft_metrics() {
         tracing::warn!("Failed to initialize RAFT metrics (may already be initialized): {}", e);
     }
-    
-    let state = ApiState {
-        raft_node,
-        verification_policy: Arc::new(attestation::VerificationPolicy::default()),
-        start_time: std::time::Instant::now(),
-    };
 
     let app = create_router(state);
 
@@ -142,9 +155,9 @@ fn create_router(state: ApiState) -> Router {
     Router::new()
         .route("/metrics", get(metrics_handler))
         .route("/health", get(health_handler))
-        .route("/consensus/status", get(consensus_status_handler))
         .route("/node/attestation/:nonce", get(generate_attestation_handler))
         .route("/node/verify", post(verify_attestation_handler))
+        .route("/logging/set-context", post(set_log_context_handler))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
@@ -163,53 +176,35 @@ async fn metrics_handler() -> Response {
 
 /// Health check endpoint handler
 async fn health_handler(State(state): State<ApiState>) -> Result<Json<HealthResponse>, ApiError> {
-    let uptime = state.start_time.elapsed().as_secs();
+    let raft_node_guard = state.raft_node.read().await;
     
-    // Update health metrics
-    common::metrics::NODE_UPTIME_SECONDS.set(uptime as i64);
-    common::metrics::LAST_HEALTH_CHECK.set(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64,
-    );
-
-    let response = HealthResponse {
-        status: "healthy".to_string(),
-        uptime_seconds: uptime,
-        node_id: state.raft_node.node_id(),
-        tdx_available: attestation::Platform::is_available(),
-    };
-
-    Ok(Json(response))
-}
-
-/// Consensus status endpoint handler
-async fn consensus_status_handler(
-    State(state): State<ApiState>,
-) -> Result<Json<ConsensusStatusResponse>, ApiError> {
-    let cluster_status = state
-        .raft_node
-        .get_cluster_status()
-        .await
-        .map_err(|e| ApiError::Internal(format!("Failed to get cluster status: {}", e)))?;
-
-    let is_leader = state.raft_node.is_leader().await;
-
-    // Update RAFT metrics
-    consensus::metrics::RAFT_TERM.set(cluster_status.term as i64);
-    consensus::metrics::RAFT_CLUSTER_SIZE.set(cluster_status.nodes.len() as i64);
-    consensus::metrics::RAFT_IS_LEADER.set(if is_leader { 1 } else { 0 });
-
-    let response = ConsensusStatusResponse {
-        node_id: state.raft_node.node_id(),
-        is_leader,
-        term: cluster_status.term,
-        cluster_size: cluster_status.nodes.len(),
-        healthy: cluster_status.healthy,
-    };
-
-    Ok(Json(response))
+    match &*raft_node_guard {
+        Some(raft_node) => {
+            // RAFT initialized - return full status
+            let node_state = raft_node.get_node_state().await
+                .map_err(|e| ApiError::Internal(format!("Failed to get node state: {}", e)))?;
+            
+            let metrics = raft_node.raft().metrics().borrow().clone();
+            let membership = metrics.membership_config.membership();
+            let cluster_size = membership.voter_ids().count();
+            
+            Ok(Json(HealthResponse {
+                status: node_state.status,
+                term: node_state.term,
+                cluster_size,
+                leader_id: metrics.current_leader,
+            }))
+        }
+        None => {
+            // Bootstrapping - return minimal status
+            Ok(Json(HealthResponse {
+                status: "BOOTSTRAPPING".to_string(),
+                term: 0,
+                cluster_size: 0,
+                leader_id: None,
+            }))
+        }
+    }
 }
 
 /// Generate attestation endpoint handler
@@ -282,6 +277,29 @@ async fn verify_attestation_handler(
     Ok(Json(response))
 }
 
+/// Set log context endpoint handler
+///
+/// POST /logging/set-context
+///
+/// Sets or removes a dynamic log context attribute.
+/// If value is null or empty, the key will be removed from context.
+async fn set_log_context_handler(
+    Json(req): Json<SetLogContextRequest>,
+) -> Result<Json<SetLogContextResponse>, ApiError> {
+    // Set or remove the log context attribute
+    common::logging::set_log_context(req.key.clone(), req.value);
+    
+    // Get updated context
+    let context = common::logging::get_log_context();
+    
+    let response = SetLogContextResponse {
+        status: "ok".to_string(),
+        context,
+    };
+    
+    Ok(Json(response))
+}
+
 /// API error type
 #[derive(Debug)]
 pub enum ApiError {
@@ -291,6 +309,8 @@ pub enum ApiError {
     Internal(String),
     /// Service temporarily unavailable
     ServiceUnavailable(String),
+    /// Node is bootstrapping
+    Bootstrapping,
 }
 
 impl IntoResponse for ApiError {
@@ -307,6 +327,9 @@ impl IntoResponse for ApiError {
             ApiError::ServiceUnavailable(msg) => {
                 tracing::error!("Service unavailable: {}", msg);
                 (StatusCode::SERVICE_UNAVAILABLE, msg)
+            }
+            ApiError::Bootstrapping => {
+                (StatusCode::SERVICE_UNAVAILABLE, "Node is bootstrapping".to_string())
             }
         };
 

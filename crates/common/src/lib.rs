@@ -6,12 +6,12 @@
 // Allow unsafe code only in the sensitive module for zeroization
 #![allow(unsafe_code)]
 
+pub mod bytes;
 pub mod config;
 pub mod logging;
-#[cfg(feature = "loki")]
-pub mod loki;
 pub mod metrics;
 pub mod sensitive;
 
-// Re-export constants for convenience
+// Re-export for convenience
+pub use bytes::{Bytes32, Bytes48};
 pub use config::*;

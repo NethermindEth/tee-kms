@@ -1,7 +1,8 @@
 //! Guardian Configuration - Compile-time constants
 
 /// Measurement registry endpoint URL
-pub const MEASUREMENT_REGISTRY_URL: &str = "http://measurement-registry.guardian.local:9000";
+/// Uses bare hostname resolved by dnsmasq forwarding to Docker DNS proxy
+pub const MEASUREMENT_REGISTRY_URL: &str = "http://measurement-registry:9000";
 /// Measurement registry request timeout in seconds
 pub const MEASUREMENT_REGISTRY_TIMEOUT_SECS: u64 = 30;
 
@@ -21,15 +22,22 @@ pub const CONSENSUS_API_PORT: u16 = 8444;
 
 /// Default log level (trace, debug, info, warn, error)
 pub const LOG_LEVEL: &str = "info";
-/// Log format: "logfmt" for structured key=value logging, "pretty" for human-readable
-pub const LOG_FORMAT: &str = "logfmt";
-/// Loki endpoint for log aggregation (HTTP push)
-/// Example: "http://loki:3100/loki/api/v1/push"
-pub const LOKI_ENDPOINT: Option<&str> = Some("http://loki:3100/loki/api/v1/push");
+
+/// OpenObserve endpoint for log push (None to disable remote logging)
+/// Uses bare hostname resolved by dnsmasq forwarding to Docker DNS proxy
+pub const OPENOBSERVE_ENDPOINT: Option<&str> = Some("http://openobserve:5080");
+/// OpenObserve organization
+pub const OPENOBSERVE_ORG: &str = "default";
+/// OpenObserve stream name for logs
+pub const OPENOBSERVE_STREAM: &str = "guardian_logs";
+/// OpenObserve credentials
+pub const OPENOBSERVE_USER: &str = "root@example.com";
+/// OpenObserve password
+pub const OPENOBSERVE_PASSWORD: &str = "Complexpass#123";
 /// Log push batch size (number of log entries before pushing)
-pub const LOG_PUSH_BATCH_SIZE: usize = 100;
-/// Log push interval in milliseconds
-pub const LOG_PUSH_INTERVAL_MS: u64 = 5000;
+pub const LOG_PUSH_BATCH_SIZE: usize = 50;
+/// Log push interval in seconds
+pub const LOG_PUSH_INTERVAL_SECS: u64 = 5;
 
 /// Metrics endpoint path
 pub const METRICS_ENDPOINT_PATH: &str = "/metrics";
@@ -38,7 +46,57 @@ pub const METRICS_COLLECTION_INTERVAL_SECS: u64 = 15;
 /// Enable metrics histogram buckets for latency measurements
 pub const METRICS_ENABLE_HISTOGRAMS: bool = true;
 
+/// Log file path for local file-based logging
+pub const LOG_FILE_PATH: &str = "/var/log/guardian.log";
+/// Maximum log file size in megabytes before truncation
+pub const MAX_LOG_FILE_SIZE_MB: u64 = 12;
+
 /// TDX guest device path
 pub const TDX_GUEST_DEVICE: &str = "/dev/tdx_guest";
 /// TDX TSM report path
 pub const TDX_TSM_REPORT_PATH: &str = "/sys/kernel/config/tsm/report";
+
+// ========== Gossip Protocol Configuration ==========
+
+/// Enable gossip-based peer discovery
+pub const GOSSIP_ENABLED: bool = true;
+/// Interval for pulling peer lists from random trusted peers (seconds)
+pub const GOSSIP_PULL_INTERVAL_SECS: u64 = 300; // 5 minutes
+/// Maximum peers to return in peer list response
+pub const GOSSIP_MAX_PEERS_PER_MESSAGE: usize = 50;
+/// Maximum age of advertisements to accept (hours)
+pub const GOSSIP_MAX_ADVERTISEMENT_AGE_HOURS: u64 = 24;
+
+// ========== IP Blacklist Configuration ==========
+
+/// Duration to blacklist IPs after attestation failure (seconds)
+pub const IP_BLACKLIST_DURATION_SECS: u64 = 86400; // 24 hours
+
+// ========== Node Keypair Configuration ==========
+
+/// Path to node keypair file for signing gossip advertisements
+pub const NODE_KEYPAIR_PATH: &str = "/var/lib/guardian/node.key";
+
+// ========== Peer Cache Configuration ==========
+
+/// Path to peer metadata cache file
+pub const PEER_CACHE_PATH: &str = "/var/lib/guardian/peer_cache.bin";
+
+/// Interval for persisting peer cache to disk (seconds)
+pub const PEER_CACHE_PERSIST_INTERVAL_SECS: u64 = 3600; // 1 hour
+
+// ========== Observability API Configuration ==========
+
+/// Port for observability API (separate from main API for isolation)
+pub const OBSERVABILITY_API_PORT: u16 = 8445;
+
+/// Number of worker threads for observability API (limited to prevent DoS impact)
+pub const OBSERVABILITY_API_WORKERS: usize = 2;
+
+/// Request timeout for observability API (seconds)
+pub const OBSERVABILITY_API_TIMEOUT_SECS: u64 = 5;
+
+// ========== Measurement Registry Scanning ==========
+
+/// Interval for scanning measurement registry for revocations (seconds)
+pub const MEASUREMENT_REVOCATION_SCAN_INTERVAL_SECS: u64 = 300; // 5 minutes

@@ -3,7 +3,7 @@
 use crate::attestation_hook::AttestationJoinHook;
 use crate::error::{ConsensusError, ConsensusResult};
 use crate::network::Router;
-use crate::types::{ClusterConfig, ClusterStatus, JoinRequest, NodeId, NonceResponse, Raft};
+use crate::types::{ClusterConfig, JoinRequest, NodeId, NonceResponse, Raft};
 use openraft::Config;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -38,14 +38,17 @@ pub struct RaftNode {
 
 impl RaftNode {
     /// Create new RAFT node
-    pub async fn new(config: ClusterConfig) -> ConsensusResult<Self> {
+    pub async fn new(
+        config: ClusterConfig,
+        trusted_peers: crate::trusted_peers::TrustedPeerRegistry,
+    ) -> ConsensusResult<Self> {
         info!("Initializing RAFT node {}", config.node_id);
 
         // Create storage
         let storage = crate::storage::new_store();
 
-        // Create network router
-        let router = Router::new();
+        // Create network router with trusted peers check
+        let router = Router::with_trusted_peers(Arc::new(trusted_peers.clone()));
 
         // Create RAFT config
         let raft_config = Arc::new(
@@ -80,7 +83,7 @@ impl RaftNode {
         attestation_hook.init().await?;
         let attestation_hook = Arc::new(RwLock::new(attestation_hook));
 
-        info!("✅ RAFT node {} initialized", config.node_id);
+        info!("RAFT node {} initialized", config.node_id);
 
         Ok(Self {
             node_id: config.node_id,
@@ -93,12 +96,37 @@ impl RaftNode {
         })
     }
 
-    /// Bootstrap this node as leader (first node in cluster)
-    pub async fn bootstrap(&self) -> ConsensusResult<()> {
-        info!("Bootstrapping node {} as cluster leader", self.node_id);
+    /// Initialize cluster with multiple nodes (P2P mesh formation)
+    /// 
+    /// All nodes with the same trusted peer set call this method simultaneously.
+    /// OpenRaft will handle conflicts via automatic leader election.
+    pub async fn initialize_cluster(
+        &self,
+        trusted_peer_addresses: BTreeMap<NodeId, std::net::SocketAddr>,
+    ) -> ConsensusResult<()> {
+        info!(
+            node_id = self.node_id,
+            peer_count = trusted_peer_addresses.len(),
+            "Initializing RAFT cluster with trusted peers"
+        );
 
-        // Initialize cluster with this node as the only member
+        // Build member map with all trusted peers + self
         let mut members = BTreeMap::new();
+        
+        // Add all trusted peers to the cluster
+        for (peer_id, peer_addr) in trusted_peer_addresses {
+            // Add peer to network router for RPC communication
+            self.router.add_node(peer_id, peer_addr).await;
+            
+            members.insert(
+                peer_id,
+                openraft::BasicNode {
+                    addr: peer_addr.to_string(),
+                },
+            );
+        }
+
+        // Add self to cluster
         members.insert(
             self.node_id,
             openraft::BasicNode {
@@ -106,12 +134,23 @@ impl RaftNode {
             },
         );
 
+        info!(
+            node_id = self.node_id,
+            cluster_size = members.len(),
+            "Initializing RAFT with member set"
+        );
+
+        // Initialize RAFT - OpenRaft will automatically elect a leader
         self.raft
             .initialize(members)
             .await
-            .map_err(|e| ConsensusError::Other(format!("Failed to bootstrap: {}", e)))?;
+            .map_err(|e| ConsensusError::Other(format!("Failed to initialize cluster: {}", e)))?;
 
-        info!("Node {} bootstrapped as leader", self.node_id);
+        info!(
+            node_id = self.node_id,
+            "RAFT cluster initialized, awaiting leader election"
+        );
+        
         Ok(())
     }
 
@@ -157,7 +196,7 @@ impl RaftNode {
             .send_join_request(leader_id, join_request)
             .await?;
 
-        info!("✅ Join request sent successfully");
+        info!("Join request sent successfully");
         Ok(())
     }
 
@@ -284,7 +323,7 @@ impl RaftNode {
         info!(
             node_id = request.node_id,
             cluster_size = cluster_size,
-            "✅ Node admitted to cluster as voter"
+            "Node admitted to cluster as voter"
         );
         
         Ok(())
@@ -332,42 +371,41 @@ impl RaftNode {
         metrics.current_leader == Some(self.node_id)
     }
 
-    /// Get cluster status
-    pub async fn get_cluster_status(&self) -> ConsensusResult<ClusterStatus> {
-        let metrics = self.raft.metrics().borrow().clone();
-        
-        let leader = metrics.current_leader;
-        let term = metrics.current_term;
-
-        // Build node info from metrics membership
-        let mut nodes = BTreeMap::new();
-        let membership = &metrics.membership_config.membership();
-        for node_id in membership.voter_ids() {
-            nodes.insert(node_id, crate::types::NodeInfo {
-                node_id,
-                raft_address: "0.0.0.0:0".parse().unwrap(), // TODO: Track addresses
-                reachable: true,
-                last_seen: SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs(),
-            });
-        }
-
-        let quorum_size = (nodes.len() / 2) + 1;
-        let healthy = nodes.len() >= quorum_size;
-
-        Ok(ClusterStatus {
-            leader,
-            nodes,
-            term,
-            healthy,
-        })
-    }
-
     /// Get node ID
     pub fn node_id(&self) -> NodeId {
         self.node_id
+    }
+
+    /// Get node state for health checks
+    pub async fn get_node_state(&self) -> ConsensusResult<crate::types::NodeState> {
+        let metrics = self.raft.metrics().borrow().clone();
+        
+        let is_leader = metrics.current_leader == Some(self.node_id);
+        let membership = metrics.membership_config.membership();
+        let voters: Vec<NodeId> = membership.voter_ids().collect();
+        let learners: Vec<NodeId> = membership.learner_ids().collect();
+        
+        // Determine node lifecycle state according to the 6 documented states
+        let status = if learners.contains(&self.node_id) {
+            // Non-voting member receiving log replication
+            "LEARNER"
+        } else if voters.is_empty() && learners.is_empty() {
+            // Not yet part of any cluster - still bootstrapping
+            "BOOTSTRAPPING"
+        } else if is_leader {
+            "LEADER"
+        } else if metrics.current_leader.is_some() {
+            // Voting member with known leader
+            "FOLLOWER"
+        } else {
+            // No leader - in election
+            "CANDIDATE"
+        };
+        
+        Ok(crate::types::NodeState {
+            status: status.to_string(),
+            term: metrics.current_term,
+        })
     }
 
     /// Get RAFT instance (for external RPC handling)
@@ -389,7 +427,7 @@ impl RaftNode {
             .await
             .map_err(|e| ConsensusError::Other(format!("Shutdown error: {}", e)))?;
 
-        info!("✅ Node {} shutdown complete", self.node_id);
+        info!("Node {} shutdown complete", self.node_id);
         Ok(())
     }
 }
@@ -403,7 +441,6 @@ mod tests {
             node_id,
             raft_address: format!("127.0.0.1:{}", 8444 + node_id).parse().unwrap(),
             api_address: format!("127.0.0.1:{}", 8443 + node_id).parse().unwrap(),
-            seed_nodes: BTreeMap::new(),
             measurement_registry_url: "http://localhost:9000".to_string(),
             measurement_namespace: "test".to_string(),
         }
@@ -412,7 +449,8 @@ mod tests {
     #[tokio::test]
     async fn test_node_creation() {
         let config = test_config(1);
-        let node = RaftNode::new(config).await;
+        let trusted_peers = crate::trusted_peers::TrustedPeerRegistry::new();
+        let node = RaftNode::new(config, trusted_peers).await;
         
         // May fail if verifier initialization fails (expected in test environment)
         // Just verify the error is reasonable
@@ -425,7 +463,8 @@ mod tests {
     #[tokio::test]
     async fn test_node_id() {
         let config = test_config(42);
-        if let Ok(node) = RaftNode::new(config).await {
+        let trusted_peers = crate::trusted_peers::TrustedPeerRegistry::new();
+        if let Ok(node) = RaftNode::new(config, trusted_peers).await {
             assert_eq!(node.node_id(), 42);
         }
     }

@@ -15,7 +15,7 @@ import time
 
 
 @pytest.mark.integration
-async def test_basic_leader_election(vm_monitor):
+def test_basic_leader_election(vm_monitor):
     """
     Test basic leader election when cluster starts.
 
@@ -28,13 +28,13 @@ async def test_basic_leader_election(vm_monitor):
     # subprocess.call(["guardian", "cluster", "start", "--nodes", "3"])
 
     # --- Wait for cluster to stabilize
-    # await vm_monitor.wait_for_all_healthy(timeout=30.0)
+    # vm_monitor.wait_for_all_healthy(timeout=30.0)
 
     # --- Verify: Exactly one leader exists
     # leader_count = 0
     # leader_id = None
     # for node in vm_monitor.nodes:
-    #     metrics = await get_metrics(node.ip)
+    #     metrics = get_metrics(node.ip)
     #     if metrics["raft_is_leader"] == 1:
     #         leader_count += 1
     #         leader_id = node.id
@@ -44,18 +44,18 @@ async def test_basic_leader_election(vm_monitor):
 
     # --- Verify: All nodes agree on same leader
     # for node in vm_monitor.nodes:
-    #     metrics = await get_metrics(node.ip)
+    #     metrics = get_metrics(node.ip)
     #     assert metrics["current_leader"] == leader_id
 
     # --- Verify: All nodes in same term
-    # terms = [await get_metrics(node.ip)["raft_term"] for node in vm_monitor.nodes]
+    # terms = [get_metrics(node.ip)["raft_term"] for node in vm_monitor.nodes]
     # assert len(set(terms)) == 1, "All nodes must be in same term"
 
     pass
 
 
 @pytest.mark.integration
-async def test_leader_election_after_leader_crash(vm_monitor):
+def test_leader_election_after_leader_crash(vm_monitor):
     """
     Test leader election after current leader crashes.
 
@@ -66,39 +66,39 @@ async def test_leader_election_after_leader_crash(vm_monitor):
     """
     # --- Setup: Start 5-node cluster and wait for stability
     # subprocess.call(["guardian", "cluster", "start", "--nodes", "5"])
-    # await vm_monitor.wait_for_all_healthy(timeout=30.0)
+    # vm_monitor.wait_for_all_healthy(timeout=30.0)
 
     # --- Get initial leader and term
-    # initial_leader = await get_leader(vm_monitor)
-    # initial_term = await get_metrics(initial_leader.ip)["raft_term"]
+    # initial_leader = get_leader(vm_monitor)
+    # initial_term = get_metrics(initial_leader.ip)["raft_term"]
 
     # --- Kill the leader (SIGKILL style)
     # subprocess.call(["guardian", "vm", "kill", "--target", initial_leader.ip])
 
     # --- Wait for VM to be marked as KILLED
-    # await vm_monitor.wait_for_status(
+    # vm_monitor.wait_for_status(
     #     initial_leader.id,
     #     status="KILLED",
     #     timeout=5.0
     # )
 
     # --- Verify: New leader elected within election timeout (3-4 seconds)
-    # await wait_for_condition(
+    # wait_for_condition(
     #     lambda: count_leaders(vm_monitor) == 1,
     #     timeout=5.0,
     #     description="New leader elected"
     # )
 
     # --- Get new leader
-    # new_leader = await get_leader(vm_monitor)
+    # new_leader = get_leader(vm_monitor)
     # assert new_leader.id != initial_leader.id
 
     # --- Verify: New leader has higher term
-    # new_term = await get_metrics(new_leader.ip)["raft_term"]
+    # new_term = get_metrics(new_leader.ip)["raft_term"]
     # assert new_term > initial_term
 
     # --- Verify: Cluster still accepts writes
-    # response = await write_key(new_leader.ip, "test_key", "test_value")
+    # response = write_key(new_leader.ip, "test_key", "test_value")
     # assert response.status == 200
     # assert response.json()["committed"] is True
 
@@ -106,7 +106,7 @@ async def test_leader_election_after_leader_crash(vm_monitor):
 
 
 @pytest.mark.integration
-async def test_election_with_split_vote(vm_monitor):
+def test_election_with_split_vote(vm_monitor):
     """
     Test election behavior when split vote occurs.
 
@@ -117,11 +117,11 @@ async def test_election_with_split_vote(vm_monitor):
     """
     # --- Setup: 4-node cluster (even number more likely to split)
     # subprocess.call(["guardian", "cluster", "start", "--nodes", "4"])
-    # await vm_monitor.wait_for_all_healthy(timeout=30.0)
+    # vm_monitor.wait_for_all_healthy(timeout=30.0)
 
     # --- Get current leader
-    # leader = await get_leader(vm_monitor)
-    # initial_term = await get_metrics(leader.ip)["raft_term"]
+    # leader = get_leader(vm_monitor)
+    # initial_term = get_metrics(leader.ip)["raft_term"]
 
     # --- Kill leader to force election
     # subprocess.call(["guardian", "vm", "kill", "--target", leader.ip])
@@ -138,13 +138,13 @@ async def test_election_with_split_vote(vm_monitor):
     #         subprocess.call(["guardian", "vm", "disconnect", "--target", node_a.ip, "--from", node_b.ip])
 
     # --- Wait a bit for potential split vote
-    # await asyncio.sleep(2.0)
+    # asyncio.sleep(2.0)
 
     # --- Reconnect network
     # subprocess.call(["guardian", "vm", "reconnect", "--all"])
 
     # --- Verify: Eventually exactly one leader elected
-    # await wait_for_condition(
+    # wait_for_condition(
     #     lambda: count_leaders(vm_monitor) == 1,
     #     timeout=10.0,
     #     description="Leader elected after split vote"
@@ -154,7 +154,7 @@ async def test_election_with_split_vote(vm_monitor):
     # for node in vm_monitor.nodes:
     #     if node.id == leader.id:
     #         continue
-    #     metrics = await get_metrics(node.ip)
+    #     metrics = get_metrics(node.ip)
     #     # Some nodes should have incremented election counter
     #     # (total elections > initial_term)
 
@@ -162,7 +162,7 @@ async def test_election_with_split_vote(vm_monitor):
 
 
 @pytest.mark.integration
-async def test_election_with_log_comparison(vm_monitor):
+def test_election_with_log_comparison(vm_monitor):
     """
     Test that node with most up-to-date log wins election.
 
@@ -173,15 +173,15 @@ async def test_election_with_log_comparison(vm_monitor):
     """
     # --- Setup: 3-node cluster
     # subprocess.call(["guardian", "cluster", "start", "--nodes", "3"])
-    # await vm_monitor.wait_for_all_healthy(timeout=30.0)
+    # vm_monitor.wait_for_all_healthy(timeout=30.0)
 
     # --- Get leader and write some data
-    # leader = await get_leader(vm_monitor)
+    # leader = get_leader(vm_monitor)
     # for i in range(10):
-    #     await write_key(leader.ip, f"key_{i}", f"value_{i}")
+    #     write_key(leader.ip, f"key_{i}", f"value_{i}")
 
     # --- Wait for replication to all nodes
-    # await wait_for_log_index_on_all(vm_monitor, expected_index=10, timeout=5.0)
+    # wait_for_log_index_on_all(vm_monitor, expected_index=10, timeout=5.0)
 
     # --- Isolate one follower (node 2) so it falls behind
     # follower_to_isolate = get_follower(vm_monitor, index=1)
@@ -189,13 +189,13 @@ async def test_election_with_log_comparison(vm_monitor):
 
     # --- Write more data (node 2 won't receive this)
     # for i in range(10, 20):
-    #     await write_key(leader.ip, f"key_{i}", f"value_{i}")
+    #     write_key(leader.ip, f"key_{i}", f"value_{i}")
 
     # --- Verify: Remaining nodes have more recent logs
     # for node in vm_monitor.nodes:
     #     if node.id == follower_to_isolate.id:
     #         continue
-    #     metrics = await get_metrics(node.ip)
+    #     metrics = get_metrics(node.ip)
     #     assert metrics["last_log_index"] >= 20
 
     # --- Kill current leader to force election
@@ -205,22 +205,22 @@ async def test_election_with_log_comparison(vm_monitor):
     # subprocess.call(["guardian", "vm", "reconnect", "--target", follower_to_isolate.ip])
 
     # --- Verify: Isolated node does NOT become leader
-    # await wait_for_condition(
+    # wait_for_condition(
     #     lambda: count_leaders(vm_monitor) == 1,
     #     timeout=5.0
     # )
-    # new_leader = await get_leader(vm_monitor)
+    # new_leader = get_leader(vm_monitor)
     # assert new_leader.id != follower_to_isolate.id
 
     # --- Verify: New leader has up-to-date log
-    # new_leader_metrics = await get_metrics(new_leader.ip)
+    # new_leader_metrics = get_metrics(new_leader.ip)
     # assert new_leader_metrics["last_log_index"] >= 20
 
     pass
 
 
 @pytest.mark.integration
-async def test_follower_restart_does_not_trigger_election(vm_monitor):
+def test_follower_restart_does_not_trigger_election(vm_monitor):
     """
     Test that restarted follower doesn't immediately trigger election.
 
@@ -231,38 +231,38 @@ async def test_follower_restart_does_not_trigger_election(vm_monitor):
     """
     # --- Setup: 3-node cluster
     # subprocess.call(["guardian", "cluster", "start", "--nodes", "3"])
-    # await vm_monitor.wait_for_all_healthy(timeout=30.0)
+    # vm_monitor.wait_for_all_healthy(timeout=30.0)
 
     # --- Get current leader and term
-    # leader = await get_leader(vm_monitor)
-    # initial_term = await get_metrics(leader.ip)["raft_term"]
-    # initial_election_count = await get_metrics(leader.ip)["raft_leader_elections_total"]
+    # leader = get_leader(vm_monitor)
+    # initial_term = get_metrics(leader.ip)["raft_term"]
+    # initial_election_count = get_metrics(leader.ip)["raft_leader_elections_total"]
 
     # --- Get a follower
     # follower = get_follower(vm_monitor, index=0)
 
     # --- Kill follower
     # subprocess.call(["guardian", "vm", "kill", "--target", follower.ip])
-    # await vm_monitor.wait_for_status(follower.id, status="KILLED", timeout=5.0)
+    # vm_monitor.wait_for_status(follower.id, status="KILLED", timeout=5.0)
 
     # --- Wait a bit
-    # await asyncio.sleep(2.0)
+    # asyncio.sleep(2.0)
 
     # --- Restart follower
     # subprocess.call(["guardian", "vm", "restart", "--target", follower.ip])
-    # await vm_monitor.wait_for_status(follower.id, status="READY", timeout=30.0)
+    # vm_monitor.wait_for_status(follower.id, status="READY", timeout=30.0)
 
     # --- Verify: Term has not increased (no election occurred)
-    # await asyncio.sleep(5.0)  # Wait past election timeout
-    # current_term = await get_metrics(leader.ip)["raft_term"]
+    # asyncio.sleep(5.0)  # Wait past election timeout
+    # current_term = get_metrics(leader.ip)["raft_term"]
     # assert current_term == initial_term, "Term should not increase on follower restart"
 
     # --- Verify: Election count has not increased
-    # current_election_count = await get_metrics(leader.ip)["raft_leader_elections_total"]
+    # current_election_count = get_metrics(leader.ip)["raft_leader_elections_total"]
     # assert current_election_count == initial_election_count
 
     # --- Verify: Follower rejoined and is catching up
-    # follower_metrics = await get_metrics(follower.ip)
+    # follower_metrics = get_metrics(follower.ip)
     # assert follower_metrics["current_leader"] == leader.id
     # assert follower_metrics["server_state"] == "Follower"
 
@@ -270,7 +270,7 @@ async def test_follower_restart_does_not_trigger_election(vm_monitor):
 
 
 @pytest.mark.integration
-async def test_heartbeat_prevents_election(vm_monitor):
+def test_heartbeat_prevents_election(vm_monitor):
     """
     Test that regular heartbeats prevent followers from starting elections.
 
@@ -281,25 +281,25 @@ async def test_heartbeat_prevents_election(vm_monitor):
     """
     # --- Setup: 3-node cluster
     # subprocess.call(["guardian", "cluster", "start", "--nodes", "3"])
-    # await vm_monitor.wait_for_all_healthy(timeout=30.0)
+    # vm_monitor.wait_for_all_healthy(timeout=30.0)
 
     # --- Get current leader and term
-    # leader = await get_leader(vm_monitor)
-    # initial_term = await get_metrics(leader.ip)["raft_term"]
+    # leader = get_leader(vm_monitor)
+    # initial_term = get_metrics(leader.ip)["raft_term"]
 
     # --- Monitor heartbeat metrics on followers
     # follower = get_follower(vm_monitor, index=0)
     # initial_heartbeat_time = time.time()
 
     # --- Wait for multiple heartbeat intervals (should be ~150ms each)
-    # await asyncio.sleep(2.0)
+    # asyncio.sleep(2.0)
 
     # --- Verify: Term has not changed (no election)
-    # current_term = await get_metrics(follower.ip)["raft_term"]
+    # current_term = get_metrics(follower.ip)["raft_term"]
     # assert current_term == initial_term
 
     # --- Verify: Heartbeat latency metrics show regular heartbeats
-    # follower_metrics = await get_metrics(follower.ip)
+    # follower_metrics = get_metrics(follower.ip)
     # # Check histogram for heartbeat_latency_ms
     # # Should have multiple samples in reasonable range (1-100ms)
 
@@ -314,36 +314,36 @@ async def test_heartbeat_prevents_election(vm_monitor):
 # These are just signatures to show what's needed
 
 
-async def get_leader(vm_monitor):
+def get_leader(vm_monitor):
     """Find and return the current cluster leader."""
     pass
 
 
-async def get_follower(vm_monitor, index=0):
+def get_follower(vm_monitor, index=0):
     """Get a follower node (not the leader)."""
     pass
 
 
-async def get_metrics(node_ip: str) -> dict:
+def get_metrics(node_ip: str) -> dict:
     """Fetch Prometheus metrics from a node."""
     pass
 
 
-async def write_key(node_ip: str, key: str, value: str):
+def write_key(node_ip: str, key: str, value: str):
     """Write a key-value pair to the cluster."""
     pass
 
 
-async def count_leaders(vm_monitor) -> int:
+def count_leaders(vm_monitor) -> int:
     """Count how many nodes think they are leader."""
     pass
 
 
-async def wait_for_condition(condition, timeout: float, description: str = ""):
+def wait_for_condition(condition, timeout: float, description: str = ""):
     """Wait for a condition to become true."""
     pass
 
 
-async def wait_for_log_index_on_all(vm_monitor, expected_index: int, timeout: float):
+def wait_for_log_index_on_all(vm_monitor, expected_index: int, timeout: float):
     """Wait for all nodes to reach a specific log index."""
     pass
