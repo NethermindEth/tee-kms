@@ -51,6 +51,7 @@ use crate::network::Router;
 use crate::types::{ClusterConfig, NodeId, Raft};
 use openraft::Config;
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tracing::info;
 
@@ -107,10 +108,13 @@ impl RaftNode {
     /// # Arguments
     ///
     /// * `config` - Static cluster configuration (addresses, registry URL, etc.)
-    pub async fn new(config: ClusterConfig) -> ConsensusResult<Self> {
+    /// * `storage_path` - Path for persistent RAFT state storage
+    pub async fn new(config: ClusterConfig, storage_path: PathBuf) -> ConsensusResult<Self> {
         info!("Initializing RAFT node {}", config.node_id);
 
-        let storage = crate::storage::new_store();
+        let storage = crate::storage::new_store(&storage_path)
+            .await
+            .map_err(|e| ConsensusError::Storage(format!("Failed to open storage at {:?}: {}", storage_path, e)))?;
         let router = Router::new();
 
         let raft_config = Arc::new(

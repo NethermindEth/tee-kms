@@ -213,8 +213,9 @@ async fn main() -> Result<()> {
     };
 
     // Create RAFT node - uses global TrustedPeerRegistry singleton
+    let storage_path = std::path::PathBuf::from(common::config::RAFT_STORAGE_PATH);
     let raft_node = Arc::new(
-        consensus::RaftNode::new(cluster_config).await?
+        consensus::RaftNode::new(cluster_config, storage_path).await?
     );
 
     info!("Injecting RAFT node into API servers");

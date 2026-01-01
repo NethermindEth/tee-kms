@@ -85,6 +85,11 @@ pub const PEER_CACHE_PATH: &str = "/var/lib/guardian/peer_cache.bin";
 /// Interval for persisting peer cache to disk (seconds)
 pub const PEER_CACHE_PERSIST_INTERVAL_SECS: u64 = 3600; // 1 hour
 
+// ========== RAFT Storage Configuration ==========
+
+/// Path to RAFT persistent storage directory
+pub const RAFT_STORAGE_PATH: &str = "/var/lib/guardian/raft";
+
 // ========== Observability API Configuration ==========
 
 /// Port for observability API (separate from main API for isolation)

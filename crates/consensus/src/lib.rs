@@ -27,6 +27,7 @@ pub mod guardian_state;
 pub mod keypair;
 pub mod metrics;
 pub mod network;
+pub mod persistent_storage;
 pub mod raft_api_server;
 pub mod raft_node;
 pub mod storage;
@@ -36,8 +37,10 @@ pub mod types;
 pub use error::{ConsensusError, ConsensusResult};
 pub use keypair::NodeKeypair;
 pub use network::Router;
+pub use persistent_storage::PersistentGuardianStore;
 pub use raft_api_server::{start_raft_api_server, RaftApiState};
 pub use raft_node::RaftNode;
+pub use storage::{new_store, Store};
 pub use types::{ClusterConfig, NodeId};
 
 /// Default RAFT RPC port.
