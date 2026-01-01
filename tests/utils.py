@@ -41,10 +41,7 @@ def kill_vms(targets: list) -> None:
 
 def create_monitor(ips: list[str], check_interval: float = 2.0) -> VMMonitor:
     """Create and start VMMonitor for given IPs."""
-    vms = [
-        VMState(vm_id=f"VM-{ip.split('.')[-1]}", ip=ip, health_url=f"http://{ip}:8443/health")
-        for ip in ips
-    ]
+    vms = [VMState(vm_id=f"VM-{ip.split('.')[-1]}", ip=ip, health_url=f"http://{ip}:8443/health") for ip in ips]
     monitor = VMMonitor(vms, check_interval=check_interval)
     monitor.start()
     return monitor
@@ -57,8 +54,10 @@ def wait_for_ready(monitor: VMMonitor, timeout: int = 120) -> None:
         monitor.wait_for_status(vm, operational, timeout=timeout)
 
 
-def set_log_context(ips: list[str], key: str, value: str | None, monitor: VMMonitor, timeout: int = 60) -> None:
+def set_log_context(ips: str | list[str], key: str, value: str | None, monitor: VMMonitor, timeout: int = 60) -> None:
     """Set log context on Guardian nodes when API becomes available."""
+    if isinstance(ips, str):
+        ips = [ips]
     ip_to_vm = {vm.ip: vm for vm in monitor.vms if vm.ip in ips}
     if len(ip_to_vm) != len(ips):
         raise ValueError(f"Monitor missing IPs: {set(ips) - set(ip_to_vm)}")
@@ -70,7 +69,13 @@ def set_log_context(ips: list[str], key: str, value: str | None, monitor: VMMoni
     def set_context(ip: str, vm: VMState):
         try:
             # Wait for API to come online
-            api_ready = (VMStatus.BOOTSTRAPPING, VMStatus.LEARNER, VMStatus.CANDIDATE, VMStatus.FOLLOWER, VMStatus.LEADER)
+            api_ready = (
+                VMStatus.BOOTSTRAPPING,
+                VMStatus.LEARNER,
+                VMStatus.CANDIDATE,
+                VMStatus.FOLLOWER,
+                VMStatus.LEADER,
+            )
             monitor.wait_for_status(vm, api_ready, timeout=timeout)
 
             # Set context via direct HTTP

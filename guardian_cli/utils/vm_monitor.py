@@ -66,7 +66,7 @@ class VMState:
     _lock: threading.Lock = field(default_factory=threading.Lock)
     node_state: str | None = None
     term: int | None = None
-    cluster_size: int | None = None
+    verified_peers: int | None = None
 
 
 def _ip_to_mac(ip: str) -> str:
@@ -141,12 +141,15 @@ class VMMonitor:
             resp = requests.get(vm.health_url, timeout=self.health_timeout)
             if resp.status_code == 200:
                 data = resp.json()
-                vm.node_state, vm.term, vm.cluster_size = data.get("status"), data.get("term"), data.get("cluster_size")
+                trusted_peers = data.get("trusted_peers", [])
+                vm.node_state, vm.term, vm.verified_peers = data.get("status"), data.get("term"), len(trusted_peers)
                 self._set_status(vm, _HEALTH_STATUS_MAP.get(vm.node_state or "", VMStatus.UNKNOWN))
                 return
         except Exception:
             pass
-        # Health failed - check QEMU
+        # Health failed - clear stale health data
+        vm.node_state, vm.term, vm.verified_peers = None, None, None
+        # Check if QEMU is still running
         if self._qemu_is_running(vm.ip):
             self._set_status(
                 vm, VMStatus.OFFLINE if vm.status in _OPERATIONAL else VMStatus.BOOTING, "health check failed"

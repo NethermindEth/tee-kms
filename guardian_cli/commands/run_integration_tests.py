@@ -78,44 +78,28 @@ class TestMetrics:
             VMStatus.STOPPED: "[dim]○[/dim]",
         }
 
-        # Detect term and cluster_size anomalies for color coding
-        terms = [vm.term for vm in self.monitor.vms if vm.term is not None]
-        sizes = [vm.cluster_size for vm in self.monitor.vms if vm.cluster_size is not None]
-
-        # Calculate anomaly thresholds
-        has_term_divergence = False
-        has_size_mismatch = False
-        if terms:
-            max_term = max(terms)
-            min_term = min(terms)
-            has_term_divergence = (max_term - min_term) > 5
-        if sizes:
-            has_size_mismatch = len(set(sizes)) > 1
+        # Map uppercase API state to formatted display string with color (9 char width)
+        state_display = {
+            "BOOTSTRAPPING": "[yellow]Bootstrap[/yellow]",
+            "LEARNER": "[yellow]Learner  [/yellow]",
+            "CANDIDATE": "[cyan]Candidate[/cyan]",
+            "FOLLOWER": "[green]Follower [/green]",
+            "LEADER": "[green bold]Leader   [/green bold]",
+            "INVALID": "[red]Invalid  [/red]",
+        }
 
         lines = []
 
         for vm in self.monitor.vms[:5]:  # Max 5 VMs
             icon = status_icons.get(vm.status, "[dim]?[/dim]")
-            node_state = (vm.node_state or "unknown").upper()
-
-            # Format term as T{num} with color coding
-            if vm.term is not None:
-                term_str = f"T{vm.term}"
-                if has_term_divergence and terms and vm.term > (sum(terms) / len(terms) + 10):
-                    term_str = f"[yellow]{term_str}[/yellow]"
+            # If any health data is missing, gray out the entire line
+            if vm.node_state is None or vm.term is None or vm.verified_peers is None:
+                lines.append(f"{icon} [dim]{vm.ip:<15} {'---':<9} T-- -P[/dim]")
             else:
-                term_str = "[dim]T-[/dim]"
-
-            # Format cluster size as {num}P with color coding
-            if vm.cluster_size is not None:
-                size_str = f"{vm.cluster_size}P"
-                if has_size_mismatch:
-                    size_str = f"[yellow]{size_str}[/yellow]"
-            else:
-                size_str = "[dim]-P[/dim]"
-
-            # Build the line: Icon VM-ID IP Status Term Size
-            lines.append(f"{icon} {vm.vm_id:<5} {vm.ip:<15} {node_state:<11} {term_str:<6} {size_str:<4}")
+                node_state = state_display.get(vm.node_state, f"[white]{vm.node_state:<9}[/white]")
+                term_str = f"[yellow]T{vm.term:<2}[/yellow]"
+                peers_str = f"[magenta]{vm.verified_peers}P[/magenta]"
+                lines.append(f"{icon} {vm.ip:<15} {node_state} {term_str} {peers_str}")
 
         # Pad to 5 lines
         return lines + [""] * (5 - len(lines))
@@ -175,7 +159,7 @@ def main(launch_tui=True, test_name=None):
     ]
 
     # Initialize VM monitor
-    monitor = VMMonitor(vm_states, check_interval=2.0, health_timeout=5)
+    monitor = VMMonitor(vm_states, check_interval=0.5, health_timeout=5)
     monitor.start()
 
     # Create metrics tracker
