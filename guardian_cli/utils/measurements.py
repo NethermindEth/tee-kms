@@ -108,34 +108,18 @@ def save_measurements_cache(image_hash: str, measurements: Dict[str, str], works
 
 
 def parse_tdx_info_output(output: str) -> Dict[str, str]:
-    """
-    Parse tdx-info output into RTMR measurements dict.
-
-    Expected format:
-        rtmr0: 0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000
-        rtmr1: 1111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111
-        rtmr2: 2222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222222
-        rtmr3: 3333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333333
-
-    Args:
-        output: Raw output from tdx-info command
-
-    Returns:
-        Dict with rtmr0, rtmr1, rtmr2, rtmr3 keys
-
-    Raises:
-        ValueError: If output cannot be parsed or RTMRs are invalid
-    """
     measurements = {}
 
     for line in output.split("\n"):
         line = line.strip()
-        if not line or not line.startswith("rtmr"):
+        if not line or "RTMR" not in line:
             continue
 
-        match = re.match(r"(rtmr[0-3]):\s*([0-9a-fA-F]+)", line)
+        # Match format: RTMR[0]: <hex>
+        match = re.match(r"RTMR\[([0-3])\]:\s*([0-9a-fA-F]+)", line)
         if match:
-            key, value = match.groups()
+            index, value = match.groups()
+            key = f"rtmr{index}"
             measurements[key] = value.lower()
 
     # Validate we got all 4 RTMRs
