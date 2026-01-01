@@ -73,8 +73,9 @@ pub struct TsmReportPath {
 
 impl Drop for TsmReportPath {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir(self.path.as_path())
-            .map_err(|e| log::error!("Failed to remove TSM report directory: {e}"));
+        if let Err(e) = std::fs::remove_dir(self.path.as_path()) {
+            log::error!("Failed to remove TSM report directory: {}", e);
+        }
     }
 }
 

@@ -34,6 +34,9 @@ strum = { version = "0.26", features = ["derive"] }
 # Base64 encoding
 base64 = "0.22"
 
+# Hashing for measurement IDs
+sha2 = "0.10"
+
 # X.509 certificate parsing
 x509-cert = "0.2"
 der = "0.7"

@@ -411,6 +411,71 @@ impl Quote {
         let header = self.header();
         u16::from_le_bytes(header.version)
     }
+
+    /// Get the offset where signature data begins.
+    ///
+    /// For quote v4: header (48) + body (584) = 632
+    /// For quote v5 TDX 1.0: header (48) + type (2) + size (4) + body (584) = 638
+    /// For quote v5 TDX 1.5: header (48) + type (2) + size (4) + body (648) = 702
+    pub fn signature_data_offset(&self) -> usize {
+        match self {
+            Quote::V4 { .. } => {
+                QUOTE_HEADER_SIZE + std::mem::size_of::<TdxReportBody>()
+            }
+            Quote::V5 { quote_type, .. } => {
+                let body_size = match quote_type {
+                    QuoteV5Type::Tdx10 => std::mem::size_of::<TdxReportBody>(),
+                    QuoteV5Type::Tdx15 => std::mem::size_of::<TdxReportBodyV15>(),
+                };
+                // header + type (2) + size (4) + body
+                QUOTE_HEADER_SIZE + 2 + 4 + body_size
+            }
+        }
+    }
+
+    /// Get MRTD (measurement of initial TD contents)
+    pub fn mr_td(&self) -> &[u8] {
+        match self {
+            Quote::V4 { body, .. } => &body.mr_td,
+            Quote::V5 { body, .. } => match body {
+                QuoteV5Body::Tdx10(b) => &b.mr_td,
+                QuoteV5Body::Tdx15(b) => &b.mr_td,
+            },
+        }
+    }
+
+    /// Get MRSEAM (measurement of SEAM module)
+    pub fn mr_seam(&self) -> &[u8] {
+        match self {
+            Quote::V4 { body, .. } => &body.mr_seam,
+            Quote::V5 { body, .. } => match body {
+                QuoteV5Body::Tdx10(b) => &b.mr_seam,
+                QuoteV5Body::Tdx15(b) => &b.mr_seam,
+            },
+        }
+    }
+
+    /// Get MRSIGNER_SEAM
+    pub fn mrsigner_seam(&self) -> &[u8] {
+        match self {
+            Quote::V4 { body, .. } => &body.mrsigner_seam,
+            Quote::V5 { body, .. } => match body {
+                QuoteV5Body::Tdx10(b) => &b.mrsigner_seam,
+                QuoteV5Body::Tdx15(b) => &b.mrsigner_seam,
+            },
+        }
+    }
+
+    /// Get XFAM (extended features mask)
+    pub fn xfam(&self) -> &[u8] {
+        match self {
+            Quote::V4 { body, .. } => &body.xfam,
+            Quote::V5 { body, .. } => match body {
+                QuoteV5Body::Tdx10(b) => &b.xfam,
+                QuoteV5Body::Tdx15(b) => &b.xfam,
+            },
+        }
+    }
 }
 
 impl fmt::Display for Quote {

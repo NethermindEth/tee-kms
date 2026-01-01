@@ -20,7 +20,7 @@ use crate::error::{Error, Result};
 use crate::quote::{parse_quote, Quote};
 use crate::types::{RtmrState, TdxAttestation, VerificationPolicy, VerificationResult};
 use chrono::Utc;
-use log::{debug, info};
+use log::debug;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Verify a TDX attestation against a policy.
@@ -183,14 +183,22 @@ fn verify_rtmr_policy(rtmr_state: &RtmrState, policy: &VerificationPolicy) -> Re
 ///
 /// The TCB (Trusted Computing Base) version indicates the security
 /// patch level of the platform. Older versions may have known vulnerabilities.
+///
+/// Uses component-wise comparison: each of the 16 SVN bytes must be >=
+/// the corresponding minimum. This follows Intel's TCB comparison semantics
+/// where each component represents an independent security version number.
 fn verify_tcb_version(quote: &Quote, policy: &VerificationPolicy) -> Result<()> {
     let tcb_svn = quote.tcb_svn();
+    let min_svn = &policy.min_tcb_version.cpusvn;
 
-    if tcb_svn < &policy.min_tcb_version.cpusvn {
-        return Err(Error::TcbTooOld {
-            current: hex::encode(tcb_svn),
-            minimum: hex::encode(policy.min_tcb_version.cpusvn),
-        });
+    // Component-wise comparison: each SVN component must meet or exceed minimum
+    for (current, minimum) in tcb_svn.iter().zip(min_svn.iter()) {
+        if current < minimum {
+            return Err(Error::TcbTooOld {
+                current: hex::encode(tcb_svn),
+                minimum: hex::encode(min_svn),
+            });
+        }
     }
 
     Ok(())
@@ -329,6 +337,42 @@ mod tests {
 
         // Policy requiring higher TCB should fail
         policy.min_tcb_version.cpusvn = [6u8; 16];
+        assert!(verify_tcb_version(&quote, &policy).is_err());
+    }
+
+    #[test]
+    fn test_tcb_version_component_wise_comparison() {
+        let mut quote_bytes = vec![0u8; 48 + 584];
+        quote_bytes[0] = 4; // version 4
+        quote_bytes[4] = 0x81; // TEE type TDX
+        quote_bytes[2] = 0x02; // ECDSA P-256
+
+        // Set TCB SVN: first component high (10), rest low (0)
+        let mut tcb_svn = [0u8; 16];
+        tcb_svn[0] = 10;
+        quote_bytes[48..48 + 16].copy_from_slice(&tcb_svn);
+
+        let quote = parse_quote(&quote_bytes).unwrap();
+        let mut policy = create_test_policy();
+
+        // Policy: first component low (1), second component high (9)
+        // Should FAIL because quote's second component (0) < policy's second component (9)
+        policy.min_tcb_version.cpusvn = [1, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert!(verify_tcb_version(&quote, &policy).is_err());
+
+        // Policy: all components low (1)
+        // Should PASS because quote's first component (10) >= 1, rest are equal (0 >= 0 fails, so adjust)
+        policy.min_tcb_version.cpusvn = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert!(verify_tcb_version(&quote, &policy).is_ok());
+
+        // Policy: first component matches (10), rest zero
+        // Should PASS because all components equal or exceed
+        policy.min_tcb_version.cpusvn = [10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert!(verify_tcb_version(&quote, &policy).is_ok());
+
+        // Policy: first component exceeds quote (11)
+        // Should FAIL
+        policy.min_tcb_version.cpusvn = [11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         assert!(verify_tcb_version(&quote, &policy).is_err());
     }
 

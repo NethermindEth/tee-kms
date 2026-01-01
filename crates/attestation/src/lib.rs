@@ -131,6 +131,9 @@
 //! - [Linux TSM configfs ABI](https://docs.kernel.org/ABI/testing/configfs-tsm-report)
 //! - [td-shim Specification](https://github.com/confidential-containers/td-shim/blob/main/doc/tdshim_spec.md)
 
+/// Certificate chain parsing for quotes
+pub mod certs;
+
 /// Error types for attestation operations
 pub mod error;
 
@@ -295,7 +298,8 @@ impl Platform {
         let tsm_available = Path::new("/sys/kernel/config/tsm/report").exists();
         let tdx_device_available = Path::new("/dev/tdx_guest").exists();
 
-        tsm_available || tdx_device_available
+        // Both are required: TSM for quote generation, TDX device for RTMR reading
+        tsm_available && tdx_device_available
     }
 
     /// Read the current state of all RTMR registers.

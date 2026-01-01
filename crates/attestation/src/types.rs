@@ -4,6 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_big_array::BigArray;
+use sha2::{Sha256, Digest};
 
 /// A complete TDX attestation containing quote, measurements, and metadata.
 ///
@@ -102,6 +103,21 @@ impl RtmrState {
     /// Alias for `get()` to maintain API consistency.
     pub const fn get_rtmr(&self, index: u8) -> Option<&[u8; 48]> {
         self.get(index)
+    }
+    
+    /// Compute a SHA-256 hash of all RTMR values concatenated.
+    ///
+    /// This produces a unique identifier for this measurement state that can be
+    /// used for comparison or lookup in measurement registries.
+    ///
+    /// The hash is computed as: `SHA256(rtmr0 || rtmr1 || rtmr2 || rtmr3)`
+    pub fn measurement_hash(&self) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(&self.rtmr0);
+        hasher.update(&self.rtmr1);
+        hasher.update(&self.rtmr2);
+        hasher.update(&self.rtmr3);
+        hex::encode(hasher.finalize())
     }
 }
 

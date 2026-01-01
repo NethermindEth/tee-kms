@@ -7,20 +7,9 @@ description = "Certificate Authority for TEE-KMS namespace identity management"
 [dependencies]
 # Serialization
 serde = { workspace = true }
-serde_json = { workspace = true }
 
 # Error handling
 thiserror = { workspace = true }
-anyhow = { workspace = true }
-
-# Logging
-tracing = { workspace = true }
-
-# Time
-chrono = { workspace = true }
 
 # Encoding
 hex = "0.4"
-
-# Internal dependencies
-common = { path = "../common" }
