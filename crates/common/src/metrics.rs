@@ -57,9 +57,13 @@ mod tests {
 
     #[test]
     fn test_metrics_initialization() {
+        // First call should succeed (or already initialized)
         let result = init_metrics();
-        // May fail if already initialized, which is ok
-        assert!(result.is_ok() || result.is_err());
+        assert!(result.is_ok());
+        
+        // Second call should also succeed (idempotent)
+        let result2 = init_metrics();
+        assert!(result2.is_ok());
     }
 
     #[test]

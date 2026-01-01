@@ -44,6 +44,27 @@ pub enum ConsensusError {
     #[error("Configuration error: {0}")]
     Config(String),
 
+    /// Cluster state inconsistency - transient condition during cluster formation
+    ///
+    /// This error occurs when there's a mismatch between discovered cluster state
+    /// and our local peer information. Common causes:
+    ///
+    /// - **Race condition during discovery**: A peer reported a leader that hasn't
+    ///   yet appeared in our measurement registry query
+    /// - **Network partition healing**: Nodes have different views of cluster membership
+    /// - **Stale health response**: A peer's health endpoint returned cached data
+    ///   about a leader that has since been removed or changed
+    ///
+    /// This is typically a transient condition that resolves with retry.
+    /// The coordinator will re-query the measurement registry and peers.
+    #[error("Cluster state inconsistency: {message}")]
+    ClusterStateInconsistency {
+        /// Description of what was expected vs found
+        message: String,
+        /// The node ID that was expected but not found (if applicable)
+        missing_node_id: Option<crate::types::NodeId>,
+    },
+
     /// Generic error
     #[error("{0}")]
     Other(String),

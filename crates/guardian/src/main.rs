@@ -176,6 +176,7 @@ async fn main() -> Result<()> {
             gossip_cache.clone(),
             ip_blacklist.clone(),
             peer_cache.clone(),
+            raft_api_state.raft_node.clone(),
         )
     } else {
         consensus::PeerAttestationManager::new(
@@ -269,7 +270,7 @@ async fn main() -> Result<()> {
     };
 
     let raft_node =
-        Arc::new(consensus::RaftNode::new(cluster_config, trusted_peers.as_ref().clone()).await?);
+        Arc::new(consensus::RaftNode::new(cluster_config, trusted_peers.clone()).await?);
 
     info!("Injecting RAFT node into API servers");
     api_state.set_raft_node(raft_node.clone()).await;

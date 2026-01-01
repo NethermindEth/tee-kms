@@ -214,13 +214,12 @@ impl TdReport {
 pub fn read_rtmr_state() -> Result<RtmrState> {
     let mut req = TdxReportReq::default();
 
-    let mut fd = std::fs::File::open(TDX_GUEST_DEVICE).map_err(|e| {
-        Error::RtmrOperation(format!("Failed to open {}: {}", TDX_GUEST_DEVICE, e))
-    })?;
+    let mut fd = std::fs::File::open(TDX_GUEST_DEVICE)
+        .map_err(|e| Error::RtmrOperation(format!("Failed to open {}: {}", TDX_GUEST_DEVICE, e)))?;
 
-    TDX_CMD_GET_REPORT0.ioctl(&mut fd, &mut req).map_err(|e| {
-        Error::RtmrOperation(format!("TDX_CMD_GET_REPORT0 ioctl failed: {e}"))
-    })?;
+    TDX_CMD_GET_REPORT0
+        .ioctl(&mut fd, &mut req)
+        .map_err(|e| Error::RtmrOperation(format!("TDX_CMD_GET_REPORT0 ioctl failed: {e}")))?;
 
     let td_report = req
         .td_report
@@ -308,11 +307,10 @@ pub fn extend_rtmr(index: u8, data: &[u8]) -> Result<()> {
 
     // Write to sysfs interface: rtmr<N>:sha384
     let path = format!("{}/rtmr{}:sha384", TDX_MEASUREMENTS_PATH, index);
-    std::fs::write(&path, padded).map_err(|e| {
-        Error::RtmrOperation(format!("Failed to extend RTMR{}: {}", index, e))
-    })?;
+    std::fs::write(&path, padded)
+        .map_err(|e| Error::RtmrOperation(format!("Failed to extend RTMR{}: {}", index, e)))?;
 
-    log::debug!("Extended RTMR{} with {} bytes", index, data.len());
+    tracing::debug!(rtmr_index = index, data_len = data.len(), "Extended RTMR");
     Ok(())
 }
 

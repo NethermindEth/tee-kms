@@ -79,9 +79,9 @@ impl QuoteHeader {
         }
 
         if self.att_key_type != ATT_KEY_TYPE_ECDSA_P256 {
-            log::warn!(
-                "Non-standard attestation key type: {:?}",
-                self.att_key_type
+            tracing::warn!(
+                att_key_type = ?self.att_key_type,
+                "Non-standard attestation key type"
             );
         }
 
@@ -419,9 +419,7 @@ impl Quote {
     /// For quote v5 TDX 1.5: header (48) + type (2) + size (4) + body (648) = 702
     pub fn signature_data_offset(&self) -> usize {
         match self {
-            Quote::V4 { .. } => {
-                QUOTE_HEADER_SIZE + std::mem::size_of::<TdxReportBody>()
-            }
+            Quote::V4 { .. } => QUOTE_HEADER_SIZE + std::mem::size_of::<TdxReportBody>(),
             Quote::V5 { quote_type, .. } => {
                 let body_size = match quote_type {
                     QuoteV5Type::Tdx10 => std::mem::size_of::<TdxReportBody>(),
@@ -696,16 +694,19 @@ mod tests {
         quote[4] = 0x00;
         let result = parse_quote(&quote);
         assert!(result.is_err());
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("Invalid TEE type"));
+        assert!(result.unwrap_err().to_string().contains("Invalid TEE type"));
     }
 
     #[test]
     fn test_quote_v5_type_parsing() {
-        assert_eq!(QuoteV5Type::from_bytes(&[2, 0]).unwrap(), QuoteV5Type::Tdx10);
-        assert_eq!(QuoteV5Type::from_bytes(&[3, 0]).unwrap(), QuoteV5Type::Tdx15);
+        assert_eq!(
+            QuoteV5Type::from_bytes(&[2, 0]).unwrap(),
+            QuoteV5Type::Tdx10
+        );
+        assert_eq!(
+            QuoteV5Type::from_bytes(&[3, 0]).unwrap(),
+            QuoteV5Type::Tdx15
+        );
         assert!(QuoteV5Type::from_bytes(&[99, 0]).is_err());
         assert!(QuoteV5Type::from_bytes(&[2]).is_err());
     }

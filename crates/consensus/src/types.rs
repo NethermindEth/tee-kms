@@ -1,6 +1,7 @@
 //! Type definitions for RAFT consensus
 
 use serde::{Deserialize, Serialize};
+// Note: Cursor is required by openraft::declare_raft_types! macro expansion
 use std::io::Cursor;
 use std::net::SocketAddr;
 
@@ -47,25 +48,6 @@ impl Default for ClusterConfig {
             measurement_namespace: "guardian-cluster".to_string(),
         }
     }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct JoinRequest {
-    pub node_id: NodeId,
-    pub raft_address: SocketAddr,
-    pub attestation: attestation::TdxAttestation,
-    pub nonce: Vec<u8>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NonceRequest {
-    pub node_id: NodeId,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NonceResponse {
-    pub nonce: Vec<u8>,
-    pub timestamp: u64,
 }
 
 /// Node state for health checks

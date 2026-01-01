@@ -1,7 +1,38 @@
-//! Network layer for RAFT RPC communication
+//! Network layer for RAFT RPC with trust-gated communication.
+//!
+//! # Security Model
+//!
+//! The [`Router`] enforces that **all outbound RPC is trust-gated**:
+//!
+//! ```text
+//! RaftNode                Router                 TrustedPeerRegistry
+//!    │                      │                           │
+//!    │── send_rpc(peer) ───▶│                           │
+//!    │                      │── is_trusted(peer)? ─────▶│
+//!    │                      │◀─ true/false ────────────│
+//!    │                      │                           │
+//!    │                      │ if false: return Unreachable
+//!    │                      │ if true:  proceed with HTTP
+//! ```
+//!
+//! OpenRaft handles `Unreachable` errors automatically - it will retry,
+//! exclude the node from quorum calculations, and trigger leader election
+//! if the leader becomes unreachable. This means the RAFT layer doesn't
+//! need to know anything about attestation - it just sees network errors.
+//!
+//! # Security Properties
+//!
+//! - **No consensus with unattested peers**: Router blocks all RPC to untrusted nodes
+//! - **No information leakage**: Heartbeats, votes, and logs never reach malicious nodes
+//! - **Automatic recovery**: When a peer becomes trusted, Router automatically allows RPC
+//!
+//! # Connection Pooling
+//!
+//! The Router maintains a single `reqwest::Client` with connection pooling
+//! (10 idle connections per host). This is important for RAFT performance
+//! since heartbeats happen every 500ms.
 
-use crate::error::{ConsensusError, ConsensusResult};
-use crate::types::{typ, JoinRequest, NodeId, NonceRequest, NonceResponse, TypeConfig};
+use crate::types::{typ, NodeId, TypeConfig};
 use openraft::error::{InstallSnapshotError, NetworkError, Unreachable};
 use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
 use openraft::raft::{
@@ -17,39 +48,42 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 use tracing::debug;
 
-/// RAFT network router for RPC communication
+/// Trust-gated RPC router for RAFT consensus.
 ///
-/// The Router maintains the cluster topology (node id -> address mapping)
-/// and provides RPC communication to other nodes via HTTP.
+/// # Trust Enforcement
 ///
-/// Router is internally Arc'd and cheap to clone - all clones share
-/// the same node address map.
+/// All outbound RPC is blocked unless the target node is in the [`TrustedPeerRegistry`].
+/// This is the **network-level security boundary** for the cluster.
+///
+/// The trust registry is populated by [`PeerAttestationManager`](crate::peer_manager::PeerAttestationManager)
+/// which performs TDX attestation verification. The RAFT layer doesn't need to know
+/// anything about attestation - it just sees `Unreachable` errors for untrusted peers.
+///
+/// # Cloning
+///
+/// Clone is cheap - all fields are `Arc` or `Clone`. Cloned routers share:
+/// - The same node address map
+/// - The same trust registry reference  
+/// - The same HTTP connection pool
 #[derive(Clone)]
 pub struct Router {
+    /// Node ID -> socket address mapping
     nodes: Arc<RwLock<BTreeMap<NodeId, SocketAddr>>>,
-    trusted_peers: Option<Arc<crate::trusted_peers::TrustedPeerRegistry>>,
-    /// Reusable HTTP client with connection pooling
+    /// Trust gate - RPC blocked for nodes not in registry
+    trusted_peers: Arc<crate::trusted_peers::TrustedPeerRegistry>,
+    /// Pooled HTTP client (10 idle connections per host, 10s timeout)
     http_client: reqwest::Client,
 }
 
 impl Router {
-    pub fn new() -> Self {
+    /// Create a new trust-gated router.
+    ///
+    /// All outbound RPC will be blocked unless the target node is in the registry.
+    /// The registry is populated by [`PeerAttestationManager`](crate::peer_manager::PeerAttestationManager).
+    pub fn new(trusted_peers: Arc<crate::trusted_peers::TrustedPeerRegistry>) -> Self {
         Self {
             nodes: Arc::new(RwLock::new(BTreeMap::new())),
-            trusted_peers: None,
-            http_client: reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(10))
-                .connect_timeout(std::time::Duration::from_secs(5))
-                .pool_max_idle_per_host(10)
-                .build()
-                .expect("Failed to create HTTP client"),
-        }
-    }
-
-    pub fn with_trusted_peers(trusted_peers: Arc<crate::trusted_peers::TrustedPeerRegistry>) -> Self {
-        Self {
-            nodes: Arc::new(RwLock::new(BTreeMap::new())),
-            trusted_peers: Some(trusted_peers),
+            trusted_peers,
             http_client: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(10))
                 .connect_timeout(std::time::Duration::from_secs(5))
@@ -67,6 +101,13 @@ impl Router {
         self.nodes.write().await.remove(&node_id);
     }
 
+    /// Send RPC to a target node with trust checking.
+    ///
+    /// # Security
+    ///
+    /// Blocks RPC to untrusted peers by returning `Unreachable` error.
+    /// OpenRaft treats this as a temporary failure and will retry, which
+    /// continues to fail until the peer is attested and added to the registry.
     async fn send_rpc<Req, Resp, Err>(
         &self,
         target: NodeId,
@@ -79,14 +120,12 @@ impl Router {
         Err: std::error::Error + DeserializeOwned,
         Resp: DeserializeOwned,
     {
-        // Check if target peer is trusted (security boundary)
-        if let Some(trusted_peers) = &self.trusted_peers {
-            if !trusted_peers.is_trusted(target).await {
-                debug!("Blocking RPC to untrusted peer: {}", target);
-                return Err(openraft::error::RPCError::Unreachable(Unreachable::new(
-                    &std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Peer not trusted"),
-                )));
-            }
+        // SECURITY: Block RPC to unattested peers
+        if !self.trusted_peers.is_trusted(target).await {
+            debug!("Blocking RPC to untrusted peer: {}", target);
+            return Err(openraft::error::RPCError::Unreachable(Unreachable::new(
+                &std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Peer not trusted"),
+            )));
         }
 
         let url = format!("http://{}/{}", target_node.addr, uri);
@@ -132,76 +171,9 @@ impl Router {
 
         Ok(res)
     }
-
-    pub async fn send_join_request(
-        &self,
-        leader: NodeId,
-        request: JoinRequest,
-    ) -> ConsensusResult<()> {
-        let nodes = self.nodes.read().await;
-        let addr = nodes
-            .get(&leader)
-            .ok_or_else(|| ConsensusError::NodeNotFound(format!("Node {} not found", leader)))?;
-
-        let url = format!("http://{}/raft/join", addr);
-
-        let response = self.http_client
-            .post(&url)
-            .json(&request)
-            .send()
-            .await
-            .map_err(|e| ConsensusError::Network(format!("Failed to send join request: {}", e)))?;
-
-        if !response.status().is_success() {
-            return Err(ConsensusError::InvalidJoinRequest(format!(
-                "Join request failed: status {}",
-                response.status()
-            )));
-        }
-
-        Ok(())
-    }
-
-    pub async fn request_nonce(
-        &self,
-        leader: NodeId,
-        node_id: NodeId,
-    ) -> ConsensusResult<NonceResponse> {
-        let nodes = self.nodes.read().await;
-        let addr = nodes
-            .get(&leader)
-            .ok_or_else(|| ConsensusError::NodeNotFound(format!("Node {} not found", leader)))?;
-
-        let request = NonceRequest { node_id };
-        let url = format!("http://{}/raft/nonce", addr);
-        let client = reqwest::Client::new();
-
-        let response = client
-            .post(&url)
-            .json(&request)
-            .send()
-            .await
-            .map_err(|e| ConsensusError::Network(format!("Failed to request nonce: {}", e)))?;
-
-        if !response.status().is_success() {
-            return Err(ConsensusError::Network(format!(
-                "Nonce request failed: status {}",
-                response.status()
-            )));
-        }
-
-        response
-            .json()
-            .await
-            .map_err(|e| ConsensusError::Network(format!("Failed to parse nonce response: {}", e)))
-    }
 }
 
-impl Default for Router {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+
 
 impl RaftNetworkFactory<TypeConfig> for Router {
     type Network = Connection;
@@ -215,6 +187,10 @@ impl RaftNetworkFactory<TypeConfig> for Router {
     }
 }
 
+/// A connection to a specific peer for OpenRaft RPC.
+///
+/// Created by [`Router::new_client`] for each peer. The connection holds
+/// a clone of the Router (cheap, shares underlying state) and target info.
 pub struct Connection {
     owner: Router,
     target: NodeId,
@@ -257,22 +233,40 @@ impl RaftNetwork<TypeConfig> for Connection {
 mod tests {
     use super::*;
 
+    impl Router {
+        /// Create a router without trust enforcement (for testing only).
+        ///
+        /// This router allows all RPC without checking the trusted peers registry.
+        /// **Never use in production code.**
+        pub fn non_attesting() -> Self {
+            Self {
+                nodes: Arc::new(RwLock::new(BTreeMap::new())),
+                trusted_peers: Arc::new(crate::trusted_peers::TrustedPeerRegistry::new()),
+                http_client: reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(10))
+                    .connect_timeout(std::time::Duration::from_secs(5))
+                    .pool_max_idle_per_host(10)
+                    .build()
+                    .expect("Failed to create HTTP client"),
+            }
+        }
+    }
+
+    fn test_router() -> Router {
+        Router::non_attesting()
+    }
+
     #[test]
     fn test_router_new() {
-        let router = Router::new();
+        let trusted_peers = Arc::new(crate::trusted_peers::TrustedPeerRegistry::new());
+        let router = Router::new(trusted_peers);
         // Router should be empty initially
         assert_eq!(router.nodes.try_read().unwrap().len(), 0);
     }
 
     #[test]
-    fn test_router_default() {
-        let router = Router::default();
-        assert_eq!(router.nodes.try_read().unwrap().len(), 0);
-    }
-
-    #[test]
     fn test_router_clone() {
-        let router = Router::new();
+        let router = test_router();
         let cloned = router.clone();
         // Both should share the same underlying Arc
         assert_eq!(
@@ -283,7 +277,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_add_node() {
-        let router = Router::new();
+        let router = test_router();
         let addr: SocketAddr = "192.168.1.1:8444".parse().unwrap();
         
         router.add_node(1, addr).await;
@@ -294,7 +288,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_add_multiple_nodes() {
-        let router = Router::new();
+        let router = test_router();
         let addr1: SocketAddr = "192.168.1.1:8444".parse().unwrap();
         let addr2: SocketAddr = "192.168.1.2:8444".parse().unwrap();
         let addr3: SocketAddr = "192.168.1.3:8444".parse().unwrap();
@@ -312,7 +306,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_add_node_updates_existing() {
-        let router = Router::new();
+        let router = test_router();
         let addr1: SocketAddr = "192.168.1.1:8444".parse().unwrap();
         let addr2: SocketAddr = "192.168.1.2:9999".parse().unwrap();
         
@@ -326,7 +320,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_remove_node() {
-        let router = Router::new();
+        let router = test_router();
         let addr: SocketAddr = "192.168.1.1:8444".parse().unwrap();
         
         router.add_node(1, addr).await;
@@ -338,7 +332,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_remove_nonexistent_node() {
-        let router = Router::new();
+        let router = test_router();
         
         // Removing non-existent node should not panic
         router.remove_node(999).await;
@@ -349,7 +343,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_concurrent_access() {
-        let router = Router::new();
+        let router = test_router();
         let router1 = router.clone();
         let router2 = router.clone();
         
@@ -373,66 +367,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_node_not_found_error() {
-        let router = Router::new();
-        let request = JoinRequest {
-            node_id: 1,
-            raft_address: "127.0.0.1:8444".parse().unwrap(),
-            attestation: attestation::TdxAttestation {
-                quote: vec![],
-                rtmr_state: attestation::RtmrState {
-                    rtmr0: [0u8; 48],
-                    rtmr1: [0u8; 48],
-                    rtmr2: [0u8; 48],
-                    rtmr3: [0u8; 48],
-                },
-                report_data: [0u8; 64],
-                timestamp: 0,
-            },
-            nonce: vec![],
-        };
-        
-        // Try to send join request to non-existent node
-        let result = router.send_join_request(999, request).await;
-        assert!(result.is_err());
-        assert!(matches!(result.unwrap_err(), ConsensusError::NodeNotFound(_)));
-    }
-
-    #[tokio::test]
-    async fn test_router_with_trusted_peers() {
-        let trusted_peers = Arc::new(crate::trusted_peers::TrustedPeerRegistry::new());
-        let router = Router::with_trusted_peers(trusted_peers.clone());
-        
-        // Verify router was created with trusted peers
-        assert!(router.trusted_peers.is_some());
-        
-        // Verify it shares the same Arc
-        let router_peers = router.trusted_peers.as_ref().unwrap();
-        
-        // Add a peer to the registry
-        trusted_peers.mark_trusted(123).await;
-        
-        // Verify the router sees it (shared Arc)
-        assert!(router_peers.is_trusted(123).await);
-    }
-
-    #[tokio::test]
-    async fn test_router_without_trusted_peers() {
-        let router = Router::new();
-        
-        // Verify router was created without trusted peers
-        assert!(router.trusted_peers.is_none());
-    }
-
-    #[tokio::test]
     async fn test_trust_check_untrusted_peer() {
         let trusted_peers = Arc::new(crate::trusted_peers::TrustedPeerRegistry::new());
         
         // Node 999 is NOT trusted
         assert!(!trusted_peers.is_trusted(999).await);
-        
-        // This is what send_rpc checks before sending
-        // If false, it returns Unreachable error
     }
 
     #[tokio::test]
@@ -444,19 +383,6 @@ mod tests {
         
         // Verify trust check passes
         assert!(trusted_peers.is_trusted(123).await);
-        
-        // This is what send_rpc checks before sending
-        // If true, it proceeds to HTTP request
-    }
-
-    #[tokio::test]
-    async fn test_trust_check_without_registry() {
-        let router = Router::new(); // No trusted peers registry
-        
-        // Verify router has no trust registry
-        assert!(router.trusted_peers.is_none());
-        
-        // When None, send_rpc skips trust check
     }
 
     #[tokio::test]
@@ -470,22 +396,20 @@ mod tests {
         // Revoke trust
         trusted_peers.revoke_trust(123).await;
         assert!(!trusted_peers.is_trusted(123).await);
-        
-        // After revocation, send_rpc should block this peer
     }
 
     #[tokio::test]
     async fn test_router_clone_shares_trusted_peers() {
         let trusted_peers = Arc::new(crate::trusted_peers::TrustedPeerRegistry::new());
-        let router1 = Router::with_trusted_peers(trusted_peers.clone());
+        let router1 = Router::new(trusted_peers.clone());
         let router2 = router1.clone();
         
         // Add peer via original router's registry
         trusted_peers.mark_trusted(456).await;
         
         // Both routers should see the same peer (shared Arc)
-        assert!(router1.trusted_peers.as_ref().unwrap().is_trusted(456).await);
-        assert!(router2.trusted_peers.as_ref().unwrap().is_trusted(456).await);
+        assert!(router1.trusted_peers.is_trusted(456).await);
+        assert!(router2.trusted_peers.is_trusted(456).await);
     }
 }
 

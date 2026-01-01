@@ -8,6 +8,26 @@
 //! the attestation key back to Intel's root of trust. This module provides
 //! parsing and display utilities for the embedded certificates.
 //!
+//! ## Error Handling Philosophy
+//!
+//! This module uses **lenient parsing** - it attempts to extract as much
+//! information as possible from certificate data, logging failures rather
+//! than returning errors. This is intentional for several reasons:
+//!
+//! 1. **Display use case**: The `tdx-info` binary uses this to show certificate
+//!    details. Partial information is more useful than a hard failure.
+//!
+//! 2. **Forward compatibility**: New certificate extensions or formats shouldn't
+//!    break existing parsing of known fields.
+//!
+//! 3. **Debugging aid**: When investigating attestation issues, seeing "3 of 4
+//!    certs parsed" with logged errors is more helpful than "parsing failed".
+//!
+//! **Security Note**: For actual DCAP signature verification (validating the
+//! quote signature chain back to Intel's root), strict parsing is required.
+//! That verification should happen in a separate code path that fails hard
+//! on any parsing error. This module is for inspection, not verification.
+//!
 //! ## Quote Signature Structure (DCAP)
 //!
 //! After the quote body, the signature data is structured as:
@@ -220,15 +240,42 @@ pub fn parse_quote_signature(quote_bytes: &[u8], sig_data_offset: usize) -> Resu
     ]) as usize;
     pos += 4;
 
-    // Parse certification data
+    // Parse certification data.
+    // This uses lenient parsing - we log errors but continue with partial results.
+    // See module documentation for rationale.
     let cert_chain = if let Some(data_type) = cert_data_type {
         if sig_data.len() >= pos + cert_data_size {
             let cert_data = &sig_data[pos..pos + cert_data_size];
-            parse_cert_data(data_type, cert_data).ok()
+            match parse_cert_data(data_type, cert_data) {
+                Ok(chain) => Some(chain),
+                Err(e) => {
+                    // Log the error but continue - partial parsing is acceptable
+                    // for display/debugging purposes. See module docs.
+                    tracing::debug!(
+                        cert_data_type = ?data_type,
+                        cert_data_size,
+                        error = %e,
+                        "Failed to parse certificate data (continuing with partial results)"
+                    );
+                    None
+                }
+            }
         } else {
+            tracing::debug!(
+                cert_data_type = ?data_type,
+                expected_size = cert_data_size,
+                available_size = sig_data.len().saturating_sub(pos),
+                "Certificate data truncated (continuing without cert chain)"
+            );
             None
         }
     } else {
+        if cert_type_raw != 0 {
+            tracing::debug!(
+                cert_type_raw,
+                "Unknown certificate data type (continuing without cert chain)"
+            );
+        }
         None
     };
 
@@ -311,12 +358,22 @@ fn parse_qe_report_cert_data(data: &[u8]) -> Result<CertChain> {
     parse_pem_chain(nested_type, &data[pos..pos + nested_size])
 }
 
-/// Parse PEM-encoded certificate chain
+/// Parse PEM-encoded certificate chain.
+///
+/// Uses lenient parsing - individual certificate failures are logged but don't
+/// fail the entire chain parsing. This allows extracting partial information
+/// for debugging purposes.
+///
+/// # Returns
+///
+/// A `CertChain` with all successfully parsed certificates. May be empty if
+/// all certificates fail to parse (check `certs.len()` vs expected count).
 fn parse_pem_chain(data_type: CertDataType, pem_data: &[u8]) -> Result<CertChain> {
     let pem_str = std::str::from_utf8(pem_data)
         .map_err(|_| Error::QuoteParsing("Cert data not valid UTF-8".to_string()))?;
 
     let mut certs = Vec::new();
+    let mut cert_index = 0;
 
     for pem_block in pem_str.split("-----END CERTIFICATE-----") {
         let trimmed = pem_block.trim();
@@ -325,18 +382,58 @@ fn parse_pem_chain(data_type: CertDataType, pem_data: &[u8]) -> Result<CertChain
         }
 
         let full_pem = format!("{}-----END CERTIFICATE-----", trimmed);
+        cert_index += 1;
 
-        if let Some(der_bytes) = pem_to_der(&full_pem) {
-            if let Ok(cert_info) = parse_x509_der(&der_bytes) {
-                certs.push(cert_info);
+        match pem_to_der(&full_pem) {
+            Some(der_bytes) => {
+                match parse_x509_der(&der_bytes) {
+                    Ok(cert_info) => {
+                        certs.push(cert_info);
+                    }
+                    Err(e) => {
+                        // Log individual cert parsing failure but continue with chain
+                        tracing::debug!(
+                            cert_index = cert_index,
+                            der_size = der_bytes.len(),
+                            error = %e,
+                            "Failed to parse certificate (skipping)"
+                        );
+                    }
+                }
+            }
+            None => {
+                // Base64 decode failed - log and continue
+                tracing::debug!(
+                    cert_index = cert_index,
+                    pem_length = full_pem.len(),
+                    "Failed to decode PEM base64 (skipping certificate)"
+                );
             }
         }
+    }
+
+    if certs.is_empty() && cert_index > 0 {
+        // We found PEM blocks but couldn't parse any - worth noting
+        tracing::warn!(
+            data_type = ?data_type,
+            attempted_certs = cert_index,
+            "Certificate chain parsing found {} PEM blocks but could not parse any",
+            cert_index
+        );
     }
 
     Ok(CertChain { data_type, certs })
 }
 
-/// Convert PEM to DER format
+/// Convert PEM to DER format.
+///
+/// Returns `None` if:
+/// - PEM markers are missing or malformed
+/// - Base64 content is invalid
+///
+/// This function intentionally returns `Option` rather than `Result` because
+/// it's used in lenient parsing contexts where the caller logs failures
+/// and continues processing other certificates.
 fn pem_to_der(pem: &str) -> Option<Vec<u8>> {
     let begin = "-----BEGIN CERTIFICATE-----";
     let end = "-----END CERTIFICATE-----";
@@ -349,6 +446,8 @@ fn pem_to_der(pem: &str) -> Option<Vec<u8>> {
         .filter(|c| !c.is_whitespace())
         .collect();
 
+    // Note: We use .ok() here intentionally as part of lenient parsing.
+    // The caller (parse_pem_chain) logs when this returns None.
     base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &base64_content).ok()
 }
 

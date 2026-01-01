@@ -14,8 +14,8 @@ path = "src/bin/tdx-info.rs"
 # Core dependencies
 serde = { workspace = true }
 thiserror = { workspace = true }
+tracing = { workspace = true }
 hex = "0.4"
-log = "0.4"
 
 # TDX specific dependencies
 iocuddle = "0.1"

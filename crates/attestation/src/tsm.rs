@@ -74,7 +74,11 @@ pub struct TsmReportPath {
 impl Drop for TsmReportPath {
     fn drop(&mut self) {
         if let Err(e) = std::fs::remove_dir(self.path.as_path()) {
-            log::error!("Failed to remove TSM report directory: {}", e);
+            tracing::error!(
+                path = %self.path.display(),
+                error = %e,
+                "Failed to remove TSM report directory"
+            );
         }
     }
 }
@@ -141,9 +145,8 @@ impl TsmReportPath {
             TsmReportData::Tdx(inblob) => inblob,
             TsmReportData::Sev(privlevel, inblob) => {
                 // SEV requires setting the privilege level before report generation
-                std::fs::write(report_path.join("privlevel"), vec![privlevel]).map_err(|e| {
-                    Error::TsmAccess(format!("Failed to write privlevel: {e}"))
-                })?;
+                std::fs::write(report_path.join("privlevel"), vec![privlevel])
+                    .map_err(|e| Error::TsmAccess(format!("Failed to write privlevel: {e}")))?;
                 inblob
             }
         };
@@ -194,9 +197,8 @@ impl TsmReportPath {
     /// Reads the `provider` file in configfs and checks that it matches
     /// the requested provider type.
     fn check_provider(report_path: &Path, wanted: TsmProvider) -> Result<()> {
-        let provider_str = std::fs::read_to_string(report_path.join("provider")).map_err(|e| {
-            Error::TsmAccess(format!("Failed to read provider attribute: {e}"))
-        })?;
+        let provider_str = std::fs::read_to_string(report_path.join("provider"))
+            .map_err(|e| Error::TsmAccess(format!("Failed to read provider attribute: {e}")))?;
 
         let provider = TsmProvider::from_str(&provider_str).map_err(|_| {
             Error::TsmAccess(format!("Unknown TEE provider: {}", provider_str.trim()))
@@ -218,14 +220,13 @@ impl TsmReportPath {
     /// the inblob is written. We expect it to be 1 for our single write.
     /// A value > 1 indicates another process used our temporary directory.
     fn check_generation_count(report_path: &Path) -> Result<()> {
-        let generation_str =
-            std::fs::read_to_string(report_path.join("generation")).map_err(|e| {
-                Error::TsmAccess(format!("Failed to read generation attribute: {e}"))
-            })?;
+        let generation_str = std::fs::read_to_string(report_path.join("generation"))
+            .map_err(|e| Error::TsmAccess(format!("Failed to read generation attribute: {e}")))?;
 
-        let generation: u32 = generation_str.trim().parse().map_err(|e| {
-            Error::TsmAccess(format!("Failed to parse generation count: {e}"))
-        })?;
+        let generation: u32 = generation_str
+            .trim()
+            .parse()
+            .map_err(|e| Error::TsmAccess(format!("Failed to parse generation count: {e}")))?;
 
         if generation > 1 {
             return Err(Error::TsmAccess(format!(

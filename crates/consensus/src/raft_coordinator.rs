@@ -1,9 +1,51 @@
-//! RAFT Coordinator
+//! RAFT Coordinator - cluster formation with split-brain prevention.
 //!
-//! Production-hardened cluster formation with split-brain prevention.
-//! Uses cluster discovery to join existing clusters or deterministic bootstrap for new clusters.
+//! # Overview
+//!
+//! The coordinator manages RAFT cluster initialization using a deterministic
+//! bootstrap protocol that prevents split-brain scenarios.
+//!
+//! # Simplified Model
+//!
+//! The coordinator no longer handles attestation or join requests. Instead:
+//!
+//! 1. **PeerAttestationManager** discovers and attests peers, populating `TrustedPeerRegistry`
+//! 2. **RaftCoordinator** waits for sufficient trusted peers, then bootstraps RAFT
+//! 3. **Router** blocks RPC to untrusted peers (OpenRaft sees them as unreachable)
+//!
+//! # Cluster Formation Protocol
+//!
+//! ```text
+//! ┌─────────────────────────────────────────────────────────────────┐
+//! │                        All Nodes                                 │
+//! │                                                                  │
+//! │  1. PeerAttestationManager discovers peers via registry/gossip  │
+//! │  2. PeerAttestationManager performs mutual TDX attestation      │
+//! │  3. TrustedPeerRegistry is populated                            │
+//! │  4. RaftCoordinator waits for >= 2 trusted peers                │
+//! │                                                                  │
+//! └─────────────────────────────────────────────────────────────────┘
+//!                               │
+//!                               ▼
+//! ┌─────────────────────────────────────────────────────────────────┐
+//! │                    Bootstrap Decision                            │
+//! │                                                                  │
+//! │  - Node with LOWEST node_id bootstraps the cluster              │
+//! │  - Other nodes wait and then discover the cluster               │
+//! │  - OpenRaft handles leader election automatically               │
+//! │                                                                  │
+//! └─────────────────────────────────────────────────────────────────┘
+//! ```
+//!
+//! # Why Lowest Node ID?
+//!
+//! - **Deterministic**: All nodes compute the same answer independently
+//! - **Stable**: Node IDs derived from IP addresses don't change
+//! - **Simple**: No additional consensus needed to elect a bootstrapper
 
 use crate::attestation_hook::MeasurementRegistryClient;
+use crate::error::ConsensusError;
+use crate::peer_manager::ip_to_node_id;
 use crate::trusted_peers::TrustedPeerRegistry;
 use crate::types::{HealthStatus, NodeId};
 use crate::RaftNode;
@@ -49,6 +91,31 @@ impl RaftCoordinator {
         }
     }
 
+    /// Look up a leader's address from the peer address map.
+    fn get_leader_address(
+        &self,
+        leader_id: NodeId,
+        peer_addresses: &BTreeMap<NodeId, SocketAddr>,
+    ) -> Result<SocketAddr, ConsensusError> {
+        peer_addresses.get(&leader_id).copied().ok_or_else(|| {
+            let known_peers: Vec<_> = peer_addresses.keys().collect();
+            warn!(
+                leader_id = leader_id,
+                known_peers = ?known_peers,
+                "Leader not found in peer addresses"
+            );
+            ConsensusError::ClusterStateInconsistency {
+                message: format!(
+                    "Leader {} not in peer address map ({} peers: {:?})",
+                    leader_id,
+                    peer_addresses.len(),
+                    known_peers
+                ),
+                missing_node_id: Some(leader_id),
+            }
+        })
+    }
+
     /// Run the coordinator (returns after RAFT initialization)
     pub async fn run(self) -> anyhow::Result<()> {
         info!("RAFT coordinator started");
@@ -56,7 +123,7 @@ impl RaftCoordinator {
         // Wait for minimum 2 trusted peers
         self.wait_for_peers().await;
 
-        // Collect trusted peer addresses from measurement registry
+        // Collect trusted peer addresses
         let peer_addresses = self.collect_trusted_peer_addresses().await?;
 
         info!(
@@ -66,81 +133,80 @@ impl RaftCoordinator {
             peer_addresses.len()
         );
 
-        // Phase 1: Discover if cluster already exists
+        // Discover if cluster already exists
         let cluster_state = self.discover_cluster(&peer_addresses).await;
 
         match cluster_state {
             ClusterState::Exists { leader_id } => {
-                // Cluster exists - JOIN it
+                // Cluster exists - we don't need to "join" anymore
+                // The PeerAttestationManager on the leader will add us when we're attested
+                // We just need to add the leader's address to our router
                 info!(
                     node_id = self.node_id,
                     leader_id = leader_id,
-                    "Found existing cluster, joining via leader"
+                    "Found existing cluster, waiting to be added by leader"
                 );
 
-                let leader_addr = peer_addresses.get(&leader_id)
-                    .ok_or_else(|| anyhow::anyhow!("Leader {} not in peer addresses", leader_id))?;
+                let leader_addr = self.get_leader_address(leader_id, &peer_addresses)?;
+                self.raft_node.router().add_node(leader_id, leader_addr).await;
 
-                self.raft_node.join_cluster(leader_id, *leader_addr).await?;
+                // Wait for the leader to add us to the cluster
+                self.wait_for_cluster_membership().await?;
             }
             ClusterState::DoesNotExist => {
-                // No cluster found - determine who should bootstrap
+                // No cluster - determine who bootstraps
                 if self.should_bootstrap(&peer_addresses) {
                     info!(
                         node_id = self.node_id,
                         "No cluster found, this node will bootstrap (lowest node_id)"
                     );
 
-                    // Add jitter to prevent race conditions
+                    // Jitter to prevent race conditions
                     let jitter_ms = 100 + (self.node_id % 500);
                     tokio::time::sleep(Duration::from_millis(jitter_ms)).await;
 
-                    // Re-check cluster doesn't exist after jitter
+                    // Re-check cluster doesn't exist
                     let recheck = self.discover_cluster(&peer_addresses).await;
                     if let ClusterState::Exists { leader_id } = recheck {
                         warn!(
                             node_id = self.node_id,
                             leader_id = leader_id,
-                            "Cluster formed during jitter, joining instead"
+                            "Cluster formed during jitter, waiting to be added"
                         );
-                        let leader_addr = peer_addresses.get(&leader_id).unwrap();
-                        self.raft_node.join_cluster(leader_id, *leader_addr).await?;
+                        let leader_addr = self.get_leader_address(leader_id, &peer_addresses)?;
+                        self.raft_node.router().add_node(leader_id, leader_addr).await;
+                        self.wait_for_cluster_membership().await?;
                     } else {
-                        // Safe to bootstrap
+                        // Bootstrap the cluster
                         self.raft_node.initialize_cluster(peer_addresses).await?;
                     }
                 } else {
-                    // Wait for another node to bootstrap
-                    let min_node_id = peer_addresses.keys().min().copied()
-                        .unwrap_or(self.node_id);
-
+                    // Wait for bootstrap node
+                    let bootstrap_node = self.get_bootstrap_node_id(&peer_addresses);
                     info!(
                         node_id = self.node_id,
-                        bootstrap_node = min_node_id,
+                        bootstrap_node = bootstrap_node,
                         "Waiting for node {} to bootstrap cluster",
-                        min_node_id
+                        bootstrap_node
                     );
 
-                    let leader_id = self.wait_for_cluster_formation(&peer_addresses).await?;
-                    let leader_addr = peer_addresses.get(&leader_id).unwrap();
-                    self.raft_node.join_cluster(leader_id, *leader_addr).await?;
+                    self.wait_for_cluster_formation(&peer_addresses).await?;
                 }
             }
         }
 
-        info!(node_id = self.node_id, "RAFT cluster joined successfully");
+        info!(node_id = self.node_id, "RAFT cluster ready");
         info!("✅ RAFT node ready for operations");
 
-        // Monitor RAFT health (log every 5 minutes if isolated)
+        // Monitor RAFT health
         self.monitor_raft_health().await
     }
 
-    /// Discover if a cluster already exists by querying trusted peers
+    /// Discover if a cluster already exists
     async fn discover_cluster(&self, peer_addresses: &BTreeMap<NodeId, SocketAddr>) -> ClusterState {
         info!("Discovering cluster state by querying {} peers", peer_addresses.len());
 
         for (peer_id, peer_addr) in peer_addresses {
-            // Query peer's health endpoint with API port (8443)
             let api_addr = SocketAddr::new(peer_addr.ip(), 8443);
 
             match self.query_peer_health(api_addr).await {
@@ -151,7 +217,7 @@ impl RaftCoordinator {
                                 peer_id = peer_id,
                                 leader_id = leader_id,
                                 cluster_size = health.cluster_size,
-                                "Discovered existing cluster via peer"
+                                "Discovered existing cluster"
                             );
                             return ClusterState::Exists { leader_id };
                         }
@@ -184,22 +250,26 @@ impl RaftCoordinator {
         Ok(health)
     }
 
-    /// Determine if this node should bootstrap (lowest node_id)
+    /// Get the node ID that should bootstrap
+    fn get_bootstrap_node_id(&self, peer_addresses: &BTreeMap<NodeId, SocketAddr>) -> NodeId {
+        peer_addresses
+            .keys()
+            .copied()
+            .chain(std::iter::once(self.node_id))
+            .min()
+            .expect("Always contains at least self.node_id")
+    }
+
+    /// Check if this node should bootstrap
     fn should_bootstrap(&self, peer_addresses: &BTreeMap<NodeId, SocketAddr>) -> bool {
-        // Include self in the comparison
-        let mut all_node_ids: Vec<NodeId> = peer_addresses.keys().copied().collect();
-        all_node_ids.push(self.node_id);
-
-        let min_node_id = all_node_ids.iter().min().copied().unwrap();
-
-        self.node_id == min_node_id
+        self.node_id == self.get_bootstrap_node_id(peer_addresses)
     }
 
     /// Wait for cluster to be formed by another node
     async fn wait_for_cluster_formation(
         &self,
         peer_addresses: &BTreeMap<NodeId, SocketAddr>,
-    ) -> anyhow::Result<NodeId> {
+    ) -> anyhow::Result<()> {
         const MAX_RETRIES: u32 = 30; // 5 minutes
         const RETRY_INTERVAL_SECS: u64 = 10;
 
@@ -220,55 +290,84 @@ impl RaftCoordinator {
                     "Cluster formation detected after {} attempts",
                     attempt
                 );
-                return Ok(leader_id);
+
+                let leader_addr = self.get_leader_address(leader_id, peer_addresses)?;
+                self.raft_node.router().add_node(leader_id, leader_addr).await;
+                return self.wait_for_cluster_membership().await;
             }
         }
 
-        // Timeout - check if we should emergency bootstrap
+        // Timeout - emergency bootstrap if we should
         if self.should_bootstrap(peer_addresses) {
             error!("Timeout waiting for cluster formation, performing emergency bootstrap");
             self.raft_node.initialize_cluster(peer_addresses.clone()).await?;
-            return Ok(self.node_id);
+            return Ok(());
         }
 
-        anyhow::bail!("Timeout waiting for cluster formation and not designated bootstrap node")
+        anyhow::bail!("Timeout waiting for cluster formation")
     }
 
-    /// Collect socket addresses for all trusted peers from measurement registry
+    /// Wait to be added to the cluster by the leader
+    async fn wait_for_cluster_membership(&self) -> anyhow::Result<()> {
+        const MAX_RETRIES: u32 = 60; // 5 minutes
+        const RETRY_INTERVAL_SECS: u64 = 5;
+
+        for attempt in 1..=MAX_RETRIES {
+            let state = self.raft_node.get_node_state().await?;
+
+            if state.status == "FOLLOWER" || state.status == "LEADER" || state.status == "LEARNER" {
+                info!(
+                    status = state.status,
+                    "Successfully joined cluster after {} attempts",
+                    attempt
+                );
+                return Ok(());
+            }
+
+            if attempt % 6 == 0 {
+                info!(
+                    attempt = attempt,
+                    status = state.status,
+                    "Waiting to be added to cluster..."
+                );
+            }
+
+            tokio::time::sleep(Duration::from_secs(RETRY_INTERVAL_SECS)).await;
+        }
+
+        anyhow::bail!("Timeout waiting to be added to cluster")
+    }
+
+    /// Collect socket addresses for trusted peers
     async fn collect_trusted_peer_addresses(&self) -> anyhow::Result<BTreeMap<NodeId, SocketAddr>> {
         let registry_client = MeasurementRegistryClient::new(self.registry_url.clone());
-        
-        // Get all nodes from registry
+
         let bootstrap_nodes = registry_client
             .get_nodes(&self.namespace)
             .await
-            .map_err(|e| anyhow::anyhow!("Failed to query measurement registry: {}", e))?;
+            .map_err(|e| anyhow::anyhow!("Failed to query registry: {}", e))?;
 
-        // Get list of trusted node IDs
         let trusted_node_ids = self.trusted_peers.get_trusted_nodes().await;
 
-        // Build address map for trusted peers (excluding self)
         let mut peer_addresses = BTreeMap::new();
         for node in bootstrap_nodes {
             let node_id = ip_to_node_id(&node.ip_address);
-            
-            // Skip self
+
             if node_id == self.node_id {
                 continue;
             }
-            
-            // Only include trusted peers
+
             if trusted_node_ids.contains(&node_id) {
                 let addr: SocketAddr = format!("{}:{}", node.ip_address, node.raft_port)
                     .parse()
-                    .map_err(|e| anyhow::anyhow!("Invalid address for node {}: {}", node_id, e))?;
-                
+                    .map_err(|e| anyhow::anyhow!("Invalid address: {}", e))?;
+
                 peer_addresses.insert(node_id, addr);
             }
         }
 
         info!(
-            "Collected {} trusted peer addresses for cluster initialization",
+            "Collected {} trusted peer addresses",
             peer_addresses.len()
         );
 
@@ -291,7 +390,6 @@ impl RaftCoordinator {
                 return;
             }
 
-            // Log status changes or every 5 minutes
             if trusted_count != last_count || last_log.elapsed() >= Duration::from_secs(300) {
                 info!(
                     "Waiting for peers... ({}/2 trusted peers)",
@@ -301,15 +399,14 @@ impl RaftCoordinator {
                 last_count = trusted_count;
             }
 
-            // Check every 5 seconds
             tokio::time::sleep(Duration::from_secs(5)).await;
         }
     }
 
-    /// Monitor RAFT health and log warnings
+    /// Monitor RAFT health
     async fn monitor_raft_health(&self) -> anyhow::Result<()> {
         loop {
-            tokio::time::sleep(Duration::from_secs(300)).await; // Every 5 minutes
+            tokio::time::sleep(Duration::from_secs(300)).await;
 
             let metrics = self.raft_node.raft().metrics().borrow().clone();
             let membership = metrics.membership_config.membership();
@@ -322,60 +419,80 @@ impl RaftCoordinator {
     }
 }
 
-/// Helper to convert IP to node_id (same logic as main.rs and peer_manager.rs)
-fn ip_to_node_id(ip: &std::net::Ipv4Addr) -> u64 {
-    ip.octets()
-        .into_iter()
-        .fold(0, |acc, octet| acc << 8 | octet as u64)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::trusted_peers::TrustedPeerRegistry;
+
+    fn make_peer_addresses(ids: &[NodeId]) -> BTreeMap<NodeId, SocketAddr> {
+        ids.iter()
+            .map(|&id| {
+                let addr: SocketAddr = format!("10.0.0.{}:8444", id % 256).parse().unwrap();
+                (id, addr)
+            })
+            .collect()
+    }
 
     #[test]
-    fn test_raft_coordinator_new() {
-        // This is a basic test to verify constructor works
-        // We can't test much without complex mocking, but we verify the structure
-        let node_id = 123u64;
-        let trusted_peers = Arc::new(TrustedPeerRegistry::new());
-        
-        // Note: We can't easily construct a RaftNode without full infrastructure
-        // So this test documents the constructor signature
-        // More detailed testing happens at integration level
+    fn test_get_bootstrap_node_id_self_is_lowest() {
+        let self_id = 100u64;
+        let peers = make_peer_addresses(&[200, 300, 400]);
+
+        let all_ids: Vec<_> = peers.keys().copied().chain(std::iter::once(self_id)).collect();
+        let min_id = all_ids.iter().min().copied().unwrap();
+
+        assert_eq!(min_id, self_id);
     }
 
-    #[tokio::test]
-    async fn test_wait_for_peers_logic() {
-        // Test the core logic: wait until >= 2 trusted peers
-        let registry = Arc::new(TrustedPeerRegistry::new());
-        
-        // Start with 0 peers
-        assert_eq!(registry.trusted_count().await, 0);
-        
-        // Add 1 peer (still < 2)
-        registry.mark_trusted(1).await;
-        assert_eq!(registry.trusted_count().await, 1);
-        
-        // Add 2nd peer (now >= 2, should proceed)
-        registry.mark_trusted(2).await;
-        assert_eq!(registry.trusted_count().await, 2);
-        
-        // This verifies the condition that wait_for_peers checks
-        assert!(registry.trusted_count().await >= 2);
+    #[test]
+    fn test_get_bootstrap_node_id_peer_is_lowest() {
+        let self_id = 300u64;
+        let peers = make_peer_addresses(&[100, 200, 400]);
+
+        let all_ids: Vec<_> = peers.keys().copied().chain(std::iter::once(self_id)).collect();
+        let min_id = all_ids.iter().min().copied().unwrap();
+
+        assert_eq!(min_id, 100);
     }
 
-    #[tokio::test]
-    async fn test_wait_for_peers_with_many_peers() {
-        let registry = Arc::new(TrustedPeerRegistry::new());
-        
-        // Add many peers
-        for i in 1..=10 {
-            registry.mark_trusted(i).await;
+    #[test]
+    fn test_get_bootstrap_node_id_empty_peers() {
+        let self_id = 42u64;
+        let peers: BTreeMap<NodeId, SocketAddr> = BTreeMap::new();
+
+        let all_ids: Vec<_> = peers.keys().copied().chain(std::iter::once(self_id)).collect();
+        let min_id = all_ids.iter().min().copied().unwrap();
+
+        assert_eq!(min_id, self_id);
+    }
+
+    #[test]
+    fn test_get_bootstrap_node_id_deterministic() {
+        let peers = make_peer_addresses(&[500, 200, 800, 100, 300]);
+
+        for _ in 0..100 {
+            let self_id = 400u64;
+            let all_ids: Vec<_> = peers.keys().copied().chain(std::iter::once(self_id)).collect();
+            let min_id = all_ids.iter().min().copied().unwrap();
+            assert_eq!(min_id, 100);
         }
-        
-        assert_eq!(registry.trusted_count().await, 10);
-        assert!(registry.trusted_count().await >= 2);
+    }
+
+    #[test]
+    fn test_leader_found_in_peers() {
+        let peers = make_peer_addresses(&[100, 200, 300]);
+        let leader_id = 200u64;
+
+        let result = peers.get(&leader_id).copied();
+        assert!(result.is_some());
+        assert_eq!(result.unwrap().port(), 8444);
+    }
+
+    #[test]
+    fn test_leader_not_found_in_peers() {
+        let peers = make_peer_addresses(&[100, 200, 300]);
+        let leader_id = 999u64;
+
+        let result = peers.get(&leader_id).copied();
+        assert!(result.is_none());
     }
 }

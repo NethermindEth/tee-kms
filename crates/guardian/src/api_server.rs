@@ -283,11 +283,15 @@ async fn verify_attestation_handler(
 ///
 /// Sets or removes a dynamic log context attribute.
 /// If value is null or empty, the key will be removed from context.
+///
+/// Rate limited to 10 calls/second with max 10 keys.
 async fn set_log_context_handler(
     Json(req): Json<SetLogContextRequest>,
 ) -> Result<Json<SetLogContextResponse>, ApiError> {
-    // Set or remove the log context attribute
-    common::logging::set_log_context(req.key.clone(), req.value);
+    // Set or remove the log context attribute (rate limited)
+    if let Err(e) = common::logging::set_log_context(req.key.clone(), req.value) {
+        return Err(ApiError::BadRequest(e.to_string()));
+    }
     
     // Get updated context
     let context = common::logging::get_log_context();
@@ -301,31 +305,83 @@ async fn set_log_context_handler(
 }
 
 /// API error type
+///
+/// # Security Considerations
+///
+/// Internal errors are logged with full details but return sanitized messages to clients.
+/// This prevents leaking implementation details, file paths, or stack traces that could
+/// aid attackers. The logged error includes a correlation ID that can be used for
+/// support investigations.
+///
+/// Error response format:
+/// - `BadRequest`: Returns the provided message (should be user-safe)
+/// - `Internal`: Returns generic message + error_id for correlation
+/// - `ServiceUnavailable`: Returns the provided message (should be user-safe)
+/// - `Bootstrapping`: Returns fixed message
 #[derive(Debug)]
 pub enum ApiError {
-    /// Invalid request parameters
+    /// Invalid request parameters - message is safe to expose to clients
     BadRequest(String),
-    /// Internal server error
+    /// Internal server error - message will be logged but NOT exposed to clients
     Internal(String),
-    /// Service temporarily unavailable
+    /// Service temporarily unavailable - message is safe to expose to clients
     ServiceUnavailable(String),
     /// Node is bootstrapping
     Bootstrapping,
+}
+
+impl ApiError {
+    /// Generate a unique error ID for log correlation.
+    ///
+    /// Format: 8 hex characters from current timestamp + random component.
+    /// This is short enough to include in error responses while being
+    /// unique enough for practical correlation.
+    fn generate_error_id() -> String {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        
+        // Use lower bits of nanosecond timestamp for reasonable uniqueness
+        format!("{:08x}", (timestamp & 0xFFFF_FFFF) as u32)
+    }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, message) = match self {
             ApiError::BadRequest(msg) => {
+                // Bad request errors are client errors - safe to return the message
+                // as it describes what the client did wrong (e.g., "Invalid hex nonce")
                 tracing::warn!("Bad request: {}", msg);
                 (StatusCode::BAD_REQUEST, msg)
             }
-            ApiError::Internal(msg) => {
-                tracing::error!("Internal error: {}", msg);
-                (StatusCode::INTERNAL_SERVER_ERROR, msg)
+            ApiError::Internal(internal_msg) => {
+                // SECURITY: Internal errors may contain sensitive information:
+                // - File paths revealing system structure
+                // - Database connection details
+                // - Stack traces showing implementation
+                // - Internal service names/addresses
+                //
+                // We log the full error for debugging but return a generic message.
+                // The error_id allows correlating client reports with server logs.
+                let error_id = Self::generate_error_id();
+                tracing::error!(
+                    error_id = %error_id,
+                    "Internal error: {}",
+                    internal_msg
+                );
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Internal server error (error_id: {})", error_id),
+                )
             }
             ApiError::ServiceUnavailable(msg) => {
-                tracing::error!("Service unavailable: {}", msg);
+                // Service unavailable messages describe operational state,
+                // not internal implementation - safe to return
+                tracing::warn!("Service unavailable: {}", msg);
                 (StatusCode::SERVICE_UNAVAILABLE, msg)
             }
             ApiError::Bootstrapping => {

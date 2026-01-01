@@ -5,6 +5,8 @@ edition.workspace = true
 
 [features]
 default = []
+# Enable Loki log aggregation support
+loki = []
 
 [dependencies]
 # Serialization
@@ -30,6 +32,12 @@ chrono.workspace = true
 reqwest = { version = "0.11", features = ["json"], default-features = false }
 tokio.workspace = true
 base64 = "0.21"
+
+# Rate limiting
+governor = "0.6"
+
+# Hashing for measurement IDs
+sha2 = "0.10"
 
 # Cannot use workspace lints due to need to override unsafe_code
 [lints.rust]

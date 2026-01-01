@@ -1,5 +1,48 @@
-//! Trusted peer registry - the sole authority for RAFT cluster membership.
-//! Peers are added only after successful mutual TDX attestation.
+//! Trusted peer registry and attestation-based admission control.
+//!
+//! # Security Architecture
+//!
+//! The [`TrustedPeerRegistry`] is the **sole authority** for cluster membership.
+//! A node can only participate in RAFT consensus if its `NodeId` is in this registry.
+//!
+//! ```text
+//!                    ┌─────────────────────┐
+//!                    │  TrustedPeerRegistry │
+//!                    │    (in-memory set)   │
+//!                    └──────────┬──────────┘
+//!                               │
+//!            ┌──────────────────┼──────────────────┐
+//!            │                  │                  │
+//!            ▼                  ▼                  ▼
+//!     ┌────────────┐    ┌────────────┐    ┌────────────┐
+//!     │   Router   │    │  RaftNode  │    │  PeerGossip│
+//!     │ (RPC gate) │    │ (join req) │    │ (advertise)│
+//!     └────────────┘    └────────────┘    └────────────┘
+//! ```
+//!
+//! # Admission Flow
+//!
+//! New nodes are admitted via [`verify_and_trust_peer`]:
+//!
+//! 1. **Nonce challenge**: Generate random 32-byte nonce
+//! 2. **Attestation request**: Send nonce to candidate, receive TDX quote
+//! 3. **Quote verification**: Verify Intel DCAP signature chain
+//! 4. **Nonce binding**: Verify nonce is in quote's `report_data` (replay protection)
+//! 5. **Measurement check**: Verify RTMRs against measurement registry whitelist
+//! 6. **Admission**: Call `registry.mark_trusted(node_id)`
+//!
+//! # Error Handling Strategy
+//!
+//! Errors from [`verify_and_trust_peer`] are categorized (see [`PeerVerificationError`]):
+//!
+//! - **Transient** (retry with backoff): Connection refused, timeout, HTTP errors
+//! - **Permanent** (blacklist peer): Invalid signature, nonce mismatch, malformed quote
+//! - **Policy** (log and skip): Measurement not in whitelist (legitimate but untrusted code)
+//!
+//! # Thread Safety
+//!
+//! The registry uses `Arc<RwLock<BTreeSet>>` for concurrent access from multiple
+//! async tasks. All methods are `async` and acquire appropriate locks.
 
 use crate::error::{PeerVerificationError, PeerVerificationResult};
 use crate::peer_cache::TdxInfo;
@@ -10,6 +53,21 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 use tracing::{debug, info};
 
+/// In-memory registry of attested peer node IDs.
+///
+/// This is the **single source of truth** for cluster membership authorization.
+/// The [`Router`](crate::network::Router) checks this before sending any RPC,
+/// and [`RaftNode`](crate::raft_node::RaftNode) checks this before processing join requests.
+///
+/// # Persistence
+///
+/// The registry is **not persisted** - it's rebuilt on each boot via mutual attestation
+/// during cluster formation. This is intentional: trust is based on live attestation,
+/// not cached state that could become stale.
+///
+/// # Concurrency
+///
+/// Clone is cheap (Arc clone). All instances share the same underlying set.
 #[derive(Clone)]
 pub struct TrustedPeerRegistry {
     trusted_nodes: Arc<RwLock<BTreeSet<NodeId>>>,
@@ -62,19 +120,53 @@ impl Default for TrustedPeerRegistry {
     }
 }
 
+/// Result of successful peer attestation verification.
+///
+/// Returned by [`verify_and_trust_peer`] on success. Contains extracted
+/// TDX information for observability/debugging purposes.
 pub struct AttestationResult {
+    /// Parsed TDX quote information (TCB levels, SVNs, etc.)
     pub tdx_info: TdxInfo,
+    /// SHA256 hash of concatenated RTMRs (hex-encoded)
     pub measurement_hash: String,
 }
 
-/// Verify peer via TDX attestation and add to trusted registry.
-/// Returns TDX info for observability cache.
+/// Verify a peer's TDX attestation and add to trusted registry on success.
+///
+/// This is the **critical security function** for cluster admission. It implements
+/// a challenge-response attestation protocol with nonce binding to prevent replay attacks.
+///
+/// # Protocol Flow
+///
+/// ```text
+/// Verifier (us)                         Candidate (peer)
+///     │                                      │
+///     │──── GET /node/attestation/{nonce} ──▶│
+///     │                                      │ Generate TDX quote
+///     │                                      │ with nonce in report_data
+///     │◀─── AttestationResponse ────────────│
+///     │                                      │
+///     │ 1. Verify DCAP signature             │
+///     │ 2. Check nonce binding               │
+///     │ 3. Query measurement registry        │
+///     │ 4. mark_trusted(node_id)             │
+/// ```
+///
+/// # Security Properties
+///
+/// - **Freshness**: Random nonce prevents replay of old attestations
+/// - **Binding**: Nonce in `report_data` is cryptographically bound to quote
+/// - **Integrity**: Intel DCAP signature proves quote came from genuine TDX CPU
+/// - **Authorization**: Measurement registry whitelist controls allowed code
 ///
 /// # Error Handling
 ///
-/// This function returns typed errors to distinguish between transient and permanent failures:
-/// - **Transient errors** (connection refused, timeout): Peer may not be ready yet, retry with backoff
-/// - **Permanent errors** (attestation failed, measurement untrusted): Security failure, blacklist the peer
+/// Returns [`PeerVerificationError`] with categorized errors:
+/// - **Transient** (retry): `ConnectionFailed`, `Timeout`, `HttpError`
+/// - **Blacklist** (security): `AttestationFailed`, `NonceVerificationFailed`, `InvalidQuoteFormat`
+/// - **Skip** (policy): `MeasurementNotTrusted`
+///
+/// Use [`PeerVerificationError::should_blacklist()`] to determine response.
 pub async fn verify_and_trust_peer(
     registry: &TrustedPeerRegistry,
     measurement_registry_client: &crate::attestation_hook::MeasurementRegistryClient,
@@ -246,10 +338,10 @@ pub async fn verify_and_trust_peer(
     })
 }
 
-/// Classify a reqwest error into the appropriate PeerVerificationError variant.
+/// Classify HTTP client errors for retry/blacklist decisions.
 ///
-/// This distinguishes between transient errors (connection issues, timeouts)
-/// and other errors that might indicate a problem with the peer.
+/// Connection and timeout errors are transient (retry). Other errors
+/// (body decode, TLS, etc.) are treated as parse errors.
 fn classify_reqwest_error(e: reqwest::Error) -> PeerVerificationError {
     if e.is_connect() {
         // Connection refused, network unreachable, DNS failure, etc.
@@ -320,5 +412,156 @@ mod tests {
         registry.mark_trusted(1).await;
         registry.mark_trusted(1).await;
         assert_eq!(registry.trusted_count().await, 1);
+    }
+
+    #[tokio::test]
+    async fn test_clear_registry() {
+        let registry = TrustedPeerRegistry::new();
+        registry.mark_trusted(1).await;
+        registry.mark_trusted(2).await;
+        registry.mark_trusted(3).await;
+        assert_eq!(registry.trusted_count().await, 3);
+
+        registry.clear().await;
+        assert_eq!(registry.trusted_count().await, 0);
+        assert!(!registry.is_trusted(1).await);
+    }
+
+    #[tokio::test]
+    async fn test_registry_clone_shares_state() {
+        let registry1 = TrustedPeerRegistry::new();
+        let registry2 = registry1.clone();
+
+        // Modify via clone
+        registry2.mark_trusted(42).await;
+
+        // Original sees the change
+        assert!(registry1.is_trusted(42).await);
+    }
+
+    #[tokio::test]
+    async fn test_revoke_nonexistent_does_not_panic() {
+        let registry = TrustedPeerRegistry::new();
+        // Should not panic
+        registry.revoke_trust(999).await;
+        assert_eq!(registry.trusted_count().await, 0);
+    }
+
+    // ========================================================================
+    // PeerVerificationError tests
+    // ========================================================================
+
+    #[test]
+    fn test_peer_verification_error_should_blacklist() {
+        use crate::error::PeerVerificationError;
+
+        // Should blacklist
+        assert!(PeerVerificationError::AttestationFailed("test".into()).should_blacklist());
+        assert!(PeerVerificationError::NonceVerificationFailed("test".into()).should_blacklist());
+        assert!(PeerVerificationError::InvalidQuoteFormat("test".into()).should_blacklist());
+
+        // Should NOT blacklist
+        assert!(!PeerVerificationError::ConnectionFailed("test".into()).should_blacklist());
+        assert!(!PeerVerificationError::Timeout("test".into()).should_blacklist());
+        assert!(!PeerVerificationError::HttpError { status: 500, message: "test".into() }.should_blacklist());
+        assert!(!PeerVerificationError::ParseError("test".into()).should_blacklist());
+        assert!(!PeerVerificationError::MeasurementNotTrusted("test".into()).should_blacklist());
+    }
+
+    // ========================================================================
+    // AttestationResult tests
+    // ========================================================================
+
+    #[test]
+    fn test_attestation_result_fields() {
+        let tdx_info = TdxInfo {
+            rtmr0: common::Bytes48::from([0u8; 48]),
+            rtmr1: common::Bytes48::from([1u8; 48]),
+            rtmr2: common::Bytes48::from([2u8; 48]),
+            rtmr3: common::Bytes48::from([3u8; 48]),
+            mr_td: common::Bytes48::from([4u8; 48]),
+            mr_seam: common::Bytes48::from([5u8; 48]),
+            mrsigner_seam: common::Bytes48::from([6u8; 48]),
+            tcb_svn: [0u8; 16],
+            td_attributes: [0u8; 8],
+            xfam: [0u8; 8],
+            vendor_id: [0u8; 16],
+            quote_version: 4,
+            mr_servicetd: None,
+            tee_tcb_svn2: None,
+        };
+
+        let result = AttestationResult {
+            tdx_info: tdx_info.clone(),
+            measurement_hash: "abc123".to_string(),
+        };
+
+        assert_eq!(result.measurement_hash, "abc123");
+        assert_eq!(result.tdx_info.quote_version, 4);
+    }
+
+    // ========================================================================
+    // Registry concurrent access tests
+    // ========================================================================
+
+    #[tokio::test]
+    async fn test_registry_concurrent_modifications() {
+        let registry = TrustedPeerRegistry::new();
+        
+        // Spawn multiple tasks that modify the registry concurrently
+        let mut handles = vec![];
+        for i in 0..10 {
+            let r = registry.clone();
+            handles.push(tokio::spawn(async move {
+                r.mark_trusted(i).await;
+            }));
+        }
+
+        // Wait for all tasks
+        for h in handles {
+            h.await.unwrap();
+        }
+
+        // All should be trusted
+        assert_eq!(registry.trusted_count().await, 10);
+    }
+
+    #[tokio::test]
+    async fn test_registry_concurrent_read_write() {
+        let registry = TrustedPeerRegistry::new();
+        registry.mark_trusted(1).await;
+
+        // Spawn writers concurrently
+        let mut write_handles = vec![];
+        for i in 2..10 {
+            let r = registry.clone();
+            write_handles.push(tokio::spawn(async move {
+                r.mark_trusted(i).await;
+            }));
+        }
+
+        // Spawn readers concurrently
+        let mut read_handles = vec![];
+        for _ in 0..10 {
+            let r = registry.clone();
+            read_handles.push(tokio::spawn(async move {
+                r.is_trusted(1).await
+            }));
+        }
+
+        // Wait for all write tasks
+        for h in write_handles {
+            h.await.unwrap();
+        }
+
+        // Wait for all read tasks - all should return true
+        for h in read_handles {
+            // Note: may or may not see node 1 depending on timing,
+            // but we're mainly testing that concurrent access doesn't panic
+            let _ = h.await.unwrap();
+        }
+
+        // Original node should still be trusted
+        assert!(registry.is_trusted(1).await);
     }
 }

@@ -67,7 +67,7 @@ impl LokiConfig {
             endpoint,
             labels: HashMap::new(),
             batch_size: crate::config::LOG_PUSH_BATCH_SIZE,
-            flush_interval: Duration::from_millis(crate::config::LOG_PUSH_INTERVAL_MS),
+            flush_interval: Duration::from_secs(crate::config::LOG_PUSH_INTERVAL_SECS),
         }
     }
 

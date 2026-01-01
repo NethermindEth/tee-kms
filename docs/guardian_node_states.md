@@ -148,11 +148,11 @@ Elected leader managing the cluster and replicating state.
 - Handle membership changes
 
 **Leader Responsibilities:**
-- Verify and admit new nodes via mutual attestation
-- Generate nonces for join requests (`POST /raft/nonce`)
-- Accept join requests with attestation verification (`POST /raft/join`)
+- Add newly-attested peers via `add_peer()` (called by `PeerAttestationManager`)
 - Promote learners to voters when caught up
 - Maintain cluster health
+
+**Note:** The leader does not verify attestations directly. The `PeerAttestationManager` handles all attestation verification and calls `add_peer()` when a new peer is attested.
 
 **Next States:**
 - `LEADER` - Continues as long as maintains contact with majority
@@ -246,16 +246,14 @@ stateDiagram-v2
 
 When a node joins an existing cluster:
 
-1. **BOOTSTRAPPING**: Node generates attestation, verifies measurements with registry, discovers peers
-2. Contact leader and request nonce
-3. Generate fresh attestation with nonce embedded in report_data
-4. Send join request with attestation to leader
-5. **Leader verifies**:
-   - TDX quote signature (DCAP verification)
-   - RTMR measurements extracted from quote
-   - Measurement hash matches registry whitelist
-   - Nonce properly bound to attestation (prevents replay attacks)
+1. **BOOTSTRAPPING**: Node starts, generates attestation, verifies own measurements with registry
+2. **Mutual attestation**: `PeerAttestationManager` discovers and attests other nodes
+3. **Trust established**: Both nodes add each other to `TrustedPeerRegistry`
+4. **Router allows RPC**: Once trusted, RAFT messages can flow
+5. **Leader adds peer**: Leader's `PeerAttestationManager` calls `add_peer()`
 6. **LEARNER**: Added to cluster as non-voting member, receives log replication
 7. **FOLLOWER**: Promoted to voting member once caught up
 
-If verification fails at any step → `INVALID` state
+**Key insight**: The RAFT layer doesn't verify attestations. The `Router` blocks all RPC to untrusted peers, so untrusted nodes simply appear as "unreachable" to OpenRaft.
+
+If attestation fails → peer is not added to `TrustedPeerRegistry` → Router blocks all RPC → node cannot join cluster

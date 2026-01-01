@@ -20,7 +20,6 @@ use crate::error::{Error, Result};
 use crate::quote::{parse_quote, Quote};
 use crate::types::{RtmrState, TdxAttestation, VerificationPolicy, VerificationResult};
 use chrono::Utc;
-use log::debug;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Verify a TDX attestation against a policy.
@@ -51,8 +50,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// - Integrate Intel DCAP quote verification libraries
 /// - Send the quote to a remote verification service (e.g., Intel Trust Authority)
 /// - Use a hardware-backed quote verification solution
-pub fn verify(attestation: &TdxAttestation, policy: &VerificationPolicy) -> Result<VerificationResult> {
-    debug!("Starting TDX attestation verification");
+pub fn verify(
+    attestation: &TdxAttestation,
+    policy: &VerificationPolicy,
+) -> Result<VerificationResult> {
+    tracing::debug!("Starting TDX attestation verification");
 
     // Step 1: Check attestation age
     let current_time = SystemTime::now()
@@ -73,32 +75,36 @@ pub fn verify(attestation: &TdxAttestation, policy: &VerificationPolicy) -> Resu
             )),
         });
     }
-    debug!("Attestation age check passed: {}s <= {}s", age_seconds, policy.max_age_seconds);
+    tracing::debug!(
+        age_seconds,
+        max_age = policy.max_age_seconds,
+        "Attestation age check passed"
+    );
 
     // Step 2: Parse quote
     let quote = parse_quote(&attestation.quote)?;
-    debug!("Quote parsed successfully: version {}", quote.version());
+    tracing::debug!(version = quote.version(), "Quote parsed successfully");
 
     // Step 3: Quote header already validated during parsing
-    debug!("Quote header validation passed");
+    tracing::debug!("Quote header validation passed");
 
     // Step 4: Verify report data binding
     verify_report_data_binding(&quote, &attestation.report_data)?;
-    debug!("Report data binding verification passed");
+    tracing::debug!("Report data binding verification passed");
 
     // Step 5: Verify RTMR consistency (quote vs attestation)
     verify_rtmr_consistency(&quote, &attestation.rtmr_state)?;
-    debug!("RTMR consistency check passed");
+    tracing::debug!("RTMR consistency check passed");
 
     // Step 6: Verify RTMR values against policy
     verify_rtmr_policy(&attestation.rtmr_state, policy)?;
-    debug!("RTMR policy verification passed");
+    tracing::debug!("RTMR policy verification passed");
 
     // Step 7: Verify TCB version
     verify_tcb_version(&quote, policy)?;
-    debug!("TCB version verification passed");
+    tracing::debug!("TCB version verification passed");
 
-    debug!("TDX attestation verification succeeded");
+    tracing::debug!("TDX attestation verification succeeded");
 
     Ok(VerificationResult {
         verified: true,
@@ -167,10 +173,16 @@ fn verify_rtmr_consistency(quote: &Quote, rtmr_state: &RtmrState) -> Result<()> 
 fn verify_rtmr_policy(rtmr_state: &RtmrState, policy: &VerificationPolicy) -> Result<()> {
     let trusted = &policy.trusted_rtmrs;
 
-    // Check each RTMR against its allowlist
-    for index in 0..4 {
-        let rtmr_value = rtmr_state.get(index).unwrap();
+    // Check each RTMR against its allowlist.
+    // We iterate directly over (index, value) pairs to avoid Option handling.
+    let rtmrs: [(u8, &[u8; 48]); 4] = [
+        (0, &rtmr_state.rtmr0),
+        (1, &rtmr_state.rtmr1),
+        (2, &rtmr_state.rtmr2),
+        (3, &rtmr_state.rtmr3),
+    ];
 
+    for (index, rtmr_value) in rtmrs {
         if !trusted.is_trusted(index, rtmr_value) {
             return Err(Error::UntrustedRtmr { register: index });
         }
@@ -245,8 +257,7 @@ mod tests {
 
         // Set report data in quote body (starts at offset 48 + 520)
         let report_data_offset = 48 + 520;
-        quote_bytes[report_data_offset..report_data_offset + 64]
-            .copy_from_slice(&report_data);
+        quote_bytes[report_data_offset..report_data_offset + 64].copy_from_slice(&report_data);
 
         let quote = parse_quote(&quote_bytes).unwrap();
 

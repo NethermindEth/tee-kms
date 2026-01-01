@@ -1,7 +1,50 @@
-//! Node Keypair Management
+//! Node identity keypair for gossip protocol authentication.
 //!
-//! Manages secp256k1 keypairs for signing gossip advertisements.
-//! Keypairs are generated on first boot and persisted to disk.
+//! # Security Model
+//!
+//! Each guardian node has a secp256k1 keypair used to sign peer gossip advertisements.
+//! This provides **identity continuity** across restarts - peers recognize returning nodes
+//! by their public key even if IP addresses change.
+//!
+//! ## Trust Hierarchy
+//!
+//! ```text
+//! TDX Hardware Root of Trust
+//!         │
+//!         ▼
+//! TDX Attestation (RTMRs prove code integrity)
+//!         │
+//!         ▼
+//! TrustedPeerRegistry (attested peers only)
+//!         │
+//!         ▼
+//! NodeKeypair (identity within trusted set)
+//! ```
+//!
+//! The keypair does NOT establish trust - TDX attestation does that. The keypair
+//! only provides identity persistence for already-trusted peers.
+//!
+//! ## Key Storage
+//!
+//! - Raw 32-byte secp256k1 secret key stored at configured path
+//! - File permissions set to 0600 (owner read/write only) on Unix
+//! - Parent directories created with default permissions if needed
+//! - Generated via `rand::thread_rng()` (OS entropy source)
+//!
+//! ## Threat Model
+//!
+//! | Threat | Mitigation |
+//! |--------|------------|
+//! | Key theft from disk | File permissions + TDX memory encryption |
+//! | Key prediction | CSPRNG from OS entropy |
+//! | Key reuse across VMs | Each VM generates unique key on first boot |
+//!
+//! ## Non-Goals
+//!
+//! This module does NOT handle:
+//! - Key rotation (would require protocol changes)
+//! - HSM/TPM integration (keys live in TDX-protected memory)
+//! - Key backup/recovery (intentionally ephemeral per-VM identity)
 
 use secp256k1::{Secp256k1, SecretKey};
 use sha2::{Digest, Sha256};
@@ -9,13 +52,31 @@ use std::fs;
 use std::path::Path;
 use tracing::info;
 
-/// Node keypair for signing gossip messages
+/// Node identity keypair for gossip protocol authentication.
+///
+/// The private key is stored in memory and persisted to disk. In a TDX environment,
+/// memory is encrypted by the CPU, providing protection against physical attacks
+/// and hypervisor snooping.
+///
+/// # Fields
+///
+/// - `private_key`: secp256k1 secret key (32 bytes). Public key derived on demand.
 pub struct NodeKeypair {
     pub private_key: SecretKey,
 }
 
 impl NodeKeypair {
-    /// Load keypair from disk, or generate new one if it doesn't exist
+    /// Load existing keypair from disk, or generate and persist a new one.
+    ///
+    /// # Behavior
+    ///
+    /// - **File exists**: Load and validate (must be exactly 32 bytes, valid scalar)
+    /// - **File missing**: Generate new keypair, create parent dirs, write with 0600 perms
+    ///
+    /// # Errors
+    ///
+    /// - File exists but wrong size or invalid secp256k1 scalar
+    /// - Filesystem errors (permissions, disk full, etc.)
     pub fn load_or_generate<P: AsRef<Path>>(path: P) -> Result<Self, anyhow::Error> {
         let path = path.as_ref();
 
@@ -57,10 +118,28 @@ impl NodeKeypair {
         }
     }
 
-    /// Compute own measurement hash for advertisements
+    /// Compute this node's measurement hash from live TDX attestation.
     ///
-    /// Generates a TDX attestation and hashes all RTMRs to create
-    /// a unique identifier for this node's software configuration.
+    /// Generates a fresh TDX attestation quote and hashes all four RTMRs
+    /// (RTMR0-3) to create a unique identifier for this node's software stack.
+    /// This hash is used in gossip advertisements so peers can verify we're
+    /// running trusted code before accepting our advertisements.
+    ///
+    /// # RTMR Contents (Intel TDX)
+    ///
+    /// - **RTMR0**: TDX module + SEAM loader measurements
+    /// - **RTMR1**: TDVF (firmware) measurements  
+    /// - **RTMR2**: OS kernel + initrd measurements
+    /// - **RTMR3**: Application-layer measurements (guardian binary)
+    ///
+    /// # Returns
+    ///
+    /// Hex-encoded SHA256 hash of concatenated RTMRs (64 hex chars).
+    ///
+    /// # Errors
+    ///
+    /// Returns error if TDX attestation generation fails (not running in TDX,
+    /// or TSM/configfs not available).
     pub fn compute_measurement_hash() -> Result<String, anyhow::Error> {
         // Generate attestation to get RTMRs
         let attestation = attestation::TdxAttestation::generate(&[0u8; 64])?;

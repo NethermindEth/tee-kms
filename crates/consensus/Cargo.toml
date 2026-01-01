@@ -54,3 +54,6 @@ common = { path = "../common" }
 
 [dev-dependencies]
 tempfile = "3.8"
+tower = { version = "0.4", features = ["util"] }
+http-body-util = "0.1"
+hyper = "1.0"
