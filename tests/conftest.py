@@ -14,6 +14,18 @@ from guardian_cli.utils import load_config
 from guardian_cli.utils.vm_monitor import VMMonitor, VMState, VMStatus
 
 
+def pytest_addoption(parser):
+    """Add custom pytest command-line options"""
+    parser.addoption("--num-clusters", default="1", help="Number of clusters per worker")
+
+
+def pytest_configure(config):
+    """Configure pytest with custom markers"""
+    config.addinivalue_line("markers", "integration: Integration tests")
+    config.addinivalue_line("markers", "bootstrap: Bootstrap tests")
+    config.addinivalue_line("markers", "chaos: Chaos tests")
+
+
 @pytest.fixture(scope="session")
 def guardian_config():
     """Guardian configuration from ~/.guardian/config.yaml"""
@@ -36,13 +48,16 @@ def worker_index(worker_id):
     return int(worker_id[2:])
 
 
-def pytest_addoption(parser):
-    """Add custom pytest command-line options"""
-    parser.addoption("--num-clusters", default="1", help="Number of clusters per worker")
+@pytest.fixture(scope="session")
+def cluster_ips(worker_index):
+    """
+    Each worker gets 10 IP addresses allocated for testing.
+    Tests can use any subset of these IPs for their VMs.
 
-
-def pytest_configure(config):
-    """Configure pytest with custom markers"""
-    config.addinivalue_line("markers", "integration: Integration tests")
-    config.addinivalue_line("markers", "bootstrap: Bootstrap tests")
-    config.addinivalue_line("markers", "chaos: Chaos tests")
+    IP Allocation:
+        Worker 0: 192.168.122.20-29
+        Worker 1: 192.168.122.30-39
+        Worker 2: 192.168.122.40-49
+    """
+    base_octet = 20 + (worker_index * 10)
+    return [f"192.168.122.{base_octet + i}" for i in range(10)]

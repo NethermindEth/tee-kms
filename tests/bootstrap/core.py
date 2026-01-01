@@ -3,7 +3,7 @@
 import pytest
 import requests
 
-from .utils import launch_vms, create_monitor, wait_for_ready, kill_vms, set_log_context
+from tests.utils import launch_vms, create_monitor, wait_for_ready, kill_vms, set_log_context
 from guardian_cli.utils.vm_monitor import VMStatus
 
 
