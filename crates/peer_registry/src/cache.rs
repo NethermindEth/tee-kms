@@ -23,6 +23,7 @@ pub type PlatformId = Bytes32;
 /// mr_td - unique identifier for each TD instance.
 pub type NodeKey = Bytes48;
 
+/// Compute the measurement ID from RTMRs.
 pub fn compute_measurement_id(
     rtmr0: &Bytes48,
     rtmr1: &Bytes48,
@@ -37,7 +38,12 @@ pub fn compute_measurement_id(
     Bytes32::from_slice(&hasher.finalize())
 }
 
-pub fn compute_platform_id(mr_seam: &Bytes48, tcb_svn: &[u8; 16], vendor_id: &[u8; 16]) -> PlatformId {
+/// Compute the platform ID from mr_seam, tcb_svn, and vendor_id.
+pub fn compute_platform_id(
+    mr_seam: &Bytes48,
+    tcb_svn: &[u8; 16],
+    vendor_id: &[u8; 16],
+) -> PlatformId {
     let mut hasher = Sha256::new();
     hasher.update(mr_seam.as_bytes());
     hasher.update(tcb_svn);
@@ -48,23 +54,38 @@ pub fn compute_platform_id(mr_seam: &Bytes48, tcb_svn: &[u8; 16], vendor_id: &[u
 /// Full TDX quote fields for observability.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TdxInfo {
+    /// RTMR0
     pub rtmr0: Bytes48,
+    /// RTMR1
     pub rtmr1: Bytes48,
+    /// RTMR2
     pub rtmr2: Bytes48,
+    /// RTMR3
     pub rtmr3: Bytes48,
+    /// MR_TD - unique per TD instance
     pub mr_td: Bytes48,
+    /// MR_SEAM
     pub mr_seam: Bytes48,
+    /// MRSIGNER_SEAM
     pub mrsigner_seam: Bytes48,
+    /// TCB SVN
     pub tcb_svn: [u8; 16],
+    /// TD attributes
     pub td_attributes: [u8; 8],
+    /// XFAM
     pub xfam: [u8; 8],
+    /// Vendor ID
     pub vendor_id: [u8; 16],
+    /// Quote version
     pub quote_version: u16,
+    /// MR_SERVICETD (TDX 1.5+)
     pub mr_servicetd: Option<Bytes48>,
+    /// TEE TCB SVN2 (TDX 1.5+)
     pub tee_tcb_svn2: Option<[u8; 16]>,
 }
 
 impl TdxInfo {
+    /// Create TdxInfo from attestation types.
     pub fn from_attestation(
         rtmr_state: &attestation::RtmrState,
         quote: &attestation::quote::Quote,
@@ -143,10 +164,12 @@ impl TdxInfo {
         }
     }
 
+    /// Compute measurement ID for this TDX info.
     pub fn measurement_id(&self) -> MeasurementId {
         compute_measurement_id(&self.rtmr0, &self.rtmr1, &self.rtmr2, &self.rtmr3)
     }
 
+    /// Compute platform ID for this TDX info.
     pub fn platform_id(&self) -> PlatformId {
         compute_platform_id(&self.mr_seam, &self.tcb_svn, &self.vendor_id)
     }
@@ -157,33 +180,52 @@ impl TdxInfo {
     }
 }
 
+/// How a peer was discovered.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum DiscoverySource {
+    /// From the measurement registry
     MeasurementRegistry,
+    /// From peer gossip
     GossipAdvertisement,
+    /// From direct connection
     DirectConnection,
 }
 
+/// Metadata about a peer for observability.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PeerMetadata {
+    /// Unique identifier (mr_td)
     pub node_key: NodeKey,
+    /// Software measurement hash
     pub measurement_id: MeasurementId,
+    /// Platform/CPU hash
     pub platform_id: PlatformId,
+    /// Peer IP address
     pub ip_address: IpAddr,
+    /// RAFT port
     pub raft_port: u16,
+    /// API port
     pub api_port: u16,
+    /// Full TDX attestation info
     pub tdx_info: TdxInfo,
+    /// First seen timestamp (Unix seconds)
     pub first_seen: u64,
+    /// Last seen timestamp (Unix seconds)
     pub last_seen: u64,
+    /// Last attestation timestamp (Unix seconds)
     pub last_attestation: Option<u64>,
+    /// How this peer was discovered
     pub discovery_source: DiscoverySource,
     /// Mirrors TrustedPeerRegistry for API convenience.
     pub is_trusted: bool,
+    /// When the peer was revoked (Unix seconds)
     pub revoked_at: Option<u64>,
+    /// Reason for revocation
     pub revocation_reason: Option<String>,
 }
 
 impl PeerMetadata {
+    /// Create peer metadata from attestation data.
     pub fn from_attestation(
         ip_address: IpAddr,
         raft_port: u16,
@@ -214,7 +256,9 @@ impl PeerMetadata {
 /// Result of `record_peer`.
 #[derive(Debug, Clone)]
 pub enum RecordResult {
+    /// New peer was added
     Added,
+    /// Existing peer was updated
     Updated,
 }
 
@@ -236,6 +280,7 @@ pub struct PeerMetadataCache {
 }
 
 impl PeerMetadataCache {
+    /// Create a new peer metadata cache.
     pub fn new(persistence_path: PathBuf) -> Self {
         Self {
             peers: Arc::new(RwLock::new(HashMap::new())),
@@ -317,10 +362,12 @@ impl PeerMetadataCache {
         Ok(())
     }
 
+    /// Get peer by node key.
     pub async fn get(&self, key: &NodeKey) -> Option<PeerMetadata> {
         self.peers.read().await.get(key).cloned()
     }
 
+    /// Get peer by IP address.
     pub async fn get_by_ip(&self, ip: &IpAddr) -> Option<PeerMetadata> {
         self.peers
             .read()
@@ -342,10 +389,12 @@ impl PeerMetadataCache {
             .collect()
     }
 
+    /// Get all peers.
     pub async fn get_all(&self) -> Vec<PeerMetadata> {
         self.peers.read().await.values().cloned().collect()
     }
 
+    /// Get all trusted peers.
     pub async fn get_trusted(&self) -> Vec<PeerMetadata> {
         self.peers
             .read()
@@ -356,6 +405,7 @@ impl PeerMetadataCache {
             .collect()
     }
 
+    /// Get all revoked peers.
     pub async fn get_revoked(&self) -> Vec<PeerMetadata> {
         self.peers
             .read()
@@ -366,10 +416,12 @@ impl PeerMetadataCache {
             .collect()
     }
 
+    /// Get the total number of peers.
     pub async fn count(&self) -> usize {
         self.peers.read().await.len()
     }
 
+    /// Get the number of trusted peers.
     pub async fn trusted_count(&self) -> usize {
         self.peers
             .read()
@@ -379,6 +431,7 @@ impl PeerMetadataCache {
             .count()
     }
 
+    /// Get cache statistics.
     pub async fn stats(&self) -> CacheStats {
         let peers = self.peers.read().await;
 
@@ -402,6 +455,7 @@ impl PeerMetadataCache {
         stats
     }
 
+    /// Record a peer (add or update).
     pub async fn record_peer(&self, metadata: PeerMetadata) -> RecordResult {
         let mut peers = self.peers.write().await;
         let key = metadata.node_key;
@@ -426,6 +480,7 @@ impl PeerMetadataCache {
         RecordResult::Added
     }
 
+    /// Update trust status for a peer.
     pub async fn update_trust_status(&self, key: &NodeKey, trusted: bool) {
         let mut peers = self.peers.write().await;
         if let Some(peer) = peers.get_mut(key) {
@@ -439,6 +494,7 @@ impl PeerMetadataCache {
         }
     }
 
+    /// Revoke a peer with a reason.
     pub async fn revoke_peer(&self, key: &NodeKey, reason: &str) {
         let mut peers = self.peers.write().await;
         if let Some(peer) = peers.get_mut(key) {
@@ -455,6 +511,7 @@ impl PeerMetadataCache {
         }
     }
 
+    /// Touch a peer to update last_seen.
     pub async fn touch(&self, key: &NodeKey) {
         let mut peers = self.peers.write().await;
         if let Some(peer) = peers.get_mut(key) {
@@ -462,6 +519,7 @@ impl PeerMetadataCache {
         }
     }
 
+    /// Remove a peer from the cache.
     pub async fn remove(&self, key: &NodeKey) {
         let mut peers = self.peers.write().await;
         if let Some(peer) = peers.remove(key) {
@@ -473,18 +531,26 @@ impl PeerMetadataCache {
         }
     }
 
+    /// Get all node keys.
     pub async fn get_all_node_keys(&self) -> Vec<NodeKey> {
         self.peers.read().await.keys().copied().collect()
     }
 }
 
+/// Statistics about the peer cache.
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct CacheStats {
+    /// Total number of peers
     pub total: usize,
+    /// Number of trusted peers
     pub trusted: usize,
+    /// Number of revoked peers
     pub revoked: usize,
+    /// Peers from registry
     pub from_registry: usize,
+    /// Peers from gossip
     pub from_gossip: usize,
+    /// Peers from direct connection
     pub from_direct: usize,
 }
 
@@ -616,7 +682,9 @@ mod tests {
         assert!(retrieved.is_some());
         assert_eq!(retrieved.unwrap().node_key, peer.node_key);
 
-        let not_found = cache.get_by_ip(&IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))).await;
+        let not_found = cache
+            .get_by_ip(&IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)))
+            .await;
         assert!(not_found.is_none());
     }
 
@@ -648,12 +716,17 @@ mod tests {
         cache.update_trust_status(&key, true).await;
         assert_eq!(cache.get_trusted().await.len(), 1);
 
-        cache.revoke_peer(&key, "Measurement revoked in registry").await;
+        cache
+            .revoke_peer(&key, "Measurement revoked in registry")
+            .await;
 
         let revoked = cache.get(&key).await.unwrap();
         assert!(!revoked.is_trusted);
         assert!(revoked.revoked_at.is_some());
-        assert_eq!(revoked.revocation_reason.as_deref(), Some("Measurement revoked in registry"));
+        assert_eq!(
+            revoked.revocation_reason.as_deref(),
+            Some("Measurement revoked in registry")
+        );
 
         assert_eq!(cache.get_trusted().await.len(), 0);
         assert_eq!(cache.get_revoked().await.len(), 1);
@@ -696,7 +769,7 @@ mod tests {
         let cache = PeerMetadataCache::new(PathBuf::from("/tmp/test_cache.bin"));
 
         let peer1 = mock_peer(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 100)), [1u8; 48]);
-        
+
         let mut tdx2 = mock_tdx_info();
         tdx2.mr_td = Bytes48::from([2u8; 48]);
         let peer2 = PeerMetadata::from_attestation(

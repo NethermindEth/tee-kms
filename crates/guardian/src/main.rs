@@ -1,9 +1,8 @@
 //! Guardian TEE-KMS service entrypoint.
 
 use anyhow::Result;
-use std::path::PathBuf;
 use std::sync::Arc;
-use tracing::{error, info, warn};
+use tracing::info;
 
 fn parse_hex_ip(hex_str: &str) -> Result<String> {
     if hex_str.len() != 8 {
@@ -60,12 +59,6 @@ fn get_node_ip() -> Result<String> {
     Ok(ip)
 }
 
-fn ip_to_node_id(ip: &std::net::Ipv4Addr) -> u64 {
-    ip.octets()
-        .into_iter()
-        .fold(0, |acc, octet| acc << 8 | octet as u64)
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
     let public_ip = get_node_ip()?;
@@ -83,7 +76,8 @@ async fn main() -> Result<()> {
 
     info!("Public IP identity: {}", public_ip);
 
-    let node_id = ip_to_node_id(&public_ip_addr);
+    // Use bootstrap crate types
+    let node_id = bootstrap::ip_to_node_id(&public_ip_addr);
 
     let keypair = consensus::NodeKeypair::load_or_generate(common::config::NODE_KEYPAIR_PATH)?;
     let measurement_hash = if attestation::Platform::is_available() {
@@ -94,21 +88,13 @@ async fn main() -> Result<()> {
     };
     info!("Node keypair loaded, measurement hash: {}", &measurement_hash[..16]);
 
-    let trusted_peers = Arc::new(consensus::TrustedPeerRegistry::new());
-    let gossip_cache = Arc::new(consensus::GossipedPeerCache::new());
-    let ip_blacklist = Arc::new(consensus::IPBlacklist::new(
+    // Initialize the global TrustedPeerRegistry singleton ONCE at startup
+    // All components access it via TrustedPeerRegistry::get()
+    bootstrap::TrustedPeerRegistry::init();
+    let gossip_cache = Arc::new(bootstrap::GossipedPeerCache::new());
+    let ip_blacklist = Arc::new(bootstrap::IPBlacklist::new(
         std::time::Duration::from_secs(common::config::IP_BLACKLIST_DURATION_SECS)
     ));
-
-    let peer_cache = Arc::new(consensus::PeerMetadataCache::new(
-        PathBuf::from(common::config::PEER_CACHE_PATH)
-    ));
-
-    match peer_cache.load_from_disk().await {
-        Ok(true) => info!("Loaded peer cache from disk"),
-        Ok(false) => info!("No existing peer cache found, starting fresh"),
-        Err(e) => warn!("Failed to load peer cache from disk: {}", e),
-    }
 
     let bind_addr = common::config::ATTESTATION_SERVICE_BIND_ADDR;
     let api_port = common::config::ATTESTATION_SERVICE_PORT;
@@ -116,16 +102,7 @@ async fn main() -> Result<()> {
     
     info!("Starting API servers (bootstrapping mode)...");
     let api_state = guardian::ApiState::new();
-    let raft_api_state = if common::config::GOSSIP_ENABLED {
-        consensus::raft_api_server::RaftApiState::with_full_support(
-            gossip_cache.clone(),
-            ip_blacklist.clone(),
-            peer_cache.clone(),
-            trusted_peers.clone(),
-        )
-    } else {
-        consensus::raft_api_server::RaftApiState::new()
-    };
+    let raft_api_state = consensus::raft_api_server::RaftApiState::new();
 
     tokio::spawn({
         let state = api_state.clone();
@@ -151,8 +128,8 @@ async fn main() -> Result<()> {
     let registry_url = common::config::MEASUREMENT_REGISTRY_URL;
     let namespace = "guardian";
 
-    let registry_client =
-        consensus::attestation_hook::MeasurementRegistryClient::new(registry_url.to_string());
+    // Use bootstrap crate's MeasurementRegistryClient
+    let registry_client = bootstrap::MeasurementRegistryClient::new(registry_url.to_string());
 
     info!("Validating cluster configuration...");
     let bootstrap_nodes = registry_client.get_nodes(namespace).await?;
@@ -168,20 +145,16 @@ async fn main() -> Result<()> {
 
     info!("Starting peer attestation manager...");
     let peer_manager = if common::config::GOSSIP_ENABLED {
-        consensus::PeerAttestationManager::with_full_support(
+        bootstrap::PeerAttestationManager::with_gossip(
             node_id,
-            trusted_peers.clone(),
             registry_url.to_string(),
             namespace.to_string(),
             gossip_cache.clone(),
             ip_blacklist.clone(),
-            peer_cache.clone(),
-            raft_api_state.raft_node.clone(),
         )
     } else {
-        consensus::PeerAttestationManager::new(
+        bootstrap::PeerAttestationManager::new(
             node_id,
-            trusted_peers.clone(),
             registry_url.to_string(),
             namespace.to_string(),
         )
@@ -196,20 +169,19 @@ async fn main() -> Result<()> {
         let raft_address = format!("{}:{}", public_ip, raft_port).parse()?;
         let api_address = format!("{}:{}", public_ip, api_port).parse()?;
 
-        let gossip_config = consensus::GossipConfig {
+        let gossip_config = bootstrap::GossipConfig {
             enabled: true,
             pull_interval_secs: common::config::GOSSIP_PULL_INTERVAL_SECS,
             max_peers_per_message: common::config::GOSSIP_MAX_PEERS_PER_MESSAGE,
             max_advertisement_age_hours: common::config::GOSSIP_MAX_ADVERTISEMENT_AGE_HOURS,
         };
 
-        let gossip_manager = consensus::PeerGossipManager::new(
+        let gossip_manager = bootstrap::PeerGossipManager::new(
             node_id,
             raft_address,
             api_address,
             &keypair.private_key,
             measurement_hash,
-            trusted_peers.clone(),
             gossip_cache.clone(),
             gossip_config,
         );
@@ -224,38 +196,9 @@ async fn main() -> Result<()> {
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(std::time::Duration::from_secs(3600)).await; // Every hour
-                blacklist_cleanup.cleanup_expired().await;
+                blacklist_cleanup.cleanup_expired();
             }
         });
-    }
-
-    {
-        let cache_persist = peer_cache.clone();
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(
-                    common::config::PEER_CACHE_PERSIST_INTERVAL_SECS
-                )).await;
-                if let Err(e) = cache_persist.persist_to_disk().await {
-                    warn!("Failed to persist peer cache: {}", e);
-                }
-            }
-        });
-    }
-
-    {
-        let obs_state = guardian::ObservabilityState::new(peer_cache.clone());
-        let obs_port = common::config::OBSERVABILITY_API_PORT;
-        tokio::spawn(async move {
-            if let Err(e) = guardian::start_observability_api(
-                obs_state,
-                common::config::ATTESTATION_SERVICE_BIND_ADDR,
-                obs_port,
-            ).await {
-                error!("Observability API server failed: {}", e);
-            }
-        });
-        info!("Observability API starting on port {}", obs_port);
     }
 
     let raft_address = format!("{}:{}", public_ip, raft_port).parse()?;
@@ -269,31 +212,17 @@ async fn main() -> Result<()> {
         measurement_namespace: namespace.to_string(),
     };
 
-    let raft_node =
-        Arc::new(consensus::RaftNode::new(cluster_config, trusted_peers.clone()).await?);
+    // Create RAFT node - uses global TrustedPeerRegistry singleton
+    let raft_node = Arc::new(
+        consensus::RaftNode::new(cluster_config).await?
+    );
 
     info!("Injecting RAFT node into API servers");
     api_state.set_raft_node(raft_node.clone()).await;
     raft_api_state.set_raft_node(raft_node.clone()).await;
 
-    info!("Starting RAFT coordinator...");
-    
-    let coordinator = consensus::RaftCoordinator::new(
-        node_id,
-        trusted_peers.clone(),
-        raft_node.clone(),
-        registry_url.to_string(),
-        namespace.to_string(),
-    );
-
-    tokio::spawn(async move {
-        if let Err(e) = coordinator.run().await {
-            error!("RAFT coordinator failed: {}", e);
-            std::process::exit(1);
-        }
-    });
-
     info!("Guardian initialization complete - background workers running");
+    info!("Waiting for peer attestation and cluster formation...");
 
     // Keep main thread alive forever
     loop {

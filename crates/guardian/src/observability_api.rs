@@ -8,7 +8,7 @@ use axum::{
     Json, Router,
 };
 use common::Bytes48;
-use consensus::{CacheStats, PeerMetadata, PeerMetadataCache};
+use peer_registry::{CacheStats, PeerMetadata, PeerMetadataCache, TdxInfo};
 use serde::Serialize;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -84,8 +84,8 @@ impl From<&PeerMetadata> for PeerDto {
     }
 }
 
-impl From<&consensus::TdxInfo> for TdxInfoDto {
-    fn from(info: &consensus::TdxInfo) -> Self {
+impl From<&TdxInfo> for TdxInfoDto {
+    fn from(info: &TdxInfo) -> Self {
         Self {
             rtmr0: info.rtmr0.to_hex(),
             rtmr1: info.rtmr1.to_hex(),
@@ -287,7 +287,7 @@ impl IntoResponse for ObservabilityError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use consensus::{DiscoverySource, PeerMetadataCache, TdxInfo};
+    use peer_registry::DiscoverySource;
     use std::net::{IpAddr, Ipv4Addr};
     use std::path::PathBuf;
 
@@ -315,7 +315,7 @@ mod tests {
         let cache = Arc::new(PeerMetadataCache::new(PathBuf::from("/tmp/test.bin")));
         let tdx_info = mock_tdx_info();
 
-        let peer = consensus::PeerMetadata::from_attestation(
+        let peer = PeerMetadata::from_attestation(
             IpAddr::V4(Ipv4Addr::new(192, 168, 1, 100)),
             8444,
             8443,

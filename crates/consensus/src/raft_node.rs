@@ -4,8 +4,7 @@
 //!
 //! The RAFT layer is intentionally **attestation-agnostic**. It relies on:
 //!
-//! 1. [`TrustedPeerRegistry`](crate::trusted_peers::TrustedPeerRegistry) - populated by
-//!    [`PeerAttestationManager`](crate::peer_manager::PeerAttestationManager)
+//! 1. [`GuardianTrustedPeerSet`] trait - implemented by the bootstrap crate
 //! 2. [`Router`](crate::network::Router) - blocks RPC to untrusted peers
 //!
 //! This separation means:
@@ -17,7 +16,7 @@
 //!
 //! ```text
 //! ┌─────────────────────────────────────────────────────────────────┐
-//! │                    PeerAttestationManager                        │
+//! │              Bootstrap Crate (PeerAttestationManager)           │
 //! │  - Discovers peers via measurement registry + gossip            │
 //! │  - Performs TDX attestation verification                        │
 //! │  - Populates TrustedPeerRegistry on success                     │
@@ -25,15 +24,15 @@
 //!                               │
 //!                               ▼
 //! ┌─────────────────────────────────────────────────────────────────┐
-//! │                    TrustedPeerRegistry                           │
+//! │              TrustedPeerRegistry (GuardianTrustedPeerSet)        │
 //! │  - Set of attested node IDs                                     │
-//! │  - Shared by Router and PeerAttestationManager                  │
+//! │  - Shared by Router and bootstrap crate                         │
 //! └─────────────────────────────────────────────────────────────────┘
 //!                               │
 //!                               ▼
 //! ┌─────────────────────────────────────────────────────────────────┐
 //! │                         Router                                   │
-//! │  - Checks TrustedPeerRegistry before each RPC                   │
+//! │  - Calls is_trusted() before each RPC                           │
 //! │  - Returns Unreachable for untrusted peers                      │
 //! │  - OpenRaft handles unreachable peers automatically             │
 //! └─────────────────────────────────────────────────────────────────┘
@@ -49,7 +48,6 @@
 
 use crate::error::{ConsensusError, ConsensusResult};
 use crate::network::Router;
-use crate::trusted_peers::TrustedPeerRegistry;
 use crate::types::{ClusterConfig, NodeId, Raft};
 use openraft::Config;
 use std::collections::BTreeMap;
@@ -99,17 +97,21 @@ pub struct RaftNode {
 impl RaftNode {
     /// Create a new RAFT node (not yet part of any cluster).
     ///
-    /// The `trusted_peers` registry is shared with `PeerAttestationManager` which
-    /// populates it as peers are attested. The Router will block RPC to any peer
-    /// not in this registry.
-    pub async fn new(
-        config: ClusterConfig,
-        trusted_peers: Arc<TrustedPeerRegistry>,
-    ) -> ConsensusResult<Self> {
+    /// Uses the global `TrustedPeerRegistry` singleton for trust-gated networking.
+    /// The Router will block RPC to any peer not in the registry.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `TrustedPeerRegistry::init()` was not called first.
+    ///
+    /// # Arguments
+    ///
+    /// * `config` - Static cluster configuration (addresses, registry URL, etc.)
+    pub async fn new(config: ClusterConfig) -> ConsensusResult<Self> {
         info!("Initializing RAFT node {}", config.node_id);
 
         let storage = crate::storage::new_store();
-        let router = Router::new(trusted_peers);
+        let router = Router::new();
 
         let raft_config = Arc::new(
             Config {
@@ -346,59 +348,5 @@ impl RaftNode {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn test_config(node_id: NodeId) -> ClusterConfig {
-        ClusterConfig {
-            node_id,
-            raft_address: format!("127.0.0.1:{}", 8444 + node_id).parse().unwrap(),
-            api_address: format!("127.0.0.1:{}", 8443 + node_id).parse().unwrap(),
-            measurement_registry_url: "http://localhost:9000".to_string(),
-            measurement_namespace: "test".to_string(),
-        }
-    }
-
-    #[tokio::test]
-    async fn test_node_creation() {
-        let config = test_config(1);
-        let trusted_peers = Arc::new(TrustedPeerRegistry::new());
-        let node = RaftNode::new(config, trusted_peers).await;
-
-        // Node creation should succeed
-        assert!(node.is_ok());
-        let node = node.unwrap();
-        assert_eq!(node.node_id(), 1);
-    }
-
-    #[tokio::test]
-    async fn test_node_id() {
-        let config = test_config(42);
-        let trusted_peers = Arc::new(TrustedPeerRegistry::new());
-        if let Ok(node) = RaftNode::new(config, trusted_peers).await {
-            assert_eq!(node.node_id(), 42);
-        }
-    }
-
-    #[tokio::test]
-    async fn test_is_leader_before_initialization() {
-        let config = test_config(1);
-        let trusted_peers = Arc::new(TrustedPeerRegistry::new());
-        if let Ok(node) = RaftNode::new(config, trusted_peers).await {
-            // Before initialization, node is not leader
-            assert!(!node.is_leader().await);
-        }
-    }
-
-    #[tokio::test]
-    async fn test_get_node_state_before_initialization() {
-        let config = test_config(1);
-        let trusted_peers = Arc::new(TrustedPeerRegistry::new());
-        if let Ok(node) = RaftNode::new(config, trusted_peers).await {
-            let state = node.get_node_state().await.unwrap();
-            // Before initialization, should be bootstrapping
-            assert_eq!(state.status, "BOOTSTRAPPING");
-        }
-    }
-}
+// Note: RaftNode tests require the global TrustedPeerRegistry singleton to be
+// initialized. These tests are in integration tests (tests/test_consensus.rs).

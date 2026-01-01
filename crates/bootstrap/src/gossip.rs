@@ -4,10 +4,10 @@
 //! Nodes can advertise themselves and exchange peer lists, enabling
 //! dynamic cluster growth without manual registry updates.
 
-use crate::attestation_hook::BootstrapNode;
 use crate::trusted_peers::TrustedPeerRegistry;
-use crate::types::NodeId;
+use peer_registry::types::{node_id_to_ip, BootstrapNode, NodeId};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -19,7 +19,7 @@ use tracing::{debug, error, info, warn};
 // Peer Advertisement Types
 // ============================================================================
 
-/// Peer advertisement for gossip protocol
+/// Peer advertisement for gossip protocol.
 ///
 /// Nodes create and sign advertisements to prove they control the claimed identity.
 /// Other nodes verify the signature before adding the peer to their cache.
@@ -49,7 +49,7 @@ pub struct PeerAdvertisement {
 }
 
 impl PeerAdvertisement {
-    /// Create and sign a peer advertisement
+    /// Create and sign a peer advertisement.
     pub fn create(
         node_id: NodeId,
         raft_address: SocketAddr,
@@ -74,7 +74,6 @@ impl PeerAdvertisement {
         message_bytes.extend_from_slice(&timestamp.to_le_bytes());
 
         // Hash and sign
-        use sha2::{Digest, Sha256};
         let message_hash = Sha256::digest(&message_bytes);
         let message = secp256k1::Message::from_digest_slice(&message_hash)?;
 
@@ -91,7 +90,7 @@ impl PeerAdvertisement {
         })
     }
 
-    /// Verify advertisement signature
+    /// Verify advertisement signature.
     pub fn verify_signature(&self) -> Result<bool, secp256k1::Error> {
         let secp = secp256k1::Secp256k1::new();
 
@@ -104,7 +103,6 @@ impl PeerAdvertisement {
         message_bytes.extend_from_slice(&self.timestamp.to_le_bytes());
 
         // Hash
-        use sha2::{Digest, Sha256};
         let message_hash = Sha256::digest(&message_bytes);
         let message = secp256k1::Message::from_digest_slice(&message_hash)?;
 
@@ -116,16 +114,19 @@ impl PeerAdvertisement {
     }
 }
 
-/// Response to peer list request
+/// Response to peer list request.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerListResponse {
+    /// List of peer advertisements
     pub peers: Vec<PeerAdvertisement>,
 }
 
-/// Response to advertisement submission
+/// Response to advertisement submission.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdvertiseResponse {
+    /// Whether the advertisement was accepted
     pub accepted: bool,
+    /// Reason if not accepted
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
@@ -134,7 +135,7 @@ pub struct AdvertiseResponse {
 // Gossiped Peer Cache
 // ============================================================================
 
-/// Cache for peer advertisements received via gossip
+/// Cache for peer advertisements received via gossip.
 ///
 /// Maintains a map of node_id -> (advertisement, received_at) for all peers
 /// discovered through gossip. This is merged with registry peers during
@@ -146,24 +147,23 @@ pub struct GossipedPeerCache {
 }
 
 impl GossipedPeerCache {
-    /// Create new empty cache
+    /// Create new empty cache.
     pub fn new() -> Self {
         Self {
             peers: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
-    /// Add or update peer advertisement
+    /// Add or update peer advertisement.
     ///
     /// Only updates if the new advertisement is newer than existing one.
     pub async fn add(&self, ad: PeerAdvertisement) {
-        let node_id = ad.node_id; // Capture before move
+        let node_id = ad.node_id;
         let mut peers = self.peers.write().await;
 
         // Check if this is newer than existing advertisement
         if let Some((existing, _)) = peers.get(&node_id) {
             if existing.timestamp >= ad.timestamp {
-                // Existing is newer or same, ignore
                 debug!(
                     node_id = node_id,
                     "Ignoring older/duplicate advertisement"
@@ -174,12 +174,9 @@ impl GossipedPeerCache {
 
         peers.insert(node_id, (ad, Instant::now()));
         debug!(node_id = node_id, "Added peer to gossip cache");
-
-        // Update metrics
-        crate::metrics::GOSSIP_PEERS_CACHED.set(peers.len() as i64);
     }
 
-    /// Get all cached peers as BootstrapNode format (for PeerAttestationManager)
+    /// Get all cached peers as `BootstrapNode` format (for `PeerAttestationManager`).
     pub async fn get_all(&self) -> Vec<BootstrapNode> {
         let peers = self.peers.read().await;
         peers
@@ -204,28 +201,25 @@ impl GossipedPeerCache {
             .collect()
     }
 
-    /// Get specific peer advertisement
+    /// Get specific peer advertisement.
     pub async fn get(&self, node_id: NodeId) -> Option<PeerAdvertisement> {
         let peers = self.peers.read().await;
         peers.get(&node_id).map(|(ad, _)| ad.clone())
     }
 
-    /// Get all advertisements (for API endpoint)
+    /// Get all advertisements (for API endpoint).
     pub async fn get_all_advertisements(&self) -> Vec<PeerAdvertisement> {
         let peers = self.peers.read().await;
         peers.values().map(|(ad, _)| ad.clone()).collect()
     }
 
-    /// Remove peer from cache
+    /// Remove peer from cache.
     pub async fn remove(&self, node_id: NodeId) {
         let mut peers = self.peers.write().await;
         peers.remove(&node_id);
-
-        // Update metrics
-        crate::metrics::GOSSIP_PEERS_CACHED.set(peers.len() as i64);
     }
 
-    /// Count of cached peers
+    /// Count of cached peers.
     pub async fn count(&self) -> usize {
         let peers = self.peers.read().await;
         peers.len()
@@ -242,7 +236,7 @@ impl Default for GossipedPeerCache {
 // Peer Gossip Manager
 // ============================================================================
 
-/// Configuration for gossip protocol
+/// Configuration for gossip protocol.
 #[derive(Debug, Clone)]
 pub struct GossipConfig {
     /// Whether gossip is enabled
@@ -269,7 +263,7 @@ impl Default for GossipConfig {
     }
 }
 
-/// Peer Gossip Manager
+/// Peer Gossip Manager.
 ///
 /// Implements hybrid push-pull gossip:
 /// - Pull: Periodically request peer lists from random trusted peers
@@ -278,27 +272,32 @@ pub struct PeerGossipManager {
     node_id: NodeId,
     raft_address: SocketAddr,
     api_address: SocketAddr,
-    private_key_bytes: [u8; 32], // Store as bytes, reconstruct SecretKey as needed
+    private_key_bytes: [u8; 32],
     measurement_hash: String,
-
-    trusted_peers: Arc<TrustedPeerRegistry>,
     gossip_cache: Arc<GossipedPeerCache>,
-
     config: GossipConfig,
 }
 
 impl PeerGossipManager {
-    /// Create new gossip manager
+    /// Create new gossip manager.
+    ///
+    /// Uses the global `TrustedPeerRegistry` singleton for trust checks.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `TrustedPeerRegistry::init()` was not called first.
     pub fn new(
         node_id: NodeId,
         raft_address: SocketAddr,
         api_address: SocketAddr,
         private_key: &secp256k1::SecretKey,
         measurement_hash: String,
-        trusted_peers: Arc<TrustedPeerRegistry>,
         gossip_cache: Arc<GossipedPeerCache>,
         config: GossipConfig,
     ) -> Self {
+        // Verify singleton is initialized
+        let _ = TrustedPeerRegistry::get();
+
         let private_key_bytes: [u8; 32] = private_key.secret_bytes();
         Self {
             node_id,
@@ -306,13 +305,12 @@ impl PeerGossipManager {
             api_address,
             private_key_bytes,
             measurement_hash,
-            trusted_peers,
             gossip_cache,
             config,
         }
     }
 
-    /// Run gossip manager forever (pull loop)
+    /// Run gossip manager forever (pull loop).
     pub async fn run(self) -> ! {
         info!(
             "Peer gossip manager started (pull every {}s)",
@@ -327,9 +325,9 @@ impl PeerGossipManager {
         }
     }
 
-    /// Pull peer list from a random trusted peer
+    /// Pull peer list from a random trusted peer.
     async fn pull_peer_list(&self) {
-        let trusted_nodes = self.trusted_peers.get_trusted_nodes().await;
+        let trusted_nodes = TrustedPeerRegistry::get().get_trusted_nodes().await;
 
         if trusted_nodes.is_empty() {
             debug!("No trusted peers to pull from");
@@ -344,7 +342,7 @@ impl PeerGossipManager {
                 return;
             };
             peer
-        }; // rng dropped here
+        };
 
         // Skip self
         if random_peer == self.node_id {
@@ -353,8 +351,7 @@ impl PeerGossipManager {
 
         debug!(peer = random_peer, "Pulling peer list from trusted peer");
 
-        // Convert node_id to IP address
-        let peer_ip = self.node_id_to_ip(random_peer);
+        let peer_ip = node_id_to_ip(random_peer);
 
         // Request peer list via API (port 8444 - RAFT API)
         let url = format!("http://{}:8444/raft/peers", peer_ip);
@@ -385,23 +382,15 @@ impl PeerGossipManager {
         }
     }
 
-    /// Validate advertisement and add to cache
+    /// Validate advertisement and add to cache.
     async fn validate_and_add_advertisement(&self, ad: PeerAdvertisement) -> Result<(), String> {
-        crate::metrics::GOSSIP_ADVERTISEMENTS_RECEIVED.inc();
-
         // 1. Verify signature
         match ad.verify_signature() {
             Ok(true) => {} // Valid
             Ok(false) => {
-                crate::metrics::GOSSIP_ADVERTISEMENTS_REJECTED
-                    .with_label_values(&["invalid_signature"])
-                    .inc();
                 return Err("Invalid signature".to_string());
             }
             Err(e) => {
-                crate::metrics::GOSSIP_ADVERTISEMENTS_REJECTED
-                    .with_label_values(&["signature_error"])
-                    .inc();
                 return Err(format!("Signature error: {}", e));
             }
         }
@@ -414,15 +403,12 @@ impl PeerGossipManager {
         let age_hours = (now.saturating_sub(ad.timestamp)) / 3600;
 
         if age_hours > self.config.max_advertisement_age_hours {
-            crate::metrics::GOSSIP_ADVERTISEMENTS_REJECTED
-                .with_label_values(&["too_old"])
-                .inc();
             return Err(format!("Advertisement too old: {} hours", age_hours));
         }
 
         // 3. Skip self
         if ad.node_id == self.node_id {
-            return Ok(()); // Not an error, just skip
+            return Ok(());
         }
 
         // 4. Add to cache (PeerAttestationManager will verify attestation later)
@@ -431,9 +417,9 @@ impl PeerGossipManager {
         Ok(())
     }
 
-    /// Push advertisement to all trusted peers (called on cluster changes)
+    /// Push advertisement to all trusted peers (called on cluster changes).
     pub async fn push_advertisement(&self) {
-        let trusted_nodes = self.trusted_peers.get_trusted_nodes().await;
+        let trusted_nodes = TrustedPeerRegistry::get().get_trusted_nodes().await;
 
         if trusted_nodes.is_empty() {
             return;
@@ -471,47 +457,33 @@ impl PeerGossipManager {
         // Broadcast to all trusted peers
         for peer_id in trusted_nodes {
             if peer_id == self.node_id {
-                continue; // Skip self
+                continue;
             }
 
             self.send_advertisement_to_peer(peer_id, ad.clone()).await;
         }
     }
 
-    /// Send advertisement to specific peer
+    /// Send advertisement to specific peer.
     async fn send_advertisement_to_peer(&self, peer_id: NodeId, ad: PeerAdvertisement) {
-        let peer_ip = self.node_id_to_ip(peer_id);
+        let peer_ip = node_id_to_ip(peer_id);
         let url = format!("http://{}:8444/raft/advertise", peer_ip);
 
         let client = reqwest::Client::new();
         match client.post(&url).json(&ad).send().await {
             Ok(response) => {
-                if response.status().is_success() {
-                    crate::metrics::GOSSIP_ADVERTISEMENTS_SENT.inc();
-                } else {
+                if !response.status().is_success() {
                     debug!(peer = peer_id, "Peer rejected advertisement");
                 }
             }
             Err(e) => debug!(peer = peer_id, "Failed to send advertisement: {}", e),
         }
     }
-
-    /// Convert node_id back to IP address
-    fn node_id_to_ip(&self, node_id: NodeId) -> std::net::Ipv4Addr {
-        let ip_bytes = [
-            ((node_id >> 24) & 0xFF) as u8,
-            ((node_id >> 16) & 0xFF) as u8,
-            ((node_id >> 8) & 0xFF) as u8,
-            (node_id & 0xFF) as u8,
-        ];
-        std::net::Ipv4Addr::from(ip_bytes)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::Ipv4Addr;
 
     #[test]
     fn test_peer_advertisement_create_and_verify() {
@@ -662,8 +634,8 @@ mod tests {
         let (private_key, _) = secp.generate_keypair(&mut rand::thread_rng());
 
         // Add multiple peers
-        for i in 0..5 {
-            let ip = Ipv4Addr::new(192, 168, 1, 20 + i);
+        for i in 0..5u8 {
+            let ip = std::net::Ipv4Addr::new(192, 168, 1, 20 + i);
             let node_id = u32::from(ip) as u64;
 
             let ad = PeerAdvertisement::create(

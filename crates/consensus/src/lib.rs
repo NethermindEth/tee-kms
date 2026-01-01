@@ -1,47 +1,44 @@
-//! RAFT consensus with TDX attestation-based admission.
+//! Pure RAFT consensus implementation.
 //!
 //! # Architecture
 //!
-//! The consensus module implements a clean separation between:
-//! - **Attestation** (handled by `PeerAttestationManager` and `TrustedPeerRegistry`)
-//! - **Consensus** (handled by `RaftNode` via OpenRaft)
+//! This crate implements OpenRaft-based consensus with trust-gated networking.
+//! It is intentionally attestation-agnostic - all trust/attestation logic has been
+//! moved to the `bootstrap` and `peer_registry` crates.
 //!
-//! The RAFT layer is intentionally attestation-agnostic. It relies on `Router`
-//! to block RPC to untrusted peers, making them appear as "unreachable" to OpenRaft.
+//! ```text
+//! ┌─────────────────────────────────────────────────────────────────┐
+//! │                       Consensus Crate                           │
+//! │                                                                  │
+//! │  ┌─────────────┐  ┌─────────────┐  ┌─────────────────────────┐ │
+//! │  │  RaftNode   │  │   Router    │  │ TrustedPeerRegistry     │ │
+//! │  │  (OpenRaft) │──│ (RPC gate)  │──│ (from peer_registry)    │ │
+//! │  └─────────────┘  └─────────────┘  └─────────────────────────┘ │
+//! └─────────────────────────────────────────────────────────────────┘
+//! ```
+//!
+//! The RAFT layer relies on `Router` to block RPC to untrusted peers via the
+//! `TrustedPeerRegistry`. Untrusted peers appear as "unreachable" to OpenRaft.
 //!
 //! See `docs/bootstrap_sequence.md` for the full cluster formation protocol.
 
-pub mod attestation_hook;
 pub mod error;
 pub mod guardian_state;
-pub mod ip_blacklist;
 pub mod keypair;
 pub mod metrics;
 pub mod network;
-pub mod peer_cache;
-pub mod peer_gossip;
-pub mod peer_manager;
 pub mod raft_api_server;
-pub mod raft_coordinator;
 pub mod raft_node;
 pub mod storage;
-pub mod trusted_peers;
 pub mod types;
 
-pub use attestation_hook::{BootstrapNode, MeasurementRegistryClient};
-pub use error::{ConsensusError, ConsensusResult, PeerVerificationError, PeerVerificationResult};
-pub use ip_blacklist::IPBlacklist;
+// Re-exports
+pub use error::{ConsensusError, ConsensusResult};
 pub use keypair::NodeKeypair;
-pub use peer_cache::{
-    CacheStats, DiscoverySource, MeasurementId, NodeKey, PeerMetadata, PeerMetadataCache,
-    PlatformId, RecordResult, TdxInfo,
-};
-pub use peer_gossip::{GossipConfig, GossipedPeerCache, PeerGossipManager};
-pub use peer_manager::{ip_to_node_id, PeerAttestationManager};
+pub use network::Router;
 pub use raft_api_server::{start_raft_api_server, RaftApiState};
-pub use raft_coordinator::RaftCoordinator;
 pub use raft_node::RaftNode;
-pub use trusted_peers::{AttestationResult, TrustedPeerRegistry};
 pub use types::{ClusterConfig, NodeId};
 
+/// Default RAFT RPC port.
 pub const RAFT_RPC_PORT: u16 = 8444;

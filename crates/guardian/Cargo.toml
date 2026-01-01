@@ -8,6 +8,8 @@ edition.workspace = true
 common = { path = "../common" }
 attestation = { path = "../attestation" }
 consensus = { path = "../consensus" }
+bootstrap = { path = "../bootstrap" }
+peer_registry = { path = "../peer_registry" }
 
 # Web framework
 axum = "0.7"

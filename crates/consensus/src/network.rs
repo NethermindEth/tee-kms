@@ -5,7 +5,7 @@
 //! The [`Router`] enforces that **all outbound RPC is trust-gated**:
 //!
 //! ```text
-//! RaftNode                Router                 TrustedPeerRegistry
+//! RaftNode                Router                 GuardianTrustedPeerSet
 //!    │                      │                           │
 //!    │── send_rpc(peer) ───▶│                           │
 //!    │                      │── is_trusted(peer)? ─────▶│
@@ -33,6 +33,7 @@
 //! since heartbeats happen every 500ms.
 
 use crate::types::{typ, NodeId, TypeConfig};
+use bootstrap::TrustedPeerRegistry;
 use openraft::error::{InstallSnapshotError, NetworkError, Unreachable};
 use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
 use openraft::raft::{
@@ -52,25 +53,24 @@ use tracing::debug;
 ///
 /// # Trust Enforcement
 ///
-/// All outbound RPC is blocked unless the target node is in the [`TrustedPeerRegistry`].
-/// This is the **network-level security boundary** for the cluster.
+/// All outbound RPC is blocked unless the target node passes the [`TrustedPeerRegistry`]
+/// check. This is the **network-level security boundary** for the cluster.
 ///
-/// The trust registry is populated by [`PeerAttestationManager`](crate::peer_manager::PeerAttestationManager)
-/// which performs TDX attestation verification. The RAFT layer doesn't need to know
-/// anything about attestation - it just sees `Unreachable` errors for untrusted peers.
+/// The `TrustedPeerRegistry` is a global singleton populated by the bootstrap crate's
+/// `PeerAttestationManager` after successful TDX attestation. The RAFT layer doesn't
+/// need to know anything about attestation - it just sees `Unreachable` errors for
+/// untrusted peers.
 ///
 /// # Cloning
 ///
 /// Clone is cheap - all fields are `Arc` or `Clone`. Cloned routers share:
 /// - The same node address map
-/// - The same trust registry reference  
 /// - The same HTTP connection pool
+/// - Access to the same global `TrustedPeerRegistry` singleton
 #[derive(Clone)]
 pub struct Router {
     /// Node ID -> socket address mapping
     nodes: Arc<RwLock<BTreeMap<NodeId, SocketAddr>>>,
-    /// Trust gate - RPC blocked for nodes not in registry
-    trusted_peers: Arc<crate::trusted_peers::TrustedPeerRegistry>,
     /// Pooled HTTP client (10 idle connections per host, 10s timeout)
     http_client: reqwest::Client,
 }
@@ -78,12 +78,15 @@ pub struct Router {
 impl Router {
     /// Create a new trust-gated router.
     ///
-    /// All outbound RPC will be blocked unless the target node is in the registry.
-    /// The registry is populated by [`PeerAttestationManager`](crate::peer_manager::PeerAttestationManager).
-    pub fn new(trusted_peers: Arc<crate::trusted_peers::TrustedPeerRegistry>) -> Self {
+    /// All outbound RPC will be blocked unless the target node is in the global
+    /// `TrustedPeerRegistry` singleton. The registry must be initialized via
+    /// `TrustedPeerRegistry::init()` before creating a Router.
+    pub fn new() -> Self {
+        // Verify the singleton is initialized (will panic with helpful message if not)
+        let _ = TrustedPeerRegistry::get();
+
         Self {
             nodes: Arc::new(RwLock::new(BTreeMap::new())),
-            trusted_peers,
             http_client: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(10))
                 .connect_timeout(std::time::Duration::from_secs(5))
@@ -120,8 +123,8 @@ impl Router {
         Err: std::error::Error + DeserializeOwned,
         Resp: DeserializeOwned,
     {
-        // SECURITY: Block RPC to unattested peers
-        if !self.trusted_peers.is_trusted(target).await {
+        // SECURITY: Block RPC to unattested peers using global singleton
+        if !TrustedPeerRegistry::get().is_trusted(target).await {
             debug!("Blocking RPC to untrusted peer: {}", target);
             return Err(openraft::error::RPCError::Unreachable(Unreachable::new(
                 &std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Peer not trusted"),
@@ -232,54 +235,38 @@ impl RaftNetwork<TypeConfig> for Connection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serial_test::serial;
 
-    impl Router {
-        /// Create a router without trust enforcement (for testing only).
-        ///
-        /// This router allows all RPC without checking the trusted peers registry.
-        /// **Never use in production code.**
-        pub fn non_attesting() -> Self {
-            Self {
-                nodes: Arc::new(RwLock::new(BTreeMap::new())),
-                trusted_peers: Arc::new(crate::trusted_peers::TrustedPeerRegistry::new()),
-                http_client: reqwest::Client::builder()
-                    .timeout(std::time::Duration::from_secs(10))
-                    .connect_timeout(std::time::Duration::from_secs(5))
-                    .pool_max_idle_per_host(10)
-                    .build()
-                    .expect("Failed to create HTTP client"),
-            }
-        }
-    }
-
-    fn test_router() -> Router {
-        Router::non_attesting()
-    }
-
-    #[test]
-    fn test_router_new() {
-        let trusted_peers = Arc::new(crate::trusted_peers::TrustedPeerRegistry::new());
-        let router = Router::new(trusted_peers);
-        // Router should be empty initially
-        assert_eq!(router.nodes.try_read().unwrap().len(), 0);
-    }
-
-    #[test]
-    fn test_router_clone() {
-        let router = test_router();
-        let cloned = router.clone();
-        // Both should share the same underlying Arc
-        assert_eq!(
-            Arc::as_ptr(&router.nodes),
-            Arc::as_ptr(&cloned.nodes)
-        );
+    /// Helper to get a clean registry and router for testing
+    async fn setup_test_router() -> Router {
+        let registry = TrustedPeerRegistry::init_or_get();
+        registry.clear().await;
+        Router::new()
     }
 
     #[tokio::test]
+    #[serial]
+    async fn test_router_new() {
+        let router = setup_test_router().await;
+        // Router should be empty initially
+        assert_eq!(router.nodes.read().await.len(), 0);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_router_clone() {
+        let router = setup_test_router().await;
+        let cloned = router.clone();
+        // Both should share the same underlying Arc
+        assert_eq!(Arc::as_ptr(&router.nodes), Arc::as_ptr(&cloned.nodes));
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn test_add_node() {
-        let router = test_router();
+        let router = setup_test_router().await;
         let addr: SocketAddr = "192.168.1.1:8444".parse().unwrap();
-        
+
         router.add_node(1, addr).await;
         let nodes = router.nodes.read().await;
         assert_eq!(nodes.len(), 1);
@@ -287,16 +274,17 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial]
     async fn test_add_multiple_nodes() {
-        let router = test_router();
+        let router = setup_test_router().await;
         let addr1: SocketAddr = "192.168.1.1:8444".parse().unwrap();
         let addr2: SocketAddr = "192.168.1.2:8444".parse().unwrap();
         let addr3: SocketAddr = "192.168.1.3:8444".parse().unwrap();
-        
+
         router.add_node(1, addr1).await;
         router.add_node(2, addr2).await;
         router.add_node(3, addr3).await;
-        
+
         let nodes = router.nodes.read().await;
         assert_eq!(nodes.len(), 3);
         assert_eq!(nodes.get(&1), Some(&addr1));
@@ -305,112 +293,129 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial]
     async fn test_add_node_updates_existing() {
-        let router = test_router();
+        let router = setup_test_router().await;
         let addr1: SocketAddr = "192.168.1.1:8444".parse().unwrap();
         let addr2: SocketAddr = "192.168.1.2:9999".parse().unwrap();
-        
+
         router.add_node(1, addr1).await;
         router.add_node(1, addr2).await; // Update same node
-        
+
         let nodes = router.nodes.read().await;
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes.get(&1), Some(&addr2)); // Should have new address
     }
 
     #[tokio::test]
+    #[serial]
     async fn test_remove_node() {
-        let router = test_router();
+        let router = setup_test_router().await;
         let addr: SocketAddr = "192.168.1.1:8444".parse().unwrap();
-        
+
         router.add_node(1, addr).await;
         router.remove_node(1).await;
-        
+
         let nodes = router.nodes.read().await;
         assert_eq!(nodes.len(), 0);
     }
 
     #[tokio::test]
+    #[serial]
     async fn test_remove_nonexistent_node() {
-        let router = test_router();
-        
+        let router = setup_test_router().await;
+
         // Removing non-existent node should not panic
         router.remove_node(999).await;
-        
+
         let nodes = router.nodes.read().await;
         assert_eq!(nodes.len(), 0);
     }
 
     #[tokio::test]
+    #[serial]
     async fn test_concurrent_access() {
-        let router = test_router();
+        let router = setup_test_router().await;
         let router1 = router.clone();
         let router2 = router.clone();
-        
+
         let addr1: SocketAddr = "192.168.1.1:8444".parse().unwrap();
         let addr2: SocketAddr = "192.168.1.2:8444".parse().unwrap();
-        
+
         // Spawn concurrent tasks
         let h1 = tokio::spawn(async move {
             router1.add_node(1, addr1).await;
         });
-        
+
         let h2 = tokio::spawn(async move {
             router2.add_node(2, addr2).await;
         });
-        
+
         h1.await.unwrap();
         h2.await.unwrap();
-        
+
         let nodes = router.nodes.read().await;
         assert_eq!(nodes.len(), 2);
     }
 
     #[tokio::test]
+    #[serial]
     async fn test_trust_check_untrusted_peer() {
-        let trusted_peers = Arc::new(crate::trusted_peers::TrustedPeerRegistry::new());
-        
+        let _ = setup_test_router().await;
+        let registry = TrustedPeerRegistry::get();
+
         // Node 999 is NOT trusted
-        assert!(!trusted_peers.is_trusted(999).await);
+        assert!(!registry.is_trusted(999).await);
     }
 
     #[tokio::test]
+    #[serial]
     async fn test_trust_check_trusted_peer() {
-        let trusted_peers = Arc::new(crate::trusted_peers::TrustedPeerRegistry::new());
-        
+        let _ = setup_test_router().await;
+        let registry = TrustedPeerRegistry::get();
+
         // Mark node 123 as trusted
-        trusted_peers.mark_trusted(123).await;
-        
+        registry.mark_trusted(123).await;
+
         // Verify trust check passes
-        assert!(trusted_peers.is_trusted(123).await);
+        assert!(registry.is_trusted(123).await);
     }
 
     #[tokio::test]
+    #[serial]
     async fn test_trust_revocation() {
-        let trusted_peers = Arc::new(crate::trusted_peers::TrustedPeerRegistry::new());
-        
+        let _ = setup_test_router().await;
+        let registry = TrustedPeerRegistry::get();
+
         // Initially trust node 123
-        trusted_peers.mark_trusted(123).await;
-        assert!(trusted_peers.is_trusted(123).await);
-        
+        registry.mark_trusted(123).await;
+        assert!(registry.is_trusted(123).await);
+
         // Revoke trust
-        trusted_peers.revoke_trust(123).await;
-        assert!(!trusted_peers.is_trusted(123).await);
+        registry.revoke_trust(123).await;
+        assert!(!registry.is_trusted(123).await);
     }
 
     #[tokio::test]
-    async fn test_router_clone_shares_trusted_peers() {
-        let trusted_peers = Arc::new(crate::trusted_peers::TrustedPeerRegistry::new());
-        let router1 = Router::new(trusted_peers.clone());
-        let router2 = router1.clone();
-        
-        // Add peer via original router's registry
-        trusted_peers.mark_trusted(456).await;
-        
-        // Both routers should see the same peer (shared Arc)
-        assert!(router1.trusted_peers.is_trusted(456).await);
-        assert!(router2.trusted_peers.is_trusted(456).await);
+    #[serial]
+    async fn test_router_uses_global_registry() {
+        let router = setup_test_router().await;
+        let registry = TrustedPeerRegistry::get();
+
+        // Add peer via registry
+        registry.mark_trusted(456).await;
+
+        // Router should see the trusted peer (uses same global singleton)
+        assert!(registry.is_trusted(456).await);
+
+        // Create another router - should see the same state
+        let router2 = Router::new();
+        // Both routers use the same global registry
+        assert!(TrustedPeerRegistry::get().is_trusted(456).await);
+
+        // Verify both routers have independent node maps but shared trust registry
+        router.add_node(1, "192.168.1.1:8444".parse().unwrap()).await;
+        assert_eq!(router.nodes.read().await.len(), 1);
+        assert_eq!(router2.nodes.read().await.len(), 0); // Independent node maps
     }
 }
-
-
