@@ -259,8 +259,14 @@ impl PeerAttestationManager {
             Ok(result) => {
                 retry_state.record_success();
 
-                // Mark peer as trusted
-                TrustedPeerRegistry::get().mark_trusted(peer_node_id).await;
+                // Build socket addresses
+                let raft_addr = std::net::SocketAddr::new(peer_ip, peer.raft_port);
+                let api_addr = std::net::SocketAddr::new(peer_ip, peer.api_port);
+
+                // Mark peer as trusted with its addresses
+                TrustedPeerRegistry::get()
+                    .mark_trusted(peer_node_id, raft_addr, api_addr)
+                    .await;
 
                 info!(
                     peer_ip = %peer.ip_address,

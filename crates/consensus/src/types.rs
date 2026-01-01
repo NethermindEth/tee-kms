@@ -21,8 +21,8 @@ openraft::declare_raft_types!(
 pub type Raft = openraft::Raft<TypeConfig>;
 
 pub mod typ {
-    use openraft::BasicNode;
     use crate::NodeId;
+    use openraft::BasicNode;
 
     pub type RaftError<E = openraft::error::Infallible> = openraft::error::RaftError<NodeId, E>;
     pub type RPCError<E = openraft::error::Infallible> =
@@ -50,27 +50,13 @@ impl Default for ClusterConfig {
     }
 }
 
-/// Node state for health checks
+/// Node state for health checks.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeState {
     /// Node lifecycle state: BOOTSTRAPPING | INVALID | LEARNER | FOLLOWER | CANDIDATE | LEADER
     pub status: String,
     /// Current RAFT term
     pub term: u64,
-}
-
-/// Health status for cluster discovery
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HealthStatus {
-    /// Node lifecycle state
-    pub status: String,
-    /// Current RAFT term
-    pub term: u64,
-    /// Number of nodes in cluster
-    pub cluster_size: usize,
-    /// Current leader ID (if known)
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub leader_id: Option<NodeId>,
 }
 
 /// Attestation response from peer (matches guardian API format)

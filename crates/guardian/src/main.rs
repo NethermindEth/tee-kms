@@ -101,7 +101,7 @@ async fn main() -> Result<()> {
     let raft_port = common::config::CONSENSUS_API_PORT;
     
     info!("Starting API servers (bootstrapping mode)...");
-    let api_state = guardian::ApiState::new();
+    let api_state = guardian::ApiState::new(node_id);
     let raft_api_state = consensus::raft_api_server::RaftApiState::new();
 
     tokio::spawn({
@@ -221,6 +221,14 @@ async fn main() -> Result<()> {
     info!("Injecting RAFT node into API servers");
     api_state.set_raft_node(raft_node.clone()).await;
     raft_api_state.set_raft_node(raft_node.clone()).await;
+
+    // Start the RaftCoordinator - handles cluster formation and membership
+    info!("Starting RAFT coordinator...");
+    let coordinator = consensus::RaftCoordinator::new(node_id, raft_node.clone());
+
+    tokio::spawn(async move {
+        coordinator.run().await;
+    });
 
     info!("Guardian initialization complete - background workers running");
     info!("Waiting for peer attestation and cluster formation...");

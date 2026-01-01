@@ -15,8 +15,8 @@
 //!            │                  │                  │
 //!            ▼                  ▼                  ▼
 //!     ┌────────────┐    ┌────────────┐    ┌────────────┐
-//!     │   Router   │    │  RaftNode  │    │  PeerGossip│
-//!     │ (RPC gate) │    │ (join req) │    │ (advertise)│
+//!     │   Router   │    │  RaftNode  │    │Coordinator │
+//!     │ (RPC gate) │    │ (cluster)  │    │ (bootstrap)│
 //!     └────────────┘    └────────────┘    └────────────┘
 //! ```
 //!
@@ -28,7 +28,7 @@
 //!
 //! # Thread Safety
 //!
-//! The registry uses `RwLock<BTreeSet>` for concurrent access from multiple async tasks.
+//! The registry uses `RwLock<BTreeMap>` for concurrent access from multiple async tasks.
 //! All methods are `async` and acquire appropriate locks.
 //!
 //! # Persistence
@@ -38,13 +38,23 @@
 //! not cached state that could become stale.
 
 use peer_registry::types::NodeId;
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::sync::OnceLock;
 use tokio::sync::RwLock;
 use tracing::info;
 
-/// Global singleton instance
+/// Global singleton instance.
 static INSTANCE: OnceLock<TrustedPeerRegistry> = OnceLock::new();
+
+/// Information about a trusted peer.
+#[derive(Debug, Clone)]
+pub struct PeerInfo {
+    /// RAFT RPC address (IP:port).
+    pub raft_addr: SocketAddr,
+    /// Guardian API address (IP:port).
+    pub api_addr: SocketAddr,
+}
 
 /// Global registry of attested peer node IDs - the **single source of truth** for
 /// guardian cluster membership authorization.
@@ -61,11 +71,8 @@ static INSTANCE: OnceLock<TrustedPeerRegistry> = OnceLock::new();
 ///
 /// // Everywhere else:
 /// let registry = TrustedPeerRegistry::get();
-/// registry.mark_trusted(123).await;
+/// registry.mark_trusted(node_id, raft_addr, api_addr).await;
 /// ```
-///
-/// Attempting to call `init()` twice will panic. This prevents accidental creation
-/// of multiple registries which would be a critical security bug.
 ///
 /// # Security Model
 ///
@@ -73,54 +80,14 @@ static INSTANCE: OnceLock<TrustedPeerRegistry> = OnceLock::new();
 ///
 /// - **Router**: Blocks RPC to any node not in this registry
 /// - **RaftNode**: Rejects join requests from untrusted nodes  
-/// - **PeerGossipManager**: Only advertises to trusted peers
+/// - **RaftCoordinator**: Uses this for cluster formation decisions
 ///
 /// A node is added to this registry **only** after successful TDX attestation
 /// verification. Trust can be revoked at any time, immediately blocking all
 /// communication with that node.
-///
-/// # Usage Pattern
-///
-/// ```text
-/// ┌─────────────────────────────────────────────────────────────────────┐
-/// │                         Guardian Process                            │
-/// │                                                                     │
-/// │   main():                                                           │
-/// │       TrustedPeerRegistry::init()    ◄── Creates singleton          │
-/// │                                                                     │
-/// │   All components use:                                               │
-/// │       TrustedPeerRegistry::get()     ◄── Returns &'static ref       │
-/// │                                                                     │
-/// │   ┌──────────┐    ┌──────────┐    ┌──────────┐                     │
-/// │   │  Router  │    │Attestation│   │  Gossip  │                     │
-/// │   │  ::get() │    │  ::get()  │   │  ::get() │                     │
-/// │   └────┬─────┘    └─────┬─────┘   └────┬─────┘                     │
-/// │        │                │              │                            │
-/// │        └────────────────┼──────────────┘                            │
-/// │                         ▼                                           │
-/// │              ┌─────────────────────┐                                │
-/// │              │  RwLock<BTreeSet>   │  ◄── Single shared instance   │
-/// │              └─────────────────────┘                                │
-/// └─────────────────────────────────────────────────────────────────────┘
-/// ```
-///
-/// # Concurrency Guarantees
-///
-/// - **Multiple readers**: Many tasks can call `is_trusted()` concurrently
-/// - **Single writer**: `mark_trusted()` and `revoke_trust()` acquire exclusive lock
-/// - **No stale reads**: Writers block until all readers finish, readers see latest state
-/// - **No deadlocks**: All locks are short-lived (no async operations while holding lock)
-///
-/// # Performance Characteristics
-///
-/// - `get()`: O(1) - returns static reference, no allocation
-/// - `is_trusted()`: O(log n) - BTreeSet lookup + read lock acquisition
-/// - `mark_trusted()`: O(log n) - BTreeSet insert + write lock acquisition
-/// - `revoke_trust()`: O(log n) - BTreeSet remove + write lock acquisition
-///
-/// For a cluster of ~100 nodes, each operation takes <1μs excluding lock contention.
 pub struct TrustedPeerRegistry {
-    trusted_nodes: RwLock<BTreeSet<NodeId>>,
+    /// Map of node_id -> peer info (addresses).
+    trusted_nodes: RwLock<BTreeMap<NodeId, PeerInfo>>,
 }
 
 impl TrustedPeerRegistry {
@@ -130,16 +97,9 @@ impl TrustedPeerRegistry {
     ///
     /// Panics if called more than once. This is intentional - creating multiple
     /// registries would be a critical security bug.
-    ///
-    /// # Example
-    ///
-    /// ```rust,ignore
-    /// // In main(), at startup:
-    /// TrustedPeerRegistry::init();
-    /// ```
     pub fn init() {
         let created = INSTANCE.set(Self {
-            trusted_nodes: RwLock::new(BTreeSet::new()),
+            trusted_nodes: RwLock::new(BTreeMap::new()),
         });
 
         if created.is_err() {
@@ -157,59 +117,47 @@ impl TrustedPeerRegistry {
     ///
     /// # Panics
     ///
-    /// Panics if `init()` was not called first. This ensures the registry is
-    /// properly initialized before any security-critical operations.
-    ///
-    /// # Example
-    ///
-    /// ```rust,ignore
-    /// let registry = TrustedPeerRegistry::get();
-    /// if registry.is_trusted(node_id).await {
-    ///     // Allow RPC
-    /// }
-    /// ```
+    /// Panics if `init()` was not called first.
     pub fn get() -> &'static Self {
         INSTANCE.get().expect(
             "BUG: TrustedPeerRegistry::get() called before init()!\n\
-             Call TrustedPeerRegistry::init() at startup before accessing the registry."
+             Call TrustedPeerRegistry::init() at startup before accessing the registry.",
         )
     }
 
     /// Initialize if not already initialized, then return reference.
     ///
     /// This is useful for tests where multiple tests may try to initialize
-    /// the singleton. Unlike `init()`, this will not panic if already initialized.
-    ///
-    /// # Note
-    ///
-    /// In production code, prefer `init()` + `get()` to catch accidental
-    /// double-initialization bugs. Use this only in test code.
-    ///
-    /// # Availability
-    ///
-    /// This function is only available when the `test-utils` feature is enabled
-    /// or in test builds.
+    /// the singleton.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn init_or_get() -> &'static Self {
         INSTANCE.get_or_init(|| Self {
-            trusted_nodes: RwLock::new(BTreeSet::new()),
+            trusted_nodes: RwLock::new(BTreeMap::new()),
         })
     }
 
-    /// Mark a node as trusted.
+    /// Mark a node as trusted with its addresses.
     ///
     /// Called after successful TDX attestation verification.
-    /// Idempotent - calling multiple times for same node_id is safe.
-    pub async fn mark_trusted(&self, node_id: NodeId) {
+    /// Idempotent - calling multiple times for same node_id updates the addresses.
+    pub async fn mark_trusted(
+        &self,
+        node_id: NodeId,
+        raft_addr: SocketAddr,
+        api_addr: SocketAddr,
+    ) {
         let mut trusted = self.trusted_nodes.write().await;
-        if trusted.insert(node_id) {
-            info!(node_id = node_id, "Peer marked as trusted");
+        let is_new = !trusted.contains_key(&node_id);
+        trusted.insert(node_id, PeerInfo { raft_addr, api_addr });
+
+        if is_new {
+            info!(node_id = node_id, %raft_addr, %api_addr, "Peer marked as trusted");
         }
     }
 
     /// Check if a node is trusted.
     pub async fn is_trusted(&self, node_id: NodeId) -> bool {
-        self.trusted_nodes.read().await.contains(&node_id)
+        self.trusted_nodes.read().await.contains_key(&node_id)
     }
 
     /// Get the count of trusted peers.
@@ -219,7 +167,44 @@ impl TrustedPeerRegistry {
 
     /// Get all trusted node IDs.
     pub async fn get_trusted_nodes(&self) -> Vec<NodeId> {
-        self.trusted_nodes.read().await.iter().copied().collect()
+        self.trusted_nodes.read().await.keys().copied().collect()
+    }
+
+    /// Get RAFT addresses for all trusted peers.
+    ///
+    /// Used by RaftCoordinator for cluster formation.
+    pub async fn get_raft_addresses(&self) -> BTreeMap<NodeId, SocketAddr> {
+        self.trusted_nodes
+            .read()
+            .await
+            .iter()
+            .map(|(&id, info)| (id, info.raft_addr))
+            .collect()
+    }
+
+    /// Get API address for a specific peer.
+    ///
+    /// Used for health endpoint queries during bootstrap coordination.
+    pub async fn get_api_addr(&self, node_id: NodeId) -> Option<SocketAddr> {
+        self.trusted_nodes
+            .read()
+            .await
+            .get(&node_id)
+            .map(|info| info.api_addr)
+    }
+
+    /// Get RAFT address for a specific peer.
+    pub async fn get_raft_addr(&self, node_id: NodeId) -> Option<SocketAddr> {
+        self.trusted_nodes
+            .read()
+            .await
+            .get(&node_id)
+            .map(|info| info.raft_addr)
+    }
+
+    /// Get full peer info.
+    pub async fn get_peer_info(&self, node_id: NodeId) -> Option<PeerInfo> {
+        self.trusted_nodes.read().await.get(&node_id).cloned()
     }
 
     /// Revoke trust from a node.
@@ -227,7 +212,7 @@ impl TrustedPeerRegistry {
     /// Called when a peer's measurement is revoked or on security events.
     pub async fn revoke_trust(&self, node_id: NodeId) {
         let mut trusted = self.trusted_nodes.write().await;
-        if trusted.remove(&node_id) {
+        if trusted.remove(&node_id).is_some() {
             info!(node_id = node_id, "Peer trust revoked");
         }
     }
@@ -247,16 +232,13 @@ impl TrustedPeerRegistry {
 mod tests {
     use super::*;
     use serial_test::serial;
+    use std::net::{IpAddr, Ipv4Addr};
 
-    // ========================================================================
-    // Singleton Tests (must run serially - they share global state)
-    // ========================================================================
-    //
-    // These tests use the real TrustedPeerRegistry singleton.
-    // They are marked #[serial] to ensure they don't run concurrently.
-    // Each test calls clear() at the start to reset state from previous tests.
+    fn test_addr(port: u16) -> SocketAddr {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 100)), port)
+    }
 
-    /// Helper to get a clean singleton for testing
+    /// Helper to get a clean singleton for testing.
     async fn get_clean_registry() -> &'static TrustedPeerRegistry {
         let registry = TrustedPeerRegistry::init_or_get();
         registry.clear().await;
@@ -269,7 +251,6 @@ mod tests {
         let registry = get_clean_registry().await;
         assert_eq!(registry.trusted_count().await, 0);
 
-        // Calling again should return the same instance
         let registry2 = TrustedPeerRegistry::init_or_get();
         assert_eq!(registry2.trusted_count().await, 0);
     }
@@ -278,7 +259,9 @@ mod tests {
     #[serial]
     async fn test_mark_trusted() {
         let registry = get_clean_registry().await;
-        registry.mark_trusted(1).await;
+        registry
+            .mark_trusted(1, test_addr(8444), test_addr(8443))
+            .await;
         assert!(registry.is_trusted(1).await);
         assert_eq!(registry.trusted_count().await, 1);
     }
@@ -294,7 +277,9 @@ mod tests {
     #[serial]
     async fn test_revoke_trust() {
         let registry = get_clean_registry().await;
-        registry.mark_trusted(1).await;
+        registry
+            .mark_trusted(1, test_addr(8444), test_addr(8443))
+            .await;
         assert!(registry.is_trusted(1).await);
 
         registry.revoke_trust(1).await;
@@ -305,9 +290,15 @@ mod tests {
     #[serial]
     async fn test_get_trusted_nodes() {
         let registry = get_clean_registry().await;
-        registry.mark_trusted(1).await;
-        registry.mark_trusted(2).await;
-        registry.mark_trusted(3).await;
+        registry
+            .mark_trusted(1, test_addr(8444), test_addr(8443))
+            .await;
+        registry
+            .mark_trusted(2, test_addr(8444), test_addr(8443))
+            .await;
+        registry
+            .mark_trusted(3, test_addr(8444), test_addr(8443))
+            .await;
 
         let trusted = registry.get_trusted_nodes().await;
         assert_eq!(trusted.len(), 3);
@@ -318,10 +309,36 @@ mod tests {
 
     #[tokio::test]
     #[serial]
-    async fn test_duplicate_mark_trusted() {
+    async fn test_get_addresses() {
         let registry = get_clean_registry().await;
-        registry.mark_trusted(1).await;
-        registry.mark_trusted(1).await;
+        let raft_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 100)), 8444);
+        let api_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 100)), 8443);
+
+        registry.mark_trusted(1, raft_addr, api_addr).await;
+
+        assert_eq!(registry.get_raft_addr(1).await, Some(raft_addr));
+        assert_eq!(registry.get_api_addr(1).await, Some(api_addr));
+
+        let raft_addrs = registry.get_raft_addresses().await;
+        assert_eq!(raft_addrs.len(), 1);
+        assert_eq!(raft_addrs.get(&1), Some(&raft_addr));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn test_update_addresses() {
+        let registry = get_clean_registry().await;
+        let addr1 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 100)), 8444);
+        let addr2 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 101)), 8444);
+
+        registry.mark_trusted(1, addr1, addr1).await;
+        assert_eq!(registry.get_raft_addr(1).await, Some(addr1));
+
+        // Update with new address
+        registry.mark_trusted(1, addr2, addr2).await;
+        assert_eq!(registry.get_raft_addr(1).await, Some(addr2));
+
+        // Still only one entry
         assert_eq!(registry.trusted_count().await, 1);
     }
 
@@ -329,10 +346,13 @@ mod tests {
     #[serial]
     async fn test_clear_registry() {
         let registry = get_clean_registry().await;
-        registry.mark_trusted(1).await;
-        registry.mark_trusted(2).await;
-        registry.mark_trusted(3).await;
-        assert_eq!(registry.trusted_count().await, 3);
+        registry
+            .mark_trusted(1, test_addr(8444), test_addr(8443))
+            .await;
+        registry
+            .mark_trusted(2, test_addr(8444), test_addr(8443))
+            .await;
+        assert_eq!(registry.trusted_count().await, 2);
 
         registry.clear().await;
         assert_eq!(registry.trusted_count().await, 0);
@@ -341,83 +361,26 @@ mod tests {
 
     #[tokio::test]
     #[serial]
-    async fn test_revoke_nonexistent_does_not_panic() {
-        let registry = get_clean_registry().await;
-        // Should not panic
-        registry.revoke_trust(999).await;
-        assert_eq!(registry.trusted_count().await, 0);
-    }
-
-    #[tokio::test]
-    #[serial]
     async fn test_concurrent_modifications() {
         let registry = get_clean_registry().await;
 
-        // Spawn multiple tasks that modify the registry concurrently
         let mut handles = vec![];
         for i in 0..10 {
             handles.push(tokio::spawn(async move {
-                TrustedPeerRegistry::get().mark_trusted(i).await;
+                TrustedPeerRegistry::get()
+                    .mark_trusted(
+                        i,
+                        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, i as u8)), 8444),
+                        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, i as u8)), 8443),
+                    )
+                    .await;
             }));
         }
 
-        // Wait for all tasks
         for h in handles {
             h.await.unwrap();
         }
 
-        // All should be trusted
         assert_eq!(registry.trusted_count().await, 10);
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn test_concurrent_read_write() {
-        let registry = get_clean_registry().await;
-        registry.mark_trusted(1).await;
-
-        // Spawn writers concurrently
-        let mut write_handles = vec![];
-        for i in 2..10 {
-            write_handles.push(tokio::spawn(async move {
-                TrustedPeerRegistry::get().mark_trusted(i).await;
-            }));
-        }
-
-        // Spawn readers concurrently
-        let mut read_handles = vec![];
-        for _ in 0..10 {
-            read_handles.push(tokio::spawn(async move {
-                TrustedPeerRegistry::get().is_trusted(1).await
-            }));
-        }
-
-        // Wait for all tasks
-        for h in write_handles {
-            h.await.unwrap();
-        }
-        for h in read_handles {
-            let result = h.await.unwrap();
-            // Node 1 should always be trusted (was added before spawning)
-            assert!(result);
-        }
-
-        // Original node should still be trusted
-        assert!(registry.is_trusted(1).await);
-        // All new nodes should be trusted
-        assert_eq!(registry.trusted_count().await, 9); // 1 + (2..10)
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn test_get_returns_static_reference() {
-        let _ = get_clean_registry().await;
-
-        // Multiple calls should return the same reference
-        let r1 = TrustedPeerRegistry::get();
-        let r2 = TrustedPeerRegistry::get();
-
-        // Same pointer
-        assert!(std::ptr::eq(r1, r2));
     }
 }

@@ -59,8 +59,30 @@ def parse_vm_target(target: str | int) -> VMTarget:
     return VMTarget(ip=full_ip, mac=mac, cid=cid, name=name, octet=octet)
 
 
-def build_qemu_command(name: str, ip: str, mac: str, cid: int, disk: str, bios: str, tdx: bool = True) -> str:
-    """Build QEMU command for bridge-networked VM."""
+def build_qemu_command(
+    name: str,
+    ip: str,
+    mac: str,
+    cid: int,
+    disk: str,
+    bios: str,
+    tdx: bool = True,
+    memory: str = "8G",
+    cpus: int = 4,
+) -> str:
+    """Build QEMU command for bridge-networked VM.
+
+    Args:
+        name: VM name
+        ip: IP address (unused in command, for reference)
+        mac: MAC address
+        cid: vsock CID
+        disk: Path to disk image
+        bios: Path to BIOS file
+        tdx: Enable TDX support (default: True)
+        memory: Memory allocation (default: "8G")
+        cpus: Number of CPUs (default: 4)
+    """
     if tdx:
         machine = "q35,accel=kvm,kernel-irqchip=split,confidential-guest-support=tdx,hpet=off"
         tdx_obj = '-object \'{"qom-type":"tdx-guest","id":"tdx","quote-generation-socket":{"type":"vsock","cid":"2","port":"4050"}}\''
@@ -73,8 +95,8 @@ def build_qemu_command(name: str, ip: str, mac: str, cid: int, disk: str, bios: 
         f"-name {name}",
         f"-machine {machine}",
         "-cpu host",
-        "-smp 4",  # Must match test-vm.nix
-        "-m 8G",  # Must match test-vm.nix
+        f"-smp {cpus}",
+        f"-m {memory}",
     ]
 
     if tdx_obj:
@@ -230,6 +252,8 @@ def launch_vm(
     cid: int,
     bios_path: str,
     disk_path: str,
+    memory: str = "8G",
+    cpus: int = 4,
 ):
     """Launch a VM with a given name, MAC address, CID, BIOS path, and disk image path.
 
@@ -241,6 +265,8 @@ def launch_vm(
         cid: vsock CID
         bios_path: Path to BIOS file
         disk_path: Path to disk image
+        memory: Memory allocation (default: "8G")
+        cpus: Number of CPUs (default: 4)
     """
 
     # Check for duplicate MAC address
@@ -259,6 +285,6 @@ def launch_vm(
         streaming=False,
     )
 
-    qemu_cmd = build_qemu_command(name, ip, mac, cid, writable_boot_path, bios_path)
+    qemu_cmd = build_qemu_command(name, ip, mac, cid, writable_boot_path, bios_path, memory=memory, cpus=cpus)
 
     remote_execute(config, qemu_cmd, streaming=False, raise_on_nonzero=True)

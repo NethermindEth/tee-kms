@@ -1,332 +1,199 @@
 # Bootstrap Sequence
 
-This document describes the cluster formation protocol for Guardian nodes. The protocol ensures secure, deterministic cluster formation with split-brain prevention.
+Cluster formation protocol for Guardian nodes. Ensures secure, deterministic formation with split-brain prevention.
 
-## Architecture Overview
+**Design rationale**: RAFT has no attestation logic. Attestation is isolated in `PeerAttestationManager`, network security in `Router`, cluster formation in `RaftCoordinator`. This keeps RAFT auditable.
 
-The consensus module implements a clean separation between attestation and RAFT:
+## Cluster Formation State Machine
 
-```
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                          Attestation Layer                                   │
-│                                                                              │
-│  PeerAttestationManager                                                      │
-│  ├── Discovers peers via measurement registry + gossip                      │
-│  ├── Performs TDX attestation verification (verify_and_trust_peer)          │
-│  ├── Populates TrustedPeerRegistry on success                               │
-│  └── Triggers RaftNode.add_peer() when we're the leader                     │
-│                                                                              │
-└──────────────────────────────┬──────────────────────────────────────────────┘
-                               │
-                               ▼
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                         TrustedPeerRegistry                                  │
-│                                                                              │
-│  - Set of node IDs that have passed attestation                             │
-│  - Shared between PeerAttestationManager, Router, and RaftCoordinator       │
-│  - Not persisted - rebuilt on each boot via mutual attestation              │
-│                                                                              │
-└──────────────────────────────┬──────────────────────────────────────────────┘
-                               │
-                               ▼
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                              Router                                          │
-│                                                                              │
-│  - Checks TrustedPeerRegistry before each outbound RPC                      │
-│  - Untrusted peers: returns Unreachable error                               │
-│  - OpenRaft handles Unreachable automatically (retries, elections, etc.)    │
-│                                                                              │
-└──────────────────────────────┬──────────────────────────────────────────────┘
-                               │
-                               ▼
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                            RaftNode                                          │
-│                                                                              │
-│  - Pure RAFT consensus via OpenRaft                                         │
-│  - No attestation logic - completely agnostic                               │
-│  - Sees untrusted peers as "unreachable"                                    │
-│                                                                              │
-└─────────────────────────────────────────────────────────────────────────────┘
+```mermaid
+stateDiagram-v2
+    [*] --> WaitForQuorum
+
+    WaitForQuorum --> DiscoverCluster: trusted_peers >= 2
+
+    DiscoverCluster --> WaitForMembership: cluster exists
+    DiscoverCluster --> CheckMutualReadiness: no cluster
+
+    CheckMutualReadiness --> CheckMutualReadiness: ready_set < 3
+    CheckMutualReadiness --> Bootstrap: ready_set >= 3 AND lowest node_id
+    CheckMutualReadiness --> WaitForBootstrap: ready_set >= 3 AND NOT lowest
+
+    WaitForBootstrap --> WaitForMembership: cluster formed
+    WaitForBootstrap --> CheckMutualReadiness: timeout (failover)
+    WaitForBootstrap --> Bootstrap: became lowest ready node
+
+    Bootstrap --> ClusterActive: initialized
+
+    WaitForMembership --> ClusterActive: added by leader
+    WaitForMembership --> [*]: timeout (error)
+
+    ClusterActive --> ClusterActive: monitor + add new peers
 ```
 
-## Why This Separation?
+### States
 
-**Previous model**: Nodes sent `JoinRequest` with attestation to the leader, who verified and added them.
+| State | Entry | Exit |
+|-------|-------|------|
+| **WaitForQuorum** | Startup | `trusted_count >= 2` |
+| **DiscoverCluster** | Quorum reached | Query peer `/health`; branch on cluster existence |
+| **CheckMutualReadiness** | No cluster found | Build ready set (mutual trust). If `>= 3` and lowest ID: bootstrap. Otherwise wait. |
+| **Bootstrap** | Lowest ready node_id | Jitter delay, re-verify, call `initialize_cluster()` |
+| **WaitForBootstrap** | Not lowest ready | Monitor peers; failover on 60s timeout |
+| **WaitForMembership** | Cluster exists, not member | Leader adds us via `add_peer()`; 300s timeout |
+| **ClusterActive** | Joined cluster | Leader monitors for new trusted peers |
 
-**Problems**:
-- RAFT layer coupled to attestation logic
-- Complex nonce management in RAFT module
-- Leader had to verify attestations (security-critical code in RAFT)
+## Mutual Readiness Protocol
 
-**New model**: RAFT doesn't know about attestation at all.
+Simple "lowest node_id bootstraps" fails when:
+- Node with lowest ID is unreachable (deadlock)
+- Node bootstraps before others are ready (premature 1-node cluster)
 
-**Benefits**:
-- RAFT code is simpler and easier to audit
-- Attestation logic is isolated in `PeerAttestationManager`
-- Network-level security via `Router` prevents any RPC to untrusted peers
-- OpenRaft's existing "unreachable peer" handling works automatically
+A node is "ready" when:
+1. Has attested enough peers (`>= MIN_PEERS`)
+2. Not in a cluster (`cluster_size == 0`)
+3. Responds to health checks
+4. **Trusts us** (mutual verification)
+
+```mermaid
+flowchart LR
+    A[Query peer /health] --> B{ready_for_bootstrap?}
+    B -->|no| X[Skip]
+    B -->|yes| C{peer trusts us?}
+    C -->|no| X
+    C -->|yes| D[Add to ready_set]
+```
+
+Bootstrap triggers when `ready_set.len() >= 3` and `self.node_id == min(ready_set)`.
+
+| Scenario | Outcome |
+|----------|---------|
+| Lowest ID node offline | Excluded from ready_set; next lowest bootstraps |
+| Lowest ID starts late | ready_set forms without it; joins later |
+| Asymmetric trust | Node excluded until mutual trust established |
+| Network partition | Only partition with quorum (3+) can bootstrap |
 
 ## Bootstrap Phases
 
-### Phase 1: Service Initialization
+### Phase 1: Initialization (~1-2s)
+1. Init logging, metrics
+2. Detect public IP (DHCP option 224)
+3. Compute `node_id` from IP
+4. Load/generate keypair
+5. Compute measurement hash (SHA256 of RTMRs)
+6. Init `TrustedPeerRegistry`
+7. Start API servers (health returns `BOOTSTRAPPING`)
+8. Start `PeerAttestationManager`
+9. Create `RaftNode`
+10. Start `RaftCoordinator`
 
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                     Node Startup                                 │
-│                                                                  │
-│  1. Initialize logging, metrics, Loki                           │
-│  2. Detect public IP (DHCP option 224)                          │
-│  3. Compute node_id from IP address                             │
-│  4. Load/generate node keypair                                  │
-│  5. Generate TDX attestation (if available)                     │
-│  6. Compute measurement hash (SHA256 of RTMRs)                  │
-│  7. Create empty TrustedPeerRegistry                            │
-│  8. Start API servers (in bootstrapping mode)                   │
-│                                                                  │
-└─────────────────────────────────────────────────────────────────┘
-```
+### Phase 2: Peer Attestation (continuous)
 
-Duration: ~1-2 seconds
-
-### Phase 2: Peer Discovery and Attestation
-
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                 PeerAttestationManager Loop                      │
-│                                                                  │
-│  ┌─────────────────────────────────────────────────────────┐    │
-│  │ 1. Query measurement registry for bootstrap nodes       │    │
-│  │ 2. Merge with gossip cache (if enabled)                 │    │
-│  │ 3. For each peer not yet trusted:                       │    │
-│  │    a. Check IP blacklist                                │    │
-│  │    b. Check backoff timer                               │    │
-│  │    c. Call verify_and_trust_peer()                      │    │
-│  │       - Request attestation from peer with nonce        │    │
-│  │       - Verify TDX quote (Intel DCAP)                   │    │
-│  │       - Verify nonce binding in report_data             │    │
-│  │       - Check measurement in registry whitelist         │    │
-│  │    d. On success: mark_trusted(node_id)                 │    │
-│  │    e. On failure: record_failure() with backoff         │    │
-│  │ 4. Sleep until next retry or 30 seconds                 │    │
-│  └─────────────────────────────────────────────────────────┘    │
-│                            │                                     │
-│                            ▼                                     │
-│  ┌─────────────────────────────────────────────────────────┐    │
-│  │ TrustedPeerRegistry grows as peers are attested         │    │
-│  └─────────────────────────────────────────────────────────┘    │
-│                                                                  │
-└─────────────────────────────────────────────────────────────────┘
-```
-
-This phase runs continuously in the background. Attestation is mutual - each node attests every other node.
+`PeerAttestationManager` loop:
+1. Query measurement registry for bootstrap nodes
+2. Merge with gossip cache
+3. For each untrusted peer:
+   - Check blacklist and backoff
+   - Request attestation with nonce
+   - Verify TDX quote (Intel DCAP)
+   - Verify nonce binding in `report_data`
+   - Check measurement whitelist
+   - Success: `mark_trusted(node_id)`
+   - Failure: exponential backoff
 
 ### Phase 3: Cluster Formation
 
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                     RaftCoordinator                              │
-│                                                                  │
-│  1. Wait for >= 2 trusted peers                                 │
-│                                                                  │
-│  2. Collect trusted peer addresses from registry                │
-│                                                                  │
-│  3. Discover existing cluster:                                  │
-│     - Query each peer's /health endpoint                        │
-│     - Look for cluster_size > 0 and leader_id                   │
-│                                                                  │
-│  4. Decision:                                                   │
-│     ┌─────────────────────────────────────────────────────┐     │
-│     │ Cluster EXISTS?                                      │     │
-│     │   YES: Add leader to Router, wait to be added        │     │
-│     │   NO:  Continue to bootstrap decision                │     │
-│     └─────────────────────────────────────────────────────┘     │
-│                                                                  │
-│  5. Bootstrap decision (if no cluster exists):                  │
-│     ┌─────────────────────────────────────────────────────┐     │
-│     │ Am I the LOWEST node_id?                             │     │
-│     │   YES: Initialize cluster with all trusted peers     │     │
-│     │   NO:  Wait for bootstrap node to form cluster       │     │
-│     └─────────────────────────────────────────────────────┘     │
-│                                                                  │
-└─────────────────────────────────────────────────────────────────┘
-```
+See state machine above. `RaftCoordinator` handles discovery, mutual readiness checks, and bootstrap coordination.
 
-**Why lowest node_id?**
+### Phase 4: Steady State
 
-- **Deterministic**: All nodes compute the same answer independently
-- **Stable**: Node IDs derived from IP addresses don't change
-- **No coordination**: No need to elect a "bootstrapper"
+**Leader**: heartbeats (500ms), log replication, monitors for new trusted peers, calls `add_peer()`.
 
-### Phase 4: RAFT Operations
+**Followers**: receive heartbeats, replicate logs, start election on timeout (1.5-3s).
 
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                        Steady State                              │
-│                                                                  │
-│  ┌─────────────────────────────────────────────────────────┐    │
-│  │                    LEADER                                │    │
-│  │  - Sends heartbeats every 500ms                         │    │
-│  │  - Replicates log entries                               │    │
-│  │  - Adds newly-attested peers via add_peer()             │    │
-│  │    (triggered by PeerAttestationManager)                │    │
-│  └─────────────────────────────────────────────────────────┘    │
-│                                                                  │
-│  ┌─────────────────────────────────────────────────────────┐    │
-│  │                   FOLLOWERS                              │    │
-│  │  - Receive heartbeats                                   │    │
-│  │  - Replicate log entries                                │    │
-│  │  - Start election if heartbeat timeout (1.5-3s)         │    │
-│  └─────────────────────────────────────────────────────────┘    │
-│                                                                  │
-│  ┌─────────────────────────────────────────────────────────┐    │
-│  │                    ROUTER                                │    │
-│  │  - All RPC passes through trust check                   │    │
-│  │  - Untrusted peers → Unreachable error                  │    │
-│  │  - OpenRaft handles unreachable peers automatically     │    │
-│  └─────────────────────────────────────────────────────────┘    │
-│                                                                  │
-└─────────────────────────────────────────────────────────────────┘
+**All**: Router trust-gates RPC, `PeerAttestationManager` continues attestation.
+
+## Adding a Node to Existing Cluster
+
+```mermaid
+sequenceDiagram
+    participant New as New Node
+    participant Leader
+    participant Registry
+
+    New->>Registry: Query bootstrap nodes
+    Registry-->>New: [Node IPs]
+    New->>Leader: Mutual attestation
+    Leader->>New: Mutual attestation
+    Note over New,Leader: Both call mark_trusted()
+    New->>Leader: /health query
+    Leader-->>New: cluster exists
+    Note over New: Enter WAIT_FOR_MEMBERSHIP
+    Note over Leader: RaftCoordinator sees new trusted peer
+    Leader->>New: add_peer()
+    Note over New: Become FOLLOWER
 ```
 
-## Adding a New Node to Existing Cluster
+New node doesn't "request to join". Once mutually attested, the leader's `RaftCoordinator` adds it automatically.
 
-When a new node starts and a cluster already exists:
-
-```
-┌─────────────┐     ┌─────────────┐     ┌─────────────┐
-│  New Node   │     │   Leader    │     │  Registry   │
-└──────┬──────┘     └──────┬──────┘     └──────┬──────┘
-       │                   │                   │
-       │ 1. Query bootstrap nodes              │
-       │ ──────────────────────────────────────▶
-       │                   │                   │
-       │◀───────────────── 2. [Node IPs]       │
-       │                   │                   │
-       │ 3. Mutual attestation                 │
-       │ ◀────────────────▶                    │
-       │                   │                   │
-       │ 4. Both mark_trusted()                │
-       │                   │                   │
-       │                   │                   │
-       │ 5. Leader's PeerAttestationManager    │
-       │    calls add_peer()                   │
-       │                   │                   │
-       │◀── 6. RAFT membership change ────────│
-       │                   │                   │
-       │ 7. New node is now LEARNER            │
-       │                   │                   │
-       │◀── 8. Log replication ────────────────│
-       │                   │                   │
-       │ 9. Promoted to FOLLOWER               │
-       │                   │                   │
-       ▼                   ▼                   ▼
-```
-
-Key insight: The new node doesn't need to "request to join". Once mutually attested:
-1. The leader's `PeerAttestationManager` automatically calls `add_peer()`
-2. The new node's Router allows RPC to/from the leader
-3. RAFT membership change happens automatically
-
-## Security Properties
+## Security
 
 ### Trust Gate
 
-The `Router` is the network-level security boundary:
-
 ```rust
-// In Router::send_rpc()
-if !self.trusted_peers.is_trusted(target).await {
+// Router::send_rpc()
+if !TrustedPeerRegistry::get().is_trusted(target).await {
     return Err(Unreachable("Peer not trusted"));
 }
 ```
 
-**Effect**: Untrusted peers cannot:
-- Receive heartbeats
-- Participate in elections
-- Receive log replication
-- Send any RAFT messages
+Untrusted peers cannot participate in RAFT (no heartbeats, elections, replication, or messages).
 
 ### Attestation Requirements
 
-A peer is only added to `TrustedPeerRegistry` after:
+Peer added to `TrustedPeerRegistry` only after:
+1. Valid TDX quote (Intel DCAP signature)
+2. Nonce binding (prevents replay)
+3. Measurement in whitelist
 
-1. **Valid TDX quote**: Intel DCAP signature verification passes
-2. **Nonce binding**: Nonce is properly bound to `report_data` (prevents replay)
-3. **Measurement whitelist**: RTMR hash is in the measurement registry
+### Split-Brain Prevention
+
+- Quorum: minimum 3 nodes to bootstrap
+- Mutual trust: both sides must attest
+- Deterministic: lowest `node_id` in ready set bootstraps
+- Race prevention: jitter + re-verification
 
 ### Blacklisting
 
-Peers that fail attestation due to malicious behavior are blacklisted:
-
-- Invalid TDX signature
-- Nonce mismatch (replay attack attempt)
-- Malformed attestation data
-
-Blacklisted IPs cannot reconnect for 24 hours (configurable).
+Invalid TDX signature, nonce mismatch, or malformed data triggers 24h blacklist.
 
 ## Failure Scenarios
 
-### Leader Failure
+| Scenario | Recovery |
+|----------|----------|
+| Bootstrap node crashes | Others timeout (60s), rebuild ready_set, next lowest bootstraps |
+| Leader failure | Followers detect missing heartbeats (1.5-3s), elect new leader |
+| Network partition | Only partition with quorum operates; others rejoin on heal |
+| Late-starting node | Discovers cluster via health, waits, leader adds via `add_peer()` |
+| Asymmetric trust | Node waits in ready_set check until mutual trust established |
 
-1. Followers detect missing heartbeats (1.5-3s timeout)
-2. One or more become CANDIDATE
-3. Election proceeds normally
-4. New leader elected
-5. New leader's `PeerAttestationManager` continues adding new peers
 
-### Network Partition
+## Health Endpoint
 
-1. Router blocks RPC to unreachable peers
-2. OpenRaft handles quorum calculations
-3. Partition with majority continues operating
-4. Minority partition cannot make progress
-5. On partition heal, logs are reconciled
-
-### Attestation Failure
-
-1. Transient errors (timeout, connection refused): Retry with exponential backoff
-2. Security errors (bad signature, nonce mismatch): Blacklist peer
-3. Policy errors (measurement not in registry): Skip peer, no blacklist
-
-## Configuration
-
-Key environment variables:
-
-```bash
-# Measurement Registry
-MEASUREMENT_REGISTRY_URL=http://registry:9000
-MEASUREMENT_NAMESPACE=guardian
-
-# Gossip Protocol (optional)
-GOSSIP_ENABLED=true
-GOSSIP_PULL_INTERVAL_SECS=300
-GOSSIP_MAX_PEERS_PER_MESSAGE=50
-
-# IP Blacklist
-IP_BLACKLIST_DURATION_SECS=86400  # 24 hours
-
-# RAFT Timing
-# (Configured in code)
-# heartbeat_interval: 500ms
-# election_timeout_min: 1500ms
-# election_timeout_max: 3000ms
+```json
+{
+  "node_id": 3232266772,
+  "status": "BOOTSTRAPPING | LEARNER | FOLLOWER | CANDIDATE | LEADER",
+  "term": 0,
+  "cluster_size": 0,
+  "trusted_peers": [3232266773, 3232266774],
+}
 ```
 
-## Metrics
-
-Key Prometheus metrics for monitoring bootstrap:
-
-```
-# Trusted peer count
-guardian_trusted_peers_count
-
-# Attestation attempts
-guardian_peer_attestation_attempts_total{result="success|failure"}
-
-# Cluster state
-guardian_raft_state{state="BOOTSTRAPPING|LEARNER|FOLLOWER|CANDIDATE|LEADER"}
-
-# Gossip activity
-guardian_gossip_peers_cached
-guardian_gossip_advertisements_received_total
-```
+| Field | Description |
+|-------|-------------|
+| `node_id` | Derived from IP |
+| `status` | RAFT state or `BOOTSTRAPPING` |
+| `term` | RAFT term (0 if bootstrapping) |
+| `cluster_size` | Voter count |
+| `trusted_peers` | Attested node_ids |

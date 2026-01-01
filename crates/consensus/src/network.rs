@@ -368,6 +368,10 @@ mod tests {
         assert!(!registry.is_trusted(999).await);
     }
 
+    fn test_addr(node: u8) -> std::net::SocketAddr {
+        format!("192.168.1.{}:8444", node).parse().unwrap()
+    }
+
     #[tokio::test]
     #[serial]
     async fn test_trust_check_trusted_peer() {
@@ -375,7 +379,9 @@ mod tests {
         let registry = TrustedPeerRegistry::get();
 
         // Mark node 123 as trusted
-        registry.mark_trusted(123).await;
+        registry
+            .mark_trusted(123, test_addr(123), test_addr(123))
+            .await;
 
         // Verify trust check passes
         assert!(registry.is_trusted(123).await);
@@ -388,7 +394,9 @@ mod tests {
         let registry = TrustedPeerRegistry::get();
 
         // Initially trust node 123
-        registry.mark_trusted(123).await;
+        registry
+            .mark_trusted(123, test_addr(123), test_addr(123))
+            .await;
         assert!(registry.is_trusted(123).await);
 
         // Revoke trust
@@ -403,7 +411,9 @@ mod tests {
         let registry = TrustedPeerRegistry::get();
 
         // Add peer via registry
-        registry.mark_trusted(456).await;
+        registry
+            .mark_trusted(456, test_addr(100), test_addr(100))
+            .await;
 
         // Router should see the trusted peer (uses same global singleton)
         assert!(registry.is_trusted(456).await);
@@ -414,7 +424,9 @@ mod tests {
         assert!(TrustedPeerRegistry::get().is_trusted(456).await);
 
         // Verify both routers have independent node maps but shared trust registry
-        router.add_node(1, "192.168.1.1:8444".parse().unwrap()).await;
+        router
+            .add_node(1, "192.168.1.1:8444".parse().unwrap())
+            .await;
         assert_eq!(router.nodes.read().await.len(), 1);
         assert_eq!(router2.nodes.read().await.len(), 0); // Independent node maps
     }

@@ -22,6 +22,7 @@
 //!
 //! See `docs/bootstrap_sequence.md` for the full cluster formation protocol.
 
+pub mod coordinator;
 pub mod error;
 pub mod guardian_state;
 pub mod keypair;
@@ -34,6 +35,7 @@ pub mod storage;
 pub mod types;
 
 // Re-exports
+pub use coordinator::RaftCoordinator;
 pub use error::{ConsensusError, ConsensusResult};
 pub use keypair::NodeKeypair;
 pub use network::Router;

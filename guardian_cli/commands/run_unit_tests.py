@@ -106,6 +106,7 @@ def main(launch_tui=True):
             cid=10,
             bios_path="~/nixos-tdx/guest-vm-result/OVMF_DEBUG.fd",
             disk_path="~/nixos-tdx/guest-vm-result/boot.img",
+            memory="16G",  # Extra RAM for compiling/linking tests
         )
 
         logger.info("⏳ Waiting for guest VM SSH...")
