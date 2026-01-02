@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import TypedDict
@@ -191,8 +192,14 @@ def ip_to_node_id(ip: str) -> int:
     return (int(parts[0]) << 24) | (int(parts[1]) << 16) | (int(parts[2]) << 8) | int(parts[3])
 
 
-def assert_mutual_trust(ips: list[str], state: ClusterState) -> None:
-    """Assert all nodes mutually trust each other."""
+def _check_mutual_trust(ips: list[str], state: ClusterState) -> tuple[bool, str | None]:
+    """
+    Check if all nodes mutually trust each other.
+
+    Returns:
+        (True, None) if all nodes trust each other
+        (False, error_message) if trust is incomplete
+    """
     node_ids = {ip_to_node_id(ip) for ip in ips}
 
     for ip in ips:
@@ -204,7 +211,58 @@ def assert_mutual_trust(ips: list[str], state: ClusterState) -> None:
         expected = node_ids - {my_id}
         missing = expected - trusted
         if missing:
-            raise AssertionError(f"Node {ip} (id={my_id}) missing trust for: {missing}")
+            return False, f"Node {ip} (id={my_id}) missing trust for: {missing}"
+
+    return True, None
+
+
+def assert_mutual_trust(
+    ips: list[str],
+    state: ClusterState | None = None,
+    timeout: float = 60.0,
+    poll_interval: float = 2.0,
+) -> ClusterState:
+    """
+    Assert all nodes mutually trust each other, with optional polling.
+
+    If state is provided and trust check passes immediately, returns immediately.
+    Otherwise, polls /health endpoints until mutual trust is established or timeout.
+
+    Args:
+        ips: List of node IPs that should mutually trust each other
+        state: Optional pre-fetched ClusterState (if None, will fetch)
+        timeout: Maximum seconds to wait for mutual trust (default: 60)
+        poll_interval: Seconds between polls (default: 2)
+
+    Returns:
+        ClusterState when mutual trust is established
+
+    Raises:
+        AssertionError: If mutual trust not established within timeout
+    """
+    # Try with provided state first
+    if state is not None:
+        ok, err = _check_mutual_trust(ips, state)
+        if ok:
+            return state
+
+    # Poll until success or timeout
+    deadline = time.time() + timeout
+    last_error: str | None = None
+
+    while time.time() < deadline:
+        try:
+            current_state = get_cluster_state(ips)
+            ok, err = _check_mutual_trust(ips, current_state)
+            if ok:
+                return current_state
+            last_error = err
+        except Exception as e:
+            last_error = str(e)
+
+        time.sleep(poll_interval)
+
+    raise AssertionError(f"Timeout waiting for mutual trust: {last_error}")
 
 
 def assert_single_leader(state: ClusterState) -> str:

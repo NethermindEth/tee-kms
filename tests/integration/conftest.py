@@ -4,6 +4,7 @@ PyTest fixtures for Guardian integration tests.
 This module provides fixtures for:
 - Cluster pool management for parallel testing
 - Test session tracking with dynamic log context
+- Log streaming and assertions via OpenObserve
 
 Uses shared fixtures from tests/conftest.py:
 - guardian_config: Configuration
@@ -11,21 +12,23 @@ Uses shared fixtures from tests/conftest.py:
 - worker_index: Numeric worker index
 """
 
-import pytest
-import requests
+import queue
 import sys
+import threading
 import time
 import uuid
-import queue
-import threading
+from datetime import datetime, timezone
 from pathlib import Path
+
+import pytest
+import requests
 
 # Ensure test utils are importable
 parent_dir = Path(__file__).parent.parent
 if str(parent_dir) not in sys.path:
     sys.path.insert(0, str(parent_dir))
 
-from typing import Optional
+from tests.utils.openobserve import LogStreamer, OpenObserveClient
 
 
 # Global cluster pool (thread-safe queue)
@@ -180,3 +183,58 @@ def test_session(request, allocated_cluster):
     print(f"Clearing log context for test: {test_name}")
     _set_log_context_sequential(cluster_ips, "test-id", None, timeout=5)
     _set_log_context_sequential(cluster_ips, "test-session-id", None, timeout=5)
+
+
+@pytest.fixture(scope="function")
+def log_streamer(test_session):
+    """
+    Streams logs from OpenObserve filtered by test-id.
+
+    Automatically starts streaming at test start and stops at test end.
+    Filters logs by the current test's test-id.
+
+    Usage:
+        def test_leader_election(log_streamer):
+            # ... trigger some action ...
+
+            # Wait for specific log pattern
+            log = log_streamer.wait_for_log(pattern="became leader", timeout=30)
+            assert log.level == "INFO"
+
+            # Wait for multiple logs
+            logs = log_streamer.wait_for_logs(count=3, pattern="peer verified")
+
+            # Get all captured logs
+            all_logs = log_streamer.get_logs()
+
+            # Filter by level
+            errors = log_streamer.get_logs(level="ERROR")
+
+            # Assert no errors occurred
+            log_streamer.assert_no_errors()
+    """
+    streamer = LogStreamer(
+        test_id=test_session["test_name"],
+        test_session_id=test_session["test_session_id"],
+        start_time=datetime.fromtimestamp(test_session["start_time"], tz=timezone.utc),
+    )
+    streamer.start()
+    yield streamer
+    streamer.stop()
+
+
+@pytest.fixture(scope="session")
+def openobserve_client():
+    """
+    OpenObserve client for direct log queries.
+
+    Use this for one-off queries outside of the streaming context.
+
+    Usage:
+        def test_something(openobserve_client):
+            logs = openobserve_client.query(
+                start_time=datetime.now(timezone.utc) - timedelta(minutes=5),
+                test_id="my_test",
+            )
+    """
+    return OpenObserveClient()

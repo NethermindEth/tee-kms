@@ -24,7 +24,7 @@ def tunnel():
 
 
 @tunnel.command()
-@click.option("--routes", "-r", multiple=True, default=["192.168.122.0/24"])
+@click.option("--routes", "-r", multiple=True, default=["192.168.122.0/24", "172.20.0.0/16"])
 @click.option("--daemon/--foreground", default=False)
 def start(routes, daemon):
     """Start sshuttle tunnel to TDX host"""

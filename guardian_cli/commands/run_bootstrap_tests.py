@@ -20,10 +20,12 @@ from guardian_cli.utils.vm_monitor import VMMonitor, VMStatus, VMState
 
 logger = logging.getLogger("guardian.bootstrap_tests")
 
-# Bootstrap tests use IPs 20-24 (same as integration but mutually exclusive via serial execution)
-BOOTSTRAP_VM_IPS = [f"192.168.122.{20 + i}" for i in range(5)]
-BOOTSTRAP_VM_MACS = [f"52:54:00:12:34:{20 + i:02x}" for i in range(5)]
-BOOTSTRAP_VM_CIDS = [20 + i for i in range(5)]
+# Bootstrap tests use IPs 20-29
+# Registry nodes: .20-.24 (in measurement registry, discoverable via registry)
+# Gossip nodes: .25-.29 (NOT in registry, must discover via gossip)
+REGISTRY_VM_IPS = [f"192.168.122.{20 + i}" for i in range(5)]  # .20-.24
+GOSSIP_VM_IPS = [f"192.168.122.{25 + i}" for i in range(5)]  # .25-.29
+ALL_VM_IPS = REGISTRY_VM_IPS + GOSSIP_VM_IPS
 HEALTH_PORT = 8443  # Port where attestation-service health endpoint is exposed
 
 
@@ -39,12 +41,13 @@ def get_bootstrap_tests_tab_conf(workspace: str):
         },
     ]
 
-    for vm_index in range(5):
+    # Registry VM tabs (.20-.26)
+    for octet in range(20, 27):
         tab_config.append(
             {
-                "name": f"VM-{vm_index + 1}",
+                "name": f".{octet}",
                 "command": "guardian",
-                "args": ["ssh", "-t", f"{vm_index + 20}", "-i", "hl -F -P --tail 1000 /var/log/guardian.log"],
+                "args": ["ssh", "-t", str(octet), "-i", "hl -F -P --tail 1000 /var/log/guardian.log"],
                 "default_mode": "scroll",
             }
         )
@@ -59,8 +62,20 @@ class TestMetrics:
         self.monitor = monitor
         self.phase = "Initializing..."
 
+    def _format_vm_line(self, vm, status_icons, state_display) -> str:
+        """Format a single VM status line."""
+        icon = status_icons.get(vm.status, "[dim]?[/dim]")
+        # If any health data is missing, gray out the entire line
+        if vm.node_state is None or vm.term is None or vm.verified_peers is None:
+            return f"{icon} [dim].{vm.ip.split('.')[-1]:<3} {'---':<9} T-- -P[/dim]"
+        else:
+            node_state = state_display.get(vm.node_state, f"[white]{vm.node_state:<9}[/white]")
+            term_str = f"[yellow]T{vm.term:<2}[/yellow]"
+            peers_str = f"[magenta]{vm.verified_peers}P[/magenta]"
+            return f"{icon} .{vm.ip.split('.')[-1]:<3} {node_state} {term_str} {peers_str}"
+
     def to_metrics_list(self):
-        """Convert VM states to table format with Term and Size columns."""
+        """Convert VM states to table format with two columns: Registry (.20-.24) and Gossip (.25-.29)."""
         # Map status to compact icon
         status_icons = {
             VMStatus.BOOTSTRAPPING: "[yellow]◐[/yellow]",
@@ -84,21 +99,30 @@ class TestMetrics:
             "INVALID": "[red]Invalid  [/red]",
         }
 
+        # Split VMs into registry (.20-.24) and gossip (.25-.29) groups
+        registry_vms = [vm for vm in self.monitor.vms if int(vm.ip.split(".")[-1]) < 25]
+        gossip_vms = [vm for vm in self.monitor.vms if int(vm.ip.split(".")[-1]) >= 25]
+
         lines = []
 
-        for vm in self.monitor.vms[:5]:  # Max 5 VMs
-            icon = status_icons.get(vm.status, "[dim]?[/dim]")
-            # If any health data is missing, gray out the entire line
-            if vm.node_state is None or vm.term is None or vm.verified_peers is None:
-                lines.append(f"{icon} [dim]{vm.ip:<15} {'---':<9} T-- -P[/dim]")
-            else:
-                node_state = state_display.get(vm.node_state, f"[white]{vm.node_state:<9}[/white]")
-                term_str = f"[yellow]T{vm.term:<2}[/yellow]"
-                peers_str = f"[magenta]{vm.verified_peers}P[/magenta]"
-                lines.append(f"{icon} {vm.ip:<15} {node_state} {term_str} {peers_str}")
+        # Display side by side (5 rows) with vertical separator
+        for i in range(5):
+            left = ""
+            right = ""
 
-        # Pad to 5 lines
-        return lines + [""] * (5 - len(lines))
+            if i < len(registry_vms):
+                left = self._format_vm_line(registry_vms[i], status_icons, state_display)
+            else:
+                left = " " * 28
+
+            if i < len(gossip_vms):
+                right = self._format_vm_line(gossip_vms[i], status_icons, state_display)
+            else:
+                right = ""
+
+            lines.append(f"{left} [dim]│[/dim] {right}")
+
+        return lines
 
 
 def main(launch_tui=True, test_name=None):
@@ -116,12 +140,16 @@ def main(launch_tui=True, test_name=None):
     config = load_config()
     workspace = config["paths"]["workspace"]
 
-    vm_states = [
-        VMState(
-            vm_id=f"VM-{i + 1}", ip=BOOTSTRAP_VM_IPS[i], health_url=f"http://{BOOTSTRAP_VM_IPS[i]}:{HEALTH_PORT}/health"
+    # Create VM states for both registry nodes (.20-.24) and gossip nodes (.25-.29)
+    vm_states = []
+    for i, ip in enumerate(REGISTRY_VM_IPS):
+        vm_states.append(
+            VMState(vm_id=f"VM-{ip.split('.')[-1]}", ip=ip, health_url=f"http://{ip}:{HEALTH_PORT}/health")
         )
-        for i in range(5)
-    ]
+    for i, ip in enumerate(GOSSIP_VM_IPS):
+        vm_states.append(
+            VMState(vm_id=f"VM-{ip.split('.')[-1]}", ip=ip, health_url=f"http://{ip}:{HEALTH_PORT}/health")
+        )
 
     # Initialize VM monitor
     monitor = VMMonitor(vm_states, check_interval=0.5, health_timeout=5)

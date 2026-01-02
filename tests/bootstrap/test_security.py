@@ -45,7 +45,7 @@ def test_mismatched_measurements_rejected(cluster_ips):
     rogue_ips = cluster_ips[3:5]
     all_ips = cluster_ips[:5]
 
-    kill_vms(all_ips)
+    kill_vms(cluster_ips)
 
     # Launch legitimate nodes with standard config
     print(f"Launching legitimate nodes: {legitimate_ips}")

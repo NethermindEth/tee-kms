@@ -8,6 +8,7 @@ before it will form a cluster (see crates/consensus/src/coordinator.rs).
 import time
 
 import pytest
+import requests
 
 from guardian_cli.utils.vm_monitor import VMState, VMStatus
 from tests.helpers import (
@@ -112,84 +113,148 @@ def test_progressive_bootstrap(cluster_ips):
         monitor.stop()
 
 
+def get_gossip_peers(ip: str, timeout: int = 5) -> list[dict]:
+    """Get peer advertisements from a node's gossip cache via /guardian_node/peers."""
+    response = requests.get(f"http://{ip}:8443/guardian_node/peers", timeout=timeout)
+    response.raise_for_status()
+    return response.json().get("peers", [])
+
+
+def wait_for_peer_in_gossip(
+    query_ip: str,
+    target_ip: str,
+    timeout: float = 60.0,
+    poll_interval: float = 2.0,
+) -> dict:
+    """
+    Wait for a target IP to appear in a node's gossip peer list.
+
+    Args:
+        query_ip: IP of node to query /guardian_node/peers
+        target_ip: IP we expect to find in the peer list
+        timeout: Max seconds to wait
+        poll_interval: Seconds between polls
+
+    Returns:
+        The peer advertisement dict for target_ip
+
+    Raises:
+        TimeoutError: If target_ip not found in gossip peers within timeout
+    """
+    deadline = time.time() + timeout
+
+    while time.time() < deadline:
+        try:
+            peers = get_gossip_peers(query_ip)
+            for peer in peers:
+                # PeerAdvertisement has api_address as "IP:PORT" format
+                api_addr = peer.get("api_address", "")
+                peer_ip = api_addr.split(":")[0] if ":" in api_addr else ""
+                if peer_ip == target_ip:
+                    return peer
+        except Exception:
+            pass
+        time.sleep(poll_interval)
+
+    raise TimeoutError(f"Timeout: {target_ip} not found in {query_ip}'s gossip peers")
+
+
 @pytest.mark.bootstrap
 def test_gossip_peer_discovery(cluster_ips):
     """
-    Verify gossip protocol broadcasts peer information correctly.
+    Verify gossip protocol enables nodes NOT in the measurement registry to join,
+    and that registry nodes learn about gossip-only nodes.
+
+    The measurement registry only contains .20-.24 IPs. Nodes .25-.29 are NOT
+    in the registry and can only discover the cluster via gossip protocol.
 
     This test:
-    1. Launches initial 3-node cluster
-    2. Launches 2 additional nodes
-    3. Verifies all nodes discover each other via gossip
-    4. Checks trusted_peers lists are complete on all nodes
+    1. Launches .20-.22 to form initial 3-node cluster (registry nodes)
+    2. Launches .25 (gossip-only node, NOT in registry)
+    3. Verifies .25 discovers cluster via gossip and joins as FOLLOWER
+    4. Verifies registry node (.22) has .25 in its /guardian_node/peers
+       (proves gossip propagated the non-registry node's advertisement)
 
     Verifies:
-    - Gossip propagates peer advertisements
-    - All nodes eventually know about all other nodes
-    - trusted_peers list is complete and consistent
+    - Gossip protocol broadcasts peer advertisements
+    - Nodes not in registry can discover cluster via gossip
+    - Registry nodes learn about non-registry nodes via gossip
+    - Trust is established bidirectionally
     """
-    test_ips = cluster_ips[:5]
+    # Registry nodes: .20-.22 (in measurement registry)
+    registry_ips = cluster_ips[:3]  # .20, .21, .22
+    # Gossip-only node: .25 (NOT in measurement registry, must use gossip)
+    gossip_ip = cluster_ips[5]  # .25
+
+    all_ips = registry_ips + [gossip_ip]
+
     kill_vms(cluster_ips)
 
-    # Launch initial 3-node cluster
-    initial_ips = test_ips[:3]
-    monitor = create_monitor(initial_ips)
-    launch_vms(initial_ips)
+    # Launch registry nodes first to form cluster
+    monitor = create_monitor(registry_ips)
+    launch_vms(registry_ips)
 
     try:
-        set_log_context(initial_ips, "test-id", "test_gossip_peer_discovery", monitor)
+        set_log_context(registry_ips, "test-id", "test_gossip_peer_discovery", monitor)
         operational = (VMStatus.LEADER, VMStatus.FOLLOWER, VMStatus.CANDIDATE)
         for vm in monitor.vms:
             monitor.wait_for_status(vm, operational, timeout=120)
 
-        # Verify initial cluster
-        initial_state = get_cluster_state(initial_ips)
+        # Verify initial cluster formed
+        initial_state = get_cluster_state(registry_ips)
         assert_single_leader(initial_state)
         assert_cluster_size(initial_state, expected=3)
-        print("Initial 3-node cluster formed")
+        print(f"Initial 3-node cluster formed (registry nodes): {registry_ips}")
 
-        # Launch remaining 2 nodes simultaneously
-        remaining_ips = test_ips[3:5]
-        print(f"Launching remaining nodes: {remaining_ips}")
-        launch_vms(remaining_ips)
+        # Now launch gossip-only node (.25)
+        # This node is NOT in the measurement registry, so it must:
+        # 1. Discover peers via gossip advertisements from .20-.22
+        # 2. Attest with those peers
+        # 3. Join the cluster
+        print(f"Launching gossip-only node: {gossip_ip}")
+        launch_vms([gossip_ip])
 
-        # Add to monitor
-        for ip in remaining_ips:
-            monitor.vms.append(
-                VMState(
-                    vm_id=f"VM-{ip.split('.')[-1]}",
-                    ip=ip,
-                    health_url=f"http://{ip}:8443/health",
-                )
+        # Add gossip node to monitor
+        monitor.vms.append(
+            VMState(
+                vm_id=f"VM-{gossip_ip.split('.')[-1]}",
+                ip=gossip_ip,
+                health_url=f"http://{gossip_ip}:8443/health",
             )
-            set_log_context(ip, "test-id", "test_gossip_peer_discovery", monitor)
+        )
+        set_log_context(gossip_ip, "test-id", "test_gossip_peer_discovery", monitor)
 
-        # Wait for all nodes to become operational
-        for vm in monitor.vms:
-            monitor.wait_for_status(vm, operational, timeout=120)
+        # Wait for gossip node to join cluster as FOLLOWER
+        # This proves gossip worked - the node couldn't have found the cluster otherwise
+        gossip_vm = monitor.vms[-1]
+        monitor.wait_for_status(gossip_vm, VMStatus.FOLLOWER, timeout=120)
+        print(f"Gossip node {gossip_ip} joined cluster as FOLLOWER")
 
-        # Give gossip time to propagate (gossip interval is typically a few seconds)
-        time.sleep(5)
-
-        # Verify all nodes have complete trusted_peers lists
-        final_state = get_cluster_state(test_ips)
+        # Verify final cluster state
+        final_state = get_cluster_state(all_ips)
         assert_single_leader(final_state)
-        assert_cluster_size(final_state, expected=5)
+        assert_cluster_size(final_state, expected=4)
 
-        # Verify mutual trust - this implicitly tests gossip worked
-        # because nodes need to discover and attest each other
-        assert_mutual_trust(test_ips, final_state)
+        # Verify mutual trust between all nodes (registry + gossip)
+        # This proves bidirectional attestation worked
+        assert_mutual_trust(all_ips, final_state)
 
-        # Additional check: verify each node's trusted_peers contains exactly 4 peers
-        # (all nodes except self)
-        for ip in test_ips:
-            health = final_state.health[ip]
-            trusted_count = len(health["trusted_peers"])
-            assert trusted_count == 4, (
-                f"Node {ip} should trust 4 peers, trusts {trusted_count}: {health['trusted_peers']}"
-            )
+        # Verify gossip node trusts exactly 3 peers (the registry nodes)
+        gossip_health = final_state.health[gossip_ip]
+        assert gossip_health["status"] == "FOLLOWER", f"Gossip node should be FOLLOWER, got {gossip_health['status']}"
+        assert len(gossip_health["trusted_peers"]) == 3, (
+            f"Gossip node should trust 3 peers, trusts {len(gossip_health['trusted_peers'])}"
+        )
 
-        print("All nodes discovered and trust each other via gossip")
+        # KEY TEST: Verify registry node (.22) has learned about .25 via gossip
+        # This proves gossip propagated the non-registry node's advertisement back
+        # to nodes that wouldn't have discovered it via the central registry
+        registry_node = registry_ips[2]  # .22
+        print(f"Verifying {registry_node} has {gossip_ip} in gossip peers...")
+        peer_ad = wait_for_peer_in_gossip(registry_node, gossip_ip, timeout=30)
+        print(f"Registry node {registry_node} learned about {gossip_ip} via gossip: {peer_ad.get('api_address')}")
+
+        print(f"Gossip test passed: {gossip_ip} discovered cluster and was propagated via gossip")
 
     finally:
         monitor.stop()
