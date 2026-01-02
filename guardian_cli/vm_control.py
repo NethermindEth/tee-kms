@@ -23,7 +23,9 @@ def vm():
 @click.option("--target", "-t", required=True, help="Target IP (e.g., '20', '192.168.122.20')")
 @click.option("--bios", "-b", help="BIOS path (default: workspace/test-vm-result/OVMF_DEBUG.fd)")
 @click.option("--disk", "-d", help="Disk image path (default: workspace/test-vm-result/boot.img)")
-def launch(target, bios, disk):
+@click.option("--memory", "-m", default="8G", help="Memory allocation (default: 8G)")
+@click.option("--cpus", "-c", default=4, type=int, help="Number of CPUs (default: 4)")
+def launch(target, bios, disk, memory, cpus):
     """Launch a test VM
 
     The --target flag accepts either a full IP address or just the last octet.
@@ -33,6 +35,7 @@ def launch(target, bios, disk):
         guardian vm launch --target 20                 # Launch VM at 192.168.122.20
         guardian vm launch -t 192.168.122.21           # Launch VM at .21
         guardian vm launch -t 22                       # Launch VM at .22
+        guardian vm launch -t 20 --memory 6G --cpus 3  # Custom resources
     """
     from guardian_cli.utils import load_config
     from guardian_cli.utils.vm import launch_vm, parse_vm_target
@@ -47,7 +50,7 @@ def launch(target, bios, disk):
     bios_path = bios or f"{workspace}/test-vm-result/OVMF_DEBUG.fd"
     disk_path = disk or f"{workspace}/test-vm-result/boot.img"
 
-    click.echo(f"🚀 Launching {vm.name} (IP: {vm.ip}, MAC: {vm.mac}, CID: {vm.cid})...")
+    click.echo(f"🚀 Launching {vm.name} (IP: {vm.ip}, MAC: {vm.mac}, CID: {vm.cid}, memory={memory}, cpus={cpus})...")
 
     try:
         launch_vm(
@@ -58,6 +61,8 @@ def launch(target, bios, disk):
             cid=vm.cid,
             bios_path=bios_path,
             disk_path=disk_path,
+            memory=memory,
+            cpus=cpus,
         )
         click.echo(f"✅ {vm.name} launched successfully")
     except Exception as e:
