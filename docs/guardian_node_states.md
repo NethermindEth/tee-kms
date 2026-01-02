@@ -185,7 +185,7 @@ Terminal state for nodes that cannot operate due to security or configuration is
 **Endpoints:**
 - `/health` - Returns failed status with error reason
 - `/metrics` - Basic metrics
-- `/node/attestation/{nonce}` - Can still generate attestation for debugging
+- `/guardian_node/attestation/{nonce}` - Can still generate attestation for debugging
 
 **This is a terminal security state. The node will not automatically recover.**
 

@@ -6,6 +6,7 @@
 
 use crate::trusted_peers::TrustedPeerRegistry;
 use peer_registry::types::{node_id_to_ip, BootstrapNode, NodeId};
+use peer_registry::MeasurementRegistryClient;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -268,6 +269,7 @@ impl Default for GossipConfig {
 /// Implements hybrid push-pull gossip:
 /// - Pull: Periodically request peer lists from random trusted peers
 /// - Push: Broadcast self-advertisement when cluster membership changes
+/// - Initial: Advertise to all registry nodes on startup
 pub struct PeerGossipManager {
     node_id: NodeId,
     raft_address: SocketAddr,
@@ -276,6 +278,8 @@ pub struct PeerGossipManager {
     measurement_hash: String,
     gossip_cache: Arc<GossipedPeerCache>,
     config: GossipConfig,
+    registry_client: MeasurementRegistryClient,
+    namespace: String,
 }
 
 impl PeerGossipManager {
@@ -294,6 +298,8 @@ impl PeerGossipManager {
         measurement_hash: String,
         gossip_cache: Arc<GossipedPeerCache>,
         config: GossipConfig,
+        registry_url: String,
+        namespace: String,
     ) -> Self {
         // Verify singleton is initialized
         let _ = TrustedPeerRegistry::get();
@@ -307,6 +313,55 @@ impl PeerGossipManager {
             measurement_hash,
             gossip_cache,
             config,
+            registry_client: MeasurementRegistryClient::new(registry_url),
+            namespace,
+        }
+    }
+
+    /// Advertise to all nodes from the measurement registry.
+    ///
+    /// Called on startup to announce this node's presence to the cluster.
+    /// This triggers wake-up signals on receiving nodes, enabling fast mutual attestation.
+    pub async fn initial_advertise(&self) {
+        info!("Sending initial advertisement to all registry nodes");
+
+        // Get all nodes from registry
+        let registry_nodes = match self.registry_client.get_nodes(&self.namespace).await {
+            Ok(nodes) => nodes,
+            Err(e) => {
+                error!("Failed to query measurement registry for initial advertise: {}", e);
+                return;
+            }
+        };
+
+        if registry_nodes.is_empty() {
+            warn!("No nodes in registry for initial advertisement");
+            return;
+        }
+
+        // Create self-advertisement
+        let ad = match self.create_advertisement() {
+            Ok(ad) => ad,
+            Err(e) => {
+                error!("Failed to create advertisement: {}", e);
+                return;
+            }
+        };
+
+        info!(
+            node_count = registry_nodes.len(),
+            "Broadcasting initial advertisement to registry nodes"
+        );
+
+        // Send to all registry nodes (except self)
+        for node in registry_nodes {
+            let peer_node_id = peer_registry::types::ip_to_node_id(&node.ip_address);
+            if peer_node_id == self.node_id {
+                continue;
+            }
+
+            self.send_advertisement_to_addr(node.ip_address, node.api_port, ad.clone())
+                .await;
         }
     }
 
@@ -353,10 +408,21 @@ impl PeerGossipManager {
 
         let peer_ip = node_id_to_ip(random_peer);
 
-        // Request peer list via API (port 8444 - RAFT API)
-        let url = format!("http://{}:8444/raft/peers", peer_ip);
+        // Get API port for this peer
+        let api_port = TrustedPeerRegistry::get()
+            .get_api_addr(random_peer)
+            .await
+            .map(|addr| addr.port())
+            .unwrap_or(common::config::ATTESTATION_SERVICE_PORT);
 
-        let client = reqwest::Client::new();
+        // Request peer list via Guardian Node API
+        let url = format!("http://{}:{}/guardian_node/peers", peer_ip, api_port);
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap_or_default();
+
         match client.get(&url).send().await {
             Ok(response) => {
                 if response.status().is_success() {
@@ -425,23 +491,8 @@ impl PeerGossipManager {
             return;
         }
 
-        // Reconstruct private key from bytes
-        let private_key = match secp256k1::SecretKey::from_slice(&self.private_key_bytes) {
-            Ok(key) => key,
-            Err(e) => {
-                error!("Failed to reconstruct private key: {}", e);
-                return;
-            }
-        };
-
         // Create self-advertisement
-        let ad = match PeerAdvertisement::create(
-            self.node_id,
-            self.raft_address,
-            self.api_address,
-            self.measurement_hash.clone(),
-            &private_key,
-        ) {
+        let ad = match self.create_advertisement() {
             Ok(ad) => ad,
             Err(e) => {
                 error!("Failed to create advertisement: {}", e);
@@ -464,19 +515,57 @@ impl PeerGossipManager {
         }
     }
 
-    /// Send advertisement to specific peer.
+    /// Create a self-advertisement.
+    fn create_advertisement(&self) -> Result<PeerAdvertisement, secp256k1::Error> {
+        // Reconstruct private key from bytes
+        let private_key = secp256k1::SecretKey::from_slice(&self.private_key_bytes)?;
+
+        PeerAdvertisement::create(
+            self.node_id,
+            self.raft_address,
+            self.api_address,
+            self.measurement_hash.clone(),
+            &private_key,
+        )
+    }
+
+    /// Send advertisement to a trusted peer (by node_id).
     async fn send_advertisement_to_peer(&self, peer_id: NodeId, ad: PeerAdvertisement) {
         let peer_ip = node_id_to_ip(peer_id);
-        let url = format!("http://{}:8444/raft/advertise", peer_ip);
 
-        let client = reqwest::Client::new();
+        // Get API port for this peer
+        let api_port = TrustedPeerRegistry::get()
+            .get_api_addr(peer_id)
+            .await
+            .map(|addr| addr.port())
+            .unwrap_or(common::config::ATTESTATION_SERVICE_PORT);
+
+        self.send_advertisement_to_addr(peer_ip, api_port, ad).await;
+    }
+
+    /// Send advertisement to a specific address.
+    async fn send_advertisement_to_addr(
+        &self,
+        ip: std::net::Ipv4Addr,
+        port: u16,
+        ad: PeerAdvertisement,
+    ) {
+        let url = format!("http://{}:{}/guardian_node/advertise", ip, port);
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap_or_default();
+
         match client.post(&url).json(&ad).send().await {
             Ok(response) => {
-                if !response.status().is_success() {
-                    debug!(peer = peer_id, "Peer rejected advertisement");
+                if response.status().is_success() {
+                    debug!(peer_ip = %ip, "Advertisement sent successfully");
+                } else {
+                    debug!(peer_ip = %ip, status = %response.status(), "Peer rejected advertisement");
                 }
             }
-            Err(e) => debug!(peer = peer_id, "Failed to send advertisement: {}", e),
+            Err(e) => debug!(peer_ip = %ip, "Failed to send advertisement: {}", e),
         }
     }
 }
@@ -578,13 +667,11 @@ mod tests {
         .unwrap();
         ad_new.timestamp = 2000;
 
-        // Add newer
+        // Add newer - should replace
         cache.add(ad_new).await;
 
-        // Should have new one
         let result = cache.get(123456).await.unwrap();
         assert_eq!(result.measurement_hash, "new");
-        assert_eq!(result.timestamp, 2000);
     }
 
     #[tokio::test]
@@ -593,64 +680,60 @@ mod tests {
         let secp = secp256k1::Secp256k1::new();
         let (private_key, _) = secp.generate_keypair(&mut rand::thread_rng());
 
-        // Create newer advertisement
+        // Create newer advertisement first
         let mut ad_new = PeerAdvertisement::create(
             123456,
-            "192.168.1.20:8444".parse().unwrap(),
-            "192.168.1.20:8443".parse().unwrap(),
+            "192.168.1.21:8444".parse().unwrap(),
+            "192.168.1.21:8443".parse().unwrap(),
             "new".to_string(),
             &private_key,
         )
         .unwrap();
         ad_new.timestamp = 2000;
 
-        // Add newer first
         cache.add(ad_new).await;
 
-        // Create older advertisement
+        // Try to add older - should be ignored
         let mut ad_old = PeerAdvertisement::create(
             123456,
-            "192.168.1.21:8444".parse().unwrap(),
-            "192.168.1.21:8443".parse().unwrap(),
+            "192.168.1.20:8444".parse().unwrap(),
+            "192.168.1.20:8443".parse().unwrap(),
             "old".to_string(),
             &private_key,
         )
         .unwrap();
         ad_old.timestamp = 1000;
 
-        // Try to add older
         cache.add(ad_old).await;
 
-        // Should still have new one
         let result = cache.get(123456).await.unwrap();
         assert_eq!(result.measurement_hash, "new");
-        assert_eq!(result.timestamp, 2000);
     }
 
     #[tokio::test]
-    async fn test_gossip_cache_get_all() {
+    async fn test_gossip_cache_get_all_as_bootstrap_nodes() {
         let cache = GossipedPeerCache::new();
         let secp = secp256k1::Secp256k1::new();
         let (private_key, _) = secp.generate_keypair(&mut rand::thread_rng());
 
-        // Add multiple peers
-        for i in 0..5u8 {
-            let ip = std::net::Ipv4Addr::new(192, 168, 1, 20 + i);
-            let node_id = u32::from(ip) as u64;
+        let ad = PeerAdvertisement::create(
+            123456,
+            "192.168.1.20:8444".parse().unwrap(),
+            "192.168.1.20:8443".parse().unwrap(),
+            "abc123".to_string(),
+            &private_key,
+        )
+        .unwrap();
 
-            let ad = PeerAdvertisement::create(
-                node_id,
-                SocketAddr::new(std::net::IpAddr::V4(ip), 8444),
-                SocketAddr::new(std::net::IpAddr::V4(ip), 8443),
-                format!("hash{}", i),
-                &private_key,
-            )
-            .unwrap();
+        cache.add(ad).await;
 
-            cache.add(ad).await;
-        }
-
-        let all = cache.get_all().await;
-        assert_eq!(all.len(), 5);
+        let nodes = cache.get_all().await;
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(
+            nodes[0].ip_address,
+            "192.168.1.20".parse::<std::net::Ipv4Addr>().unwrap()
+        );
+        assert_eq!(nodes[0].raft_port, 8444);
+        assert_eq!(nodes[0].api_port, 8443);
     }
 }

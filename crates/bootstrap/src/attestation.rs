@@ -8,6 +8,7 @@
 //! 1. Discovers peers via measurement registry and gossip
 //! 2. Performs TDX attestation verification
 //! 3. Updates [`TrustedPeerRegistry`] on success
+//! 4. Responds to wake-up signals for immediate attestation of specific peers
 //!
 //! # Security Model
 //!
@@ -16,8 +17,9 @@
 //! │                    PeerAttestationManager                        │
 //! │                                                                  │
 //! │  1. Discovery: Query registry + gossip cache                    │
-//! │  2. Attestation: peer_registry::verify_peer()                   │
-//! │  3. Trust: TrustedPeerRegistry.mark_trusted()                   │
+//! │  2. Wake-up: Receive signals from GuardianNodeApi               │
+//! │  3. Attestation: peer_registry::verify_peer()                   │
+//! │  4. Trust: TrustedPeerRegistry.mark_trusted()                   │
 //! │                                                                  │
 //! └─────────────────────────────────────────────────────────────────┘
 //!                               │
@@ -30,14 +32,22 @@
 //! ```
 
 use crate::gossip::GossipedPeerCache;
+use crate::guardian_node_api::GuardianNodeApiState;
 use crate::trusted_peers::TrustedPeerRegistry;
 use peer_registry::types::{ip_to_node_id, BootstrapNode, NodeId};
 use peer_registry::{IPBlacklist, MeasurementRegistryClient};
 use std::collections::{HashMap, HashSet};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
+
+/// Default interval for attestation cycles when no retries pending.
+const DEFAULT_ATTESTATION_INTERVAL_SECS: u64 = 10;
+
+/// Interval for clearing the recent wake-ups dedup set.
+const WAKE_UP_DEDUP_CLEAR_INTERVAL_SECS: u64 = 5;
 
 /// Retry state for peer attestation attempts
 struct PeerRetryState {
@@ -96,8 +106,9 @@ pub struct AttestationResult {
 ///
 /// Runs as a background task, continuously:
 /// 1. Discovering peers from registry and gossip
-/// 2. Attempting attestation with exponential backoff
-/// 3. Updating trusted peer registry on success
+/// 2. Receiving wake-up signals from GuardianNodeApi for immediate attestation
+/// 3. Attempting attestation with exponential backoff
+/// 4. Updating trusted peer registry on success
 ///
 /// Uses the global `TrustedPeerRegistry` singleton (must be initialized before creating).
 pub struct PeerAttestationManager {
@@ -107,6 +118,10 @@ pub struct PeerAttestationManager {
     retry_states: HashMap<NodeId, PeerRetryState>,
     gossip_cache: Option<Arc<GossipedPeerCache>>,
     ip_blacklist: Option<Arc<IPBlacklist>>,
+    wake_up_rx: Option<mpsc::Receiver<Ipv4Addr>>,
+    api_state: Option<GuardianNodeApiState>,
+    /// IPs that have been processed via wake-up in this cycle (dedup).
+    pending_wake_ups: HashSet<Ipv4Addr>,
 }
 
 impl PeerAttestationManager {
@@ -115,11 +130,7 @@ impl PeerAttestationManager {
     /// # Panics
     ///
     /// Panics if `TrustedPeerRegistry::init()` was not called first.
-    pub fn new(
-        node_id: NodeId,
-        registry_url: String,
-        namespace: String,
-    ) -> Self {
+    pub fn new(node_id: NodeId, registry_url: String, namespace: String) -> Self {
         // Verify singleton is initialized
         let _ = TrustedPeerRegistry::get();
 
@@ -130,10 +141,13 @@ impl PeerAttestationManager {
             retry_states: HashMap::new(),
             gossip_cache: None,
             ip_blacklist: None,
+            wake_up_rx: None,
+            api_state: None,
+            pending_wake_ups: HashSet::new(),
         }
     }
 
-    /// Create manager with gossip support.
+    /// Create manager with gossip and wake-up support.
     ///
     /// # Panics
     ///
@@ -144,6 +158,8 @@ impl PeerAttestationManager {
         namespace: String,
         gossip_cache: Arc<GossipedPeerCache>,
         ip_blacklist: Arc<IPBlacklist>,
+        wake_up_rx: mpsc::Receiver<Ipv4Addr>,
+        api_state: GuardianNodeApiState,
     ) -> Self {
         // Verify singleton is initialized
         let _ = TrustedPeerRegistry::get();
@@ -155,27 +171,95 @@ impl PeerAttestationManager {
             retry_states: HashMap::new(),
             gossip_cache: Some(gossip_cache),
             ip_blacklist: Some(ip_blacklist),
+            wake_up_rx: Some(wake_up_rx),
+            api_state: Some(api_state),
+            pending_wake_ups: HashSet::new(),
         }
     }
 
     /// Run the attestation manager forever.
+    ///
+    /// Uses `select!` to handle both:
+    /// - Wake-up signals from GuardianNodeApi (immediate attestation)
+    /// - Periodic attestation cycles (registry + gossip discovery)
     pub async fn run(mut self) -> ! {
         info!("Peer attestation manager started");
 
-        loop {
-            self.attestation_cycle().await;
+        let mut last_dedup_clear = Instant::now();
 
-            // Calculate next wakeup time
-            let next_wakeup = self
+        loop {
+            // Calculate next wakeup time for periodic cycle
+            let next_cycle = self
                 .retry_states
                 .values()
                 .map(|s| s.next_retry)
                 .min()
-                .unwrap_or_else(|| Instant::now() + Duration::from_secs(30));
+                .unwrap_or_else(|| {
+                    Instant::now() + Duration::from_secs(DEFAULT_ATTESTATION_INTERVAL_SECS)
+                });
 
-            let sleep_duration = next_wakeup.saturating_duration_since(Instant::now());
-            tokio::time::sleep(sleep_duration.max(Duration::from_secs(1))).await;
+            let sleep_duration = next_cycle
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_secs(1));
+
+            // Handle wake-ups or periodic cycle
+            if let Some(ref mut wake_up_rx) = self.wake_up_rx {
+                tokio::select! {
+                    // Wake-up signal received - immediate attestation for specific peer
+                    Some(ip) = wake_up_rx.recv() => {
+                        self.handle_wake_up(ip).await;
+                    }
+                    // Periodic attestation cycle
+                    _ = tokio::time::sleep(sleep_duration) => {
+                        self.attestation_cycle().await;
+                    }
+                }
+            } else {
+                // No wake-up channel, just do periodic cycles
+                tokio::time::sleep(sleep_duration).await;
+                self.attestation_cycle().await;
+            }
+
+            // Periodically clear dedup sets
+            if last_dedup_clear.elapsed()
+                >= Duration::from_secs(WAKE_UP_DEDUP_CLEAR_INTERVAL_SECS)
+            {
+                self.pending_wake_ups.clear();
+                if let Some(ref api_state) = self.api_state {
+                    api_state.clear_recent_wake_ups().await;
+                }
+                last_dedup_clear = Instant::now();
+            }
         }
+    }
+
+    /// Handle a wake-up signal for immediate attestation of a specific peer.
+    async fn handle_wake_up(&mut self, ip: Ipv4Addr) {
+        // Dedup - skip if we already processed this IP recently
+        if self.pending_wake_ups.contains(&ip) {
+            debug!(peer_ip = %ip, "Already processed wake-up for this IP, skipping");
+            return;
+        }
+        self.pending_wake_ups.insert(ip);
+
+        let node_id = ip_to_node_id(&ip);
+
+        // Skip if already trusted
+        if TrustedPeerRegistry::get().is_trusted(node_id).await {
+            debug!(peer_ip = %ip, node_id = node_id, "Peer already trusted, skipping wake-up");
+            return;
+        }
+
+        info!(peer_ip = %ip, node_id = node_id, "Wake-up received, attempting immediate attestation");
+
+        // Create a BootstrapNode for this IP with default ports
+        let peer = BootstrapNode {
+            ip_address: ip,
+            raft_port: common::config::CONSENSUS_API_PORT,
+            api_port: common::config::ATTESTATION_SERVICE_PORT,
+        };
+
+        self.try_attest_peer(&peer).await;
     }
 
     /// Run a single attestation cycle - discover and attest peers.

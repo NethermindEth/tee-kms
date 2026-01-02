@@ -268,8 +268,11 @@ dependencies = [
 name = "bootstrap"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "async-trait",
  "attestation",
+ "axum",
+ "base64 0.22.1",
  "chrono",
  "common",
  "hex",
@@ -283,6 +286,8 @@ dependencies = [
  "sha2",
  "thiserror",
  "tokio",
+ "tower 0.4.13",
+ "tower-http 0.6.8",
  "tracing",
 ]
 

@@ -24,6 +24,7 @@ serde_json = { workspace = true }
 
 # Error handling
 thiserror = { workspace = true }
+anyhow = "1.0"
 
 # Logging
 tracing = { workspace = true }
@@ -35,6 +36,12 @@ hex = "0.4"
 
 # HTTP client
 reqwest = { version = "0.11", features = ["json"] }
+
+# HTTP server
+axum = "0.7"
+tower = { version = "0.4", features = ["timeout"] }
+tower-http = { version = "0.6", features = ["trace"] }
+base64 = "0.22"
 
 # Async utilities
 async-trait = "0.1"

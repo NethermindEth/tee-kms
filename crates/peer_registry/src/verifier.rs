@@ -9,7 +9,7 @@
 //! ```text
 //! Verifier (us)                         Candidate (peer)
 //!     |                                      |
-//!     |-- GET /node/attestation/{nonce} --->|
+//!     |-- GET /guardian_node/attestation/{nonce} --->|
 //!     |                                      | Generate TDX quote
 //!     |                                      | with nonce in report_data
 //!     |<--- AttestationResponse ------------|
@@ -196,7 +196,7 @@ async fn request_attestation(
     api_port: u16,
     nonce_hex: &str,
 ) -> Result<AttestationResponse, VerificationError> {
-    let url = format!("http://{peer_ip}:{api_port}/node/attestation/{nonce_hex}");
+    let url = format!("http://{peer_ip}:{api_port}/guardian_node/attestation/{nonce_hex}");
 
     debug!(url = %url, "Requesting attestation from peer");
 

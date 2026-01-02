@@ -5,6 +5,7 @@
 //! - [`TrustedPeerRegistry`]: Thread-safe registry of attested peer node IDs
 //! - [`PeerAttestationManager`]: Background service for peer discovery and attestation
 //! - [`PeerGossipManager`]: Peer-to-peer advertisement and discovery protocol
+//! - [`GuardianNodeApiState`]: HTTP API for peer communication
 //!
 //! # Architecture
 //!
@@ -16,6 +17,17 @@
 //! │  │ TrustedPeer     │  │ PeerAttestation │  │ PeerGossip      │ │
 //! │  │ Registry        │◄─│ Manager         │◄─│ Manager         │ │
 //! │  └────────┬────────┘  └─────────────────┘  └─────────────────┘ │
+//! │           │                     │                 │            │
+//! │           │                     │                 │            │
+//! │           │          ┌──────────┴─────────────────┘            │
+//! │           │          │                                          │
+//! │           │          ▼                                          │
+//! │           │  ┌─────────────────────────────────────────────┐   │
+//! │           │  │         GuardianNodeApi                      │   │
+//! │           │  │  /guardian_node/attestation/:nonce           │   │
+//! │           │  │  /guardian_node/peers                        │   │
+//! │           │  │  /guardian_node/advertise                    │   │
+//! │           │  └─────────────────────────────────────────────┘   │
 //! │           │                     │                               │
 //! │           │                     ▼                               │
 //! │           │          ┌─────────────────┐                       │
@@ -45,11 +57,16 @@
 
 pub mod attestation;
 pub mod gossip;
+pub mod guardian_node_api;
 pub mod trusted_peers;
 
 // Re-exports for convenience
 pub use attestation::PeerAttestationManager;
 pub use gossip::{GossipConfig, GossipedPeerCache, PeerAdvertisement, PeerGossipManager};
+pub use guardian_node_api::{
+    create_guardian_node_router, start_guardian_node_api, GuardianNodeApiState,
+    WAKE_UP_CHANNEL_CAPACITY,
+};
 pub use trusted_peers::TrustedPeerRegistry;
 
 // Re-export commonly used types from peer_registry

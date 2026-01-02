@@ -1,18 +1,21 @@
 //! HTTP API server for Guardian service.
 //!
-//! Main entrypoint that provides all Guardian API endpoints:
+//! Main entrypoint that provides Guardian API endpoints:
 //! - `/metrics` - Prometheus metrics scraping
 //! - `/health` - Health check (returns node status and term)
-//! - `/node/attestation/{nonce}` - Generate TDX attestation with nonce
+//! - `/logging/set-context` - Dynamic log context management
+//!
+//! Note: Attestation and peer discovery endpoints are in the bootstrap crate's
+//! GuardianNodeApi (`/guardian_node/*`).
 
 use axum::{
-    extract::{Path, State},
+    extract::State,
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
-use common::{ErrorResponse, HealthResponse};
+use common::ErrorResponse;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -33,19 +36,14 @@ impl From<common::ApiError> for ApiError {
 }
 
 impl ApiError {
-    /// Create a bad request error.
-    pub fn bad_request(msg: impl Into<String>) -> Self {
-        Self(common::ApiError::BadRequest(msg.into()))
-    }
-
     /// Create an internal error.
     pub fn internal(msg: impl Into<String>) -> Self {
         Self(common::ApiError::Internal(msg.into()))
     }
 
-    /// Create a service unavailable error.
-    pub fn service_unavailable(msg: impl Into<String>) -> Self {
-        Self(common::ApiError::ServiceUnavailable(msg.into()))
+    /// Create a bad request error.
+    pub fn bad_request(msg: impl Into<String>) -> Self {
+        Self(common::ApiError::BadRequest(msg.into()))
     }
 }
 
@@ -56,8 +54,6 @@ pub struct ApiState {
     pub node_id: u64,
     /// RAFT consensus node (None during bootstrap).
     pub raft_node: Arc<tokio::sync::RwLock<Option<Arc<RaftNode>>>>,
-    /// Verification policy for attestations.
-    pub verification_policy: Arc<attestation::VerificationPolicy>,
     /// Service start time for uptime tracking.
     pub start_time: std::time::Instant,
 }
@@ -68,7 +64,6 @@ impl ApiState {
         Self {
             node_id,
             raft_node: Arc::new(tokio::sync::RwLock::new(None)),
-            verification_policy: Arc::new(attestation::VerificationPolicy::default()),
             start_time: std::time::Instant::now(),
         }
     }
@@ -77,50 +72,6 @@ impl ApiState {
     pub async fn set_raft_node(&self, raft_node: Arc<RaftNode>) {
         *self.raft_node.write().await = Some(raft_node);
     }
-}
-
-/// Generate attestation response.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct AttestationResponse {
-    /// Base64-encoded TDX quote.
-    pub quote: String,
-    /// RTMR measurements.
-    pub rtmr_state: RtmrStateResponse,
-    /// Report data (hex-encoded).
-    pub report_data: String,
-    /// Unix timestamp.
-    pub timestamp: u64,
-}
-
-/// RTMR state response.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct RtmrStateResponse {
-    /// RTMR register 0 (hex-encoded).
-    pub rtmr0: String,
-    /// RTMR register 1 (hex-encoded).
-    pub rtmr1: String,
-    /// RTMR register 2 (hex-encoded).
-    pub rtmr2: String,
-    /// RTMR register 3 (hex-encoded).
-    pub rtmr3: String,
-}
-
-/// Verify attestation request.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct VerifyAttestationRequest {
-    /// TDX attestation structure.
-    pub attestation: attestation::TdxAttestation,
-}
-
-/// Verify attestation response.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct VerifyAttestationResponse {
-    /// Whether the attestation passed verification.
-    pub verified: bool,
-    /// TCB status string.
-    pub tcb_status: String,
-    /// Error message if verification failed.
-    pub error: Option<String>,
 }
 
 /// Set log context request.
@@ -178,8 +129,6 @@ fn create_router(state: ApiState) -> Router {
     Router::new()
         .route("/metrics", get(metrics_handler))
         .route("/health", get(health_handler))
-        .route("/node/attestation/:nonce", get(generate_attestation_handler))
-        .route("/node/verify", post(verify_attestation_handler))
         .route("/logging/set-context", post(set_log_context_handler))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
@@ -200,7 +149,7 @@ async fn metrics_handler() -> Response {
 /// Health check endpoint handler.
 ///
 /// Returns minimal node state - clients compute derived fields like `ready_for_bootstrap`.
-async fn health_handler(State(state): State<ApiState>) -> Result<Json<HealthResponse>, ApiError> {
+async fn health_handler(State(state): State<ApiState>) -> Result<Json<common::HealthResponse>, ApiError> {
     let trusted_peers = bootstrap::TrustedPeerRegistry::get()
         .get_trusted_nodes()
         .await;
@@ -220,81 +169,13 @@ async fn health_handler(State(state): State<ApiState>) -> Result<Json<HealthResp
         None => ("BOOTSTRAPPING".to_string(), 0, 0),
     };
 
-    Ok(Json(HealthResponse {
+    Ok(Json(common::HealthResponse {
         node_id: state.node_id,
         status,
         term,
         cluster_size,
         trusted_peers,
     }))
-}
-
-/// Generate attestation endpoint handler.
-///
-/// GET /node/attestation/{nonce}
-///
-/// Generates a TDX attestation with the provided nonce embedded in the report data.
-async fn generate_attestation_handler(
-    Path(nonce): Path<String>,
-) -> Result<Json<AttestationResponse>, ApiError> {
-    // Check TDX availability
-    if !attestation::Platform::is_available() {
-        return Err(ApiError::service_unavailable("TDX platform not available"));
-    }
-
-    // Decode nonce from hex
-    let nonce_bytes = hex::decode(&nonce)
-        .map_err(|e| ApiError::bad_request(format!("Invalid hex nonce: {}", e)))?;
-
-    // Prepare report_data (must be exactly 64 bytes)
-    let mut report_data = [0u8; 64];
-    if nonce_bytes.len() > 64 {
-        return Err(ApiError::bad_request("Nonce must be 64 bytes or less"));
-    }
-    report_data[..nonce_bytes.len()].copy_from_slice(&nonce_bytes);
-
-    // Generate attestation
-    let attestation = attestation::TdxAttestation::generate(&report_data)
-        .map_err(|e| ApiError::internal(format!("Failed to generate attestation: {}", e)))?;
-
-    use base64::Engine;
-
-    let response = AttestationResponse {
-        quote: base64::prelude::BASE64_STANDARD.encode(&attestation.quote),
-        rtmr_state: RtmrStateResponse {
-            rtmr0: hex::encode(attestation.rtmr_state.rtmr0),
-            rtmr1: hex::encode(attestation.rtmr_state.rtmr1),
-            rtmr2: hex::encode(attestation.rtmr_state.rtmr2),
-            rtmr3: hex::encode(attestation.rtmr_state.rtmr3),
-        },
-        report_data: hex::encode(attestation.report_data),
-        timestamp: attestation.timestamp,
-    };
-
-    Ok(Json(response))
-}
-
-/// Verify attestation endpoint handler.
-///
-/// POST /node/verify
-///
-/// Verifies a TDX attestation against the node's verification policy.
-async fn verify_attestation_handler(
-    State(state): State<ApiState>,
-    Json(req): Json<VerifyAttestationRequest>,
-) -> Result<Json<VerifyAttestationResponse>, ApiError> {
-    let result = req
-        .attestation
-        .verify(&state.verification_policy)
-        .map_err(|e| ApiError::internal(format!("Verification error: {}", e)))?;
-
-    let response = VerifyAttestationResponse {
-        verified: result.verified,
-        tcb_status: result.tcb_status,
-        error: result.error,
-    };
-
-    Ok(Json(response))
 }
 
 /// Set log context endpoint handler.

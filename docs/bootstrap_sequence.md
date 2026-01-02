@@ -81,25 +81,71 @@ Bootstrap triggers when `ready_set.len() >= 3` and `self.node_id == min(ready_se
 3. Compute `node_id` from IP
 4. Load/generate keypair
 5. Compute measurement hash (SHA256 of RTMRs)
-6. Init `TrustedPeerRegistry`
-7. Start API servers (health returns `BOOTSTRAPPING`)
-8. Start `PeerAttestationManager`
-9. Create `RaftNode`
-10. Start `RaftCoordinator`
+6. Init `TrustedPeerRegistry` and `GossipedPeerCache`
+7. Start combined API server (`/health`, `/metrics`, `/guardian_node/*`)
+8. **Initial advertise**: POST self-advertisement to all registry nodes
+9. Start `PeerAttestationManager` with wake-up channel
+10. Start `PeerGossipManager`
+11. Create `RaftNode`
+12. Start `RaftCoordinator`
 
-### Phase 2: Peer Attestation (continuous)
+### Phase 2: Peer Discovery & Attestation
 
-`PeerAttestationManager` loop:
-1. Query measurement registry for bootstrap nodes
-2. Merge with gossip cache
-3. For each untrusted peer:
-   - Check blacklist and backoff
-   - Request attestation with nonce
-   - Verify TDX quote (Intel DCAP)
-   - Verify nonce binding in `report_data`
-   - Check measurement whitelist
-   - Success: `mark_trusted(node_id)`
-   - Failure: exponential backoff
+Two discovery sources, unified attestation path:
+
+| Source | Mechanism | Latency |
+|--------|-----------|---------|
+| Measurement Registry | Periodic query (10s default) | 1-10s |
+| Gossip Advertisement | Wake-up signal on `/guardian_node/advertise` | <1s |
+| Attestation Request | Wake-up signal on `/guardian_node/attestation/:nonce` | <1s |
+
+**Wake-up flow** (fast path for new nodes):
+
+```
+New Node (E)                          Existing Node (A)
+    |                                       |
+    |-- POST /guardian_node/advertise ----->|
+    |                                       | validate signature
+    |                                       | add to gossip cache
+    |                                       | wake_up_tx(E's IP)
+    |                                       |
+    |                       PeerAttestationManager wakes
+    |<-- GET /guardian_node/attestation ----|
+    |                                       |
+    | generate TDX quote                    |
+    | wake_up_tx(A's IP)                    |
+    |--- attestation response ------------->|
+    |                                       | verify quote
+    |                                       | mark_trusted(E)
+    |                                       |
+    | PeerAttestationManager wakes          |
+    |-- GET /guardian_node/attestation ---->|
+    |                                       |
+    |<-- attestation response --------------|
+    | verify quote                          |
+    | mark_trusted(A)                       |
+```
+
+Result: mutual attestation in ~2 RTTs (<1 second typical).
+
+**Deduplication**: Wake-up signals are deduplicated per-IP. If the same peer appears in both registry and gossip cache, only one attestation attempt occurs.
+
+**`PeerAttestationManager` loop**:
+```
+select! {
+    ip = wake_up_rx.recv() => try_attest_peer(ip)  // immediate
+    _ = sleep(interval)    => attestation_cycle()  // periodic fallback
+}
+```
+
+For each attestation attempt:
+1. Check blacklist and backoff timer
+2. `GET /guardian_node/attestation/{nonce}` with random 32-byte nonce
+3. Verify TDX quote (Intel DCAP signature chain)
+4. Verify nonce binding in `report_data[0..32]`
+5. Verify measurement hash against registry whitelist
+6. Success: `mark_trusted(node_id)`
+7. Failure: exponential backoff (1s, 2s, 5s, 10s, 15s, 30s, 60s, 300s cap)
 
 ### Phase 3: Cluster Formation
 
@@ -111,30 +157,61 @@ See state machine above. `RaftCoordinator` handles discovery, mutual readiness c
 
 **Followers**: receive heartbeats, replicate logs, start election on timeout (1.5-3s).
 
-**All**: Router trust-gates RPC, `PeerAttestationManager` continues attestation.
+**All**: Router trust-gates RPC, `PeerAttestationManager` continues attestation, `PeerGossipManager` pulls peer lists every 5 minutes.
 
 ## Adding a Node to Existing Cluster
 
 ```mermaid
 sequenceDiagram
     participant New as New Node
-    participant Leader
+    participant Existing as Existing Node
     participant Registry
 
     New->>Registry: Query bootstrap nodes
     Registry-->>New: [Node IPs]
-    New->>Leader: Mutual attestation
-    Leader->>New: Mutual attestation
-    Note over New,Leader: Both call mark_trusted()
-    New->>Leader: /health query
-    Leader-->>New: cluster exists
+    New->>Existing: POST /guardian_node/advertise
+    Note over Existing: Wake-up signal sent
+    Existing->>New: GET /guardian_node/attestation/{nonce}
+    New-->>Existing: TDX quote
+    Note over Existing: mark_trusted(New)
+    Note over New: Wake-up signal sent
+    New->>Existing: GET /guardian_node/attestation/{nonce}
+    Existing-->>New: TDX quote
+    Note over New: mark_trusted(Existing)
+    New->>Existing: GET /health
+    Existing-->>New: cluster exists, size=N
     Note over New: Enter WAIT_FOR_MEMBERSHIP
-    Note over Leader: RaftCoordinator sees new trusted peer
-    Leader->>New: add_peer()
+    Note over Existing: Leader's RaftCoordinator detects new trusted peer
+    Existing->>New: add_peer()
     Note over New: Become FOLLOWER
 ```
 
 New node doesn't "request to join". Once mutually attested, the leader's `RaftCoordinator` adds it automatically.
+
+## Guardian Node API
+
+All peer-to-peer endpoints on port 8443:
+
+| Endpoint | Method | Purpose |
+|----------|--------|---------|
+| `/guardian_node/attestation/:nonce` | GET | Generate TDX quote with nonce in report_data. Triggers wake-up if caller is unknown. |
+| `/guardian_node/peers` | GET | Return known peer advertisements from gossip cache (max 50). |
+| `/guardian_node/advertise` | POST | Receive signed peer advertisement. Validates signature, adds to cache, triggers wake-up if unknown. |
+
+**Advertisement structure**:
+```json
+{
+  "node_id": 3232266772,
+  "raft_address": "192.168.122.20:8444",
+  "api_address": "192.168.122.20:8443",
+  "measurement_hash": "abc123...",
+  "timestamp": 1704067200,
+  "signature": "<base64 ECDSA>",
+  "public_key": "<base64 compressed secp256k1>"
+}
+```
+
+Advertisements are self-signed (ECDSA secp256k1). Signature covers: `node_id || raft_address || api_address || measurement_hash || timestamp`. Max age: 24 hours.
 
 ## Security
 
@@ -174,9 +251,20 @@ Invalid TDX signature, nonce mismatch, or malformed data triggers 24h blacklist.
 | Bootstrap node crashes | Others timeout (60s), rebuild ready_set, next lowest bootstraps |
 | Leader failure | Followers detect missing heartbeats (1.5-3s), elect new leader |
 | Network partition | Only partition with quorum operates; others rejoin on heal |
-| Late-starting node | Discovers cluster via health, waits, leader adds via `add_peer()` |
+| Late-starting node | Advertises to registry nodes, wake-up triggers fast mutual attestation, leader adds via `add_peer()` |
 | Asymmetric trust | Node waits in ready_set check until mutual trust established |
+| Wake-up channel full | Falls back to periodic attestation cycle (10s) |
 
+## Configuration
+
+Key constants in `common/src/config.rs`:
+
+| Constant | Default | Description |
+|----------|---------|-------------|
+| `GOSSIP_PULL_INTERVAL_SECS` | 300 | Peer list pull frequency |
+| `GOSSIP_MAX_PEERS_PER_MESSAGE` | 50 | Max peers in `/guardian_node/peers` response |
+| `GOSSIP_MAX_ADVERTISEMENT_AGE_HOURS` | 24 | Reject advertisements older than this |
+| `IP_BLACKLIST_DURATION_SECS` | 86400 | Blacklist duration after attestation failure |
 
 ## Health Endpoint
 
@@ -186,7 +274,7 @@ Invalid TDX signature, nonce mismatch, or malformed data triggers 24h blacklist.
   "status": "BOOTSTRAPPING | LEARNER | FOLLOWER | CANDIDATE | LEADER",
   "term": 0,
   "cluster_size": 0,
-  "trusted_peers": [3232266773, 3232266774],
+  "trusted_peers": [3232266773, 3232266774]
 }
 ```
 
