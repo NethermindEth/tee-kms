@@ -599,54 +599,130 @@ let
     '';
   };
 
-  # Script to extract TDX measurements from production boot image
+  # Script to extract TDX measurements from boot image and cache them
+  #
+  # Usage: extract-tdx-measurements [--ip-octet N]
+  #
+  # Cache: /tmp/guardian-rtmr-cache/{sha256_of_boot.img}/measurements.txt
+  #
+  # On cache hit:  Prints hash and exits immediately
+  # On cache miss: Boots VM, extracts via tdx-info, caches result
+  #
+  # Use `guardian vm read-measurements` to read cached measurements.
   extract-measurements = pkgs.writeScriptBin "extract-tdx-measurements" ''
     #!${pkgs.bash}/bin/bash
     set -euo pipefail
 
-    OUTPUT="''${1:-tdx-measurements.txt}"
-    TEMP_DIR=$(mktemp -d)
+    IP_OCTET=19
+    SCRIPT_DIR="$(dirname "$(readlink -f "$0")")"
+    ARTIFACT_DIR="$(dirname "$SCRIPT_DIR")"
+    BOOT_IMAGE="$ARTIFACT_DIR/boot.img"
+    FIRMWARE="$ARTIFACT_DIR/OVMF_DEBUG.fd"
+    CACHE_DIR="/tmp/guardian-rtmr-cache"
 
+    # Parse options
+    while [[ $# -gt 0 ]]; do
+      case $1 in
+        --ip-octet)
+          IP_OCTET="$2"
+          shift 2
+          ;;
+        -h|--help)
+          echo "Usage: extract-tdx-measurements [--ip-octet N]"
+          echo ""
+          echo "Extracts TDX measurements from boot.img and caches them."
+          echo ""
+          echo "Options:"
+          echo "  --ip-octet N    Last octet of IP to use for extraction VM (default: 19)"
+          echo ""
+          echo "Cache: /tmp/guardian-rtmr-cache/{boot_img_hash}/measurements.txt"
+          echo ""
+          echo "Use 'guardian vm read-measurements' to read cached measurements."
+          exit 0
+          ;;
+        *)
+          echo "Unknown option: $1" >&2
+          exit 1
+          ;;
+      esac
+    done
+
+    # Verify boot image exists
+    if [ ! -f "$BOOT_IMAGE" ]; then
+      echo "ERROR: Boot image not found at $BOOT_IMAGE" >&2
+      exit 1
+    fi
+
+    # Compute boot image hash for cache key
+    BOOT_HASH=$(sha256sum "$BOOT_IMAGE" | cut -d' ' -f1)
+    CACHE_FILE="$CACHE_DIR/$BOOT_HASH/measurements.txt"
+
+    # Cache hit
+    if [ -f "$CACHE_FILE" ]; then
+      echo "Cache hit: ''${BOOT_HASH:0:16}..." >&2
+      exit 0
+    fi
+
+    echo "Cache miss: ''${BOOT_HASH:0:16}... - booting extraction VM" >&2
+
+    # Derive network identity from IP octet
+    MAC="52:54:00:12:34:$(printf '%02x' "$IP_OCTET")"
+    CID="$IP_OCTET"
+    IP="192.168.122.$IP_OCTET"
+
+    TEMP_DIR=$(mktemp -d)
     cleanup() {
-      pkill -f "qemu-system.*tdx-measurement-extract" 2>/dev/null || true
+      pkill -f "qemu-system.*tdx-extract-$IP_OCTET" 2>/dev/null || true
       rm -rf "$TEMP_DIR"
     }
     trap cleanup EXIT
 
-    cp ${boot-image}/boot.img "$TEMP_DIR/boot.img"
-
-    # Check for duplicate MAC address
-    if pgrep -f 'mac=52:54:00:12:34:13' > /dev/null; then
-      echo "ERROR: MAC address 52:54:00:12:34:13 is already in use" >&2
+    # Check for MAC address collision
+    if pgrep -f "mac=$MAC" > /dev/null; then
+      echo "ERROR: MAC $MAC already in use" >&2
       exit 1
     fi
 
+    # Copy boot image (QEMU needs writable copy)
+    cp "$BOOT_IMAGE" "$TEMP_DIR/boot.img"
+
+    # Boot extraction VM
+    echo "Booting VM at $IP (MAC: $MAC, CID: $CID)..." >&2
     qemu-system-x86_64 \
-      -name "tdx-measurement-extract" \
+      -name "tdx-extract-$IP_OCTET" \
       -machine q35,accel=kvm,kernel-irqchip=split,confidential-guest-support=tdx,hpet=off \
       -cpu host -smp 4 -m 8G \
       -object '{"qom-type":"tdx-guest","id":"tdx","quote-generation-socket":{"type":"vsock","cid":"2","port":"4050"}}' \
-      -bios ${firmware}/OVMF.fd \
+      -bios "$FIRMWARE" \
       -drive file="$TEMP_DIR/boot.img",format=raw,if=virtio \
       -netdev bridge,id=net0,br=br0 \
-      -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:13 \
-      -device vhost-vsock-pci,guest-cid=19 \
+      -device virtio-net-pci,netdev=net0,mac="$MAC" \
+      -device vhost-vsock-pci,guest-cid="$CID" \
       -display none -daemonize
 
-    echo "Waiting for SSH to be ready..."
+    # Wait for SSH
+    echo "Waiting for SSH at $IP..." >&2
     for i in {1..60}; do
-      if ssh-keyscan -T 2 192.168.122.19 2>/dev/null | grep -q "ssh-ed25519"; then
+      if ssh-keyscan -T 2 "$IP" 2>/dev/null | grep -q "ssh-ed25519"; then
         sleep 2
-        ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-          -o LogLevel=ERROR 192.168.122.19 '/bin/tdx-info' | tee "$OUTPUT"
-        echo ""
-        echo "Measurements saved to: $OUTPUT"
+
+        # Extract measurements
+        MEASUREMENTS=$(ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+          -o LogLevel=ERROR "$IP" '/bin/tdx-info')
+
+        # Write to cache (atomic via temp file)
+        mkdir -p "$CACHE_DIR/$BOOT_HASH"
+        echo "$MEASUREMENTS" > "$CACHE_FILE.tmp"
+        mv "$CACHE_FILE.tmp" "$CACHE_FILE"
+
+        echo "Measurements extracted and cached at:" >&2
+        echo "  $CACHE_FILE" >&2
         exit 0
       fi
       sleep 2
     done
 
-    echo "ERROR: Timeout waiting for SSH to be ready" >&2
+    echo "ERROR: Timeout waiting for SSH at $IP" >&2
     exit 1
   '';
 

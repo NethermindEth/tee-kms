@@ -1,12 +1,21 @@
 #!/usr/bin/env python3
 """
 Integration tests command for Guardian TUI.
-Launches 5 test VMs on bridge network, rebuilds test-vm.nix, and runs integration tests.
+
+Acquires a test cluster, launches VMs, and runs integration tests.
+
+Flow:
+1. Acquire 1 cluster (integration tests use 5 VMs from single cluster)
+2. Build VM image
+3. Extract TDX measurements using first allocated IP
+4. Write measurements to workspace/measurements/cluster-{N}.txt
+5. Start Docker services for allocated cluster
+6. Launch pytest with --cluster-ids=N
+7. Pytest fixtures read measurements and configure registry
 """
 
 import subprocess
 import sys
-import time
 import logging
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -15,25 +24,25 @@ from pathlib import Path
 parent_dir = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(parent_dir))
 
-from guardian_cli.utils import load_config, remote_execute
+from guardian_cli.utils import load_config, require_tdx_host_ssh, require_tunnel, remote_execute
 from guardian_cli.utils.vm import build_vm_image, launch_vm
+from guardian_cli.utils.cluster import (
+    ClusterAllocator,
+    ClusterAllocation,
+    clear_cluster_registry,
+    start_cluster_docker_services,
+)
+from guardian_cli.utils.measurements import extract_measurements
 from guardian_cli.tui import startup_tui, wait_for_user_exit
 from guardian_cli.utils.vm_monitor import VMMonitor, VMStatus, VMState
 
 logger = logging.getLogger("guardian.integration_tests")
 
-# Constants for test VMs
-TEST_VM_IPS = [f"192.168.122.{20 + i}" for i in range(5)]
-TEST_VM_MACS = [f"52:54:00:12:34:{20 + i:02x}" for i in range(5)]
-TEST_VM_CIDS = [20 + i for i in range(5)]
-HEALTH_PORT = 8443  # Port where attestation-service health endpoint is exposed
+HEALTH_PORT = 8443
 
 
-# Tab configuration template for integration tests (includes VM SSH tabs for Cluster 0)
-
-
-def get_integration_tests_tab_conf(workspace: str):
-    """Generate tab configuration with workspace path from config."""
+def get_integration_tests_tab_conf(workspace: str, cluster: ClusterAllocation):
+    """Generate tab configuration for a specific cluster."""
     tab_config = [
         {"name": "Guardian", "is_main": True, "default_mode": "scroll"},
         {
@@ -44,12 +53,14 @@ def get_integration_tests_tab_conf(workspace: str):
         },
     ]
 
-    for vm_index in range(5):
+    # Add tabs for the first 5 VMs in the cluster
+    for i, ip in enumerate(cluster.first_five_ips):
+        octet = ip.split(".")[-1]
         tab_config.append(
             {
-                "name": f"VM-{vm_index + 1}",
+                "name": f".{octet}",
                 "command": "guardian",
-                "args": ["ssh", "-t", f"{vm_index + 20}", "-i", "hl -F -P --tail 1000 /var/log/guardian.log"],
+                "args": ["ssh", "-t", octet, "-i", "hl -F -P --tail 1000 /var/log/guardian.log"],
                 "default_mode": "scroll",
             }
         )
@@ -64,8 +75,7 @@ class TestMetrics:
         self.monitor = monitor
 
     def to_metrics_list(self):
-        """Convert VM states to table format with Term and Size columns."""
-        # Map status to compact icon
+        """Convert VM states to table format."""
         status_icons = {
             VMStatus.BOOTSTRAPPING: "[yellow]◐[/yellow]",
             VMStatus.LEARNER: "[yellow]◑[/yellow]",
@@ -78,7 +88,6 @@ class TestMetrics:
             VMStatus.STOPPED: "[dim]○[/dim]",
         }
 
-        # Map uppercase API state to formatted display string with color (9 char width)
         state_display = {
             "BOOTSTRAPPING": "[yellow]Bootstrap[/yellow]",
             "LEARNER": "[yellow]Learner  [/yellow]",
@@ -89,10 +98,8 @@ class TestMetrics:
         }
 
         lines = []
-
-        for vm in self.monitor.vms[:5]:  # Max 5 VMs
+        for vm in self.monitor.vms[:5]:
             icon = status_icons.get(vm.status, "[dim]?[/dim]")
-            # If any health data is missing, gray out the entire line
             if vm.node_state is None or vm.term is None or vm.verified_peers is None:
                 lines.append(f"{icon} [dim]{vm.ip:<15} {'---':<9} T-- -P[/dim]")
             else:
@@ -101,40 +108,7 @@ class TestMetrics:
                 peers_str = f"[magenta]{vm.verified_peers}P[/magenta]"
                 lines.append(f"{icon} {vm.ip:<15} {node_state} {term_str} {peers_str}")
 
-        # Pad to 5 lines
         return lines + [""] * (5 - len(lines))
-
-
-def wait_for_docker_healthy(config, progress, timeout=120):
-    """
-    Wait for Docker Compose services to be healthy.
-
-    Polls measurement-registry health endpoint on remote host.
-
-    Args:
-        config: Guardian configuration
-        progress: Rich Progress object
-        timeout: Maximum wait time in seconds
-    """
-    from guardian_cli.utils import SSHResult
-
-    task = progress.add_task("Waiting for Docker services...", total=None)
-    start_time = time.time()
-
-    while time.time() - start_time < timeout:
-        try:
-            result = remote_execute(config, "curl -sf http://localhost:9000/health", streaming=False)
-            # Type narrowing: streaming=False returns SSHResult
-            assert isinstance(result, SSHResult)
-            if result.returncode == 0:
-                progress.update(task, completed=1)
-                return
-        except:
-            pass
-        time.sleep(2)
-
-    progress.update(task, completed=1)
-    raise Exception(f"Docker services failed to become healthy within {timeout}s")
 
 
 def main(launch_tui=True, test_name=None):
@@ -142,7 +116,7 @@ def main(launch_tui=True, test_name=None):
 
     Args:
         launch_tui: If True, launch TUI with status renderer and tab manager
-        test_name: If provided, run only tests matching this pattern (pytest -k)
+        test_name: If provided, run only tests matching this pattern
     """
     logger.info("=" * 60)
     logger.info("Guardian Integration Tests")
@@ -152,22 +126,31 @@ def main(launch_tui=True, test_name=None):
     config = load_config()
     workspace = config["paths"]["workspace"]
 
+    # Pre-flight checks
+    require_tdx_host_ssh(config)
+    require_tunnel()
+
+    # Acquire test cluster
+    logger.info("🔒 Acquiring test cluster...")
+    allocator = ClusterAllocator(config)
+    cluster = allocator.acquire(purpose="integration-tests")
+
+    test_ips = cluster.first_five_ips
+    logger.info(f"✅ Acquired cluster-{cluster.cluster_id} (IPs: {test_ips[0]} - {test_ips[-1]})")
+
     # Create VM states for monitoring
     vm_states = [
-        VMState(vm_id=f"VM-{i + 1}", ip=TEST_VM_IPS[i], health_url=f"http://{TEST_VM_IPS[i]}:{HEALTH_PORT}/health")
-        for i in range(5)
+        VMState(vm_id=f"VM-{ip.split('.')[-1]}", ip=ip, health_url=f"http://{ip}:{HEALTH_PORT}/health")
+        for ip in test_ips
     ]
 
-    # Initialize VM monitor
     monitor = VMMonitor(vm_states, check_interval=0.5, health_timeout=5)
     monitor.start()
 
-    # Create metrics tracker
     metrics = TestMetrics(monitor)
 
-    # Setup TUI or dummy progress
     if launch_tui:
-        tab_conf = get_integration_tests_tab_conf(workspace)
+        tab_conf = get_integration_tests_tab_conf(workspace, cluster)
         tab_manager, progress = startup_tui("Guardian Integration Tests", tab_conf, metrics)
     else:
         from rich.progress import Progress
@@ -175,7 +158,9 @@ def main(launch_tui=True, test_name=None):
         progress = Progress(disable=True)
         tab_manager = None
 
+    exit_code = 1
     try:
+        # Build VM image
         build_vm_image(
             config,
             local_path=str(Path(__file__).parent.parent.parent),
@@ -194,99 +179,79 @@ def main(launch_tui=True, test_name=None):
             progress=progress,
         )
 
-        # Extract TDX measurements
-        logger.info("🔬 Extracting TDX measurements from boot image...")
+        # Extract TDX measurements (cached globally at /tmp/guardian-rtmr-cache/{hash}/)
+        logger.info("🔬 Extracting TDX measurements...")
 
-        from guardian_cli.utils.measurements import extract_measurements_with_cache, generate_registry_yaml
+        extraction_ip_octet = int(cluster.ips[0].split(".")[-1])
 
         try:
-            measurements = extract_measurements_with_cache(
+            extract_measurements(
                 config=config,
-                boot_image_path=f"{workspace}/test-vm-result/boot.img",
-                extract_script_path=f"{workspace}/test-vm-result/extract-tdx-measurements",
-                workspace_path=workspace,
-                force_extract=False,  # Use cache if available
+                workspace=workspace,
+                ip_octet=extraction_ip_octet,
+                progress=progress,
             )
-
-            logger.info(f"✅ Measurements: rtmr0={measurements['rtmr0'][:16]}...")
-
+            logger.info("✅ Measurements extracted and cached")
         except Exception as e:
             logger.error(f"❌ Failed to extract measurements: {e}")
             logger.error("TDX hardware is required for integration tests.")
-            logger.error("Make sure you're running on a TDX-capable host.")
             return 1
 
-        # Generate registry config with real measurements
-        logger.info("📝 Generating measurement registry config...")
+        # Start Docker services for this cluster
+        logger.info("📦 Starting Docker services...")
+        if launch_tui and tab_manager:
+            tab_manager.spawn_tab(2, focus=False)
+        else:
+            start_cluster_docker_services(config, [cluster.cluster_id], workspace)
 
-        registry_yaml = generate_registry_yaml(
-            measurements=measurements,
-            bootstrap_ips=[f"192.168.122.{20 + i}" for i in range(5)],
-            namespace="guardian",
-            description=f"Integration test build",
-        )
+        # Note: Registry configuration is now done by pytest fixtures
+        logger.info("📝 Registry will be configured by pytest fixtures")
 
-        # Write registry.yaml to remote host
-        registry_path = f"{workspace}/tests/measurement-registry/registry.yaml"
-        remote_execute(
-            config, f"cat > {registry_path} << 'EOF'\n{registry_yaml}\nEOF", streaming=False, raise_on_nonzero=True
-        )
-        logger.info("✅ Registry config generated with real measurements")
-
-        # Cleanup existing test VMs before launching new ones (skip in single-test mode)
+        # Cleanup existing test VMs for this cluster
         if not test_name:
             logger.info("🧹 Cleaning up existing test VMs...")
-            remote_execute(config, "pkill -9 -f 'guardian-test-vm'", streaming=False, raise_on_nonzero=False)
+            for ip in test_ips:
+                octet = ip.split(".")[-1]
+                remote_execute(
+                    config,
+                    f"pkill -9 -f 'guardian-test-vm-{octet}' || true",
+                    streaming=False,
+                    raise_on_nonzero=False,
+                )
 
-            # Wait for all VMs to be confirmed stopped
             for vm_state in vm_states:
                 try:
                     monitor.wait_for_status(vm_state, VMStatus.STOPPED, timeout=10)
                 except:
-                    pass  # Already stopped, or never existed
+                    pass
         else:
             logger.info("⏭️  Skipping VM cleanup (single-test mode)")
 
-        # Setup Docker Compose with updated registry
-        if launch_tui and tab_manager:
-            # Spawn Docker tab NOW (after VM build, non-blocking, in background)
-            logger.info("📦 Spawning Docker Compose tab (Tab 2) in background...")
-            tab_manager.spawn_tab(2, focus=False)  # Spawn without switching focus
-            logger.info("   (VMs will launch immediately without waiting for Docker)")
-        else:
-            # Non-TUI: run detached with --build to pick up registry changes
-            logger.info("📦 Starting Docker Compose stack (detached mode)...")
-            setup_task = progress.add_task("Setup Docker services", total=None)
-            remote_execute(
-                config,
-                f"cd {workspace}/tests && docker compose up --build -d",
-                streaming=True,
-            )
-            progress.update(setup_task, completed=1)
-            logger.info("✅ Docker services started with real measurements")
-
         def _launch_vm(vm_index: int):
-            """Launch a single VM (runs in thread pool)."""
-            vm_name = f"VM-{vm_index + 1}"
-            vm_state = monitor.vms[vm_index]
+            """Launch a single VM."""
+            ip = test_ips[vm_index]
+            octet = int(ip.split(".")[-1])
+            vm_name = f"VM-{octet}"
+            vm_state = vm_states[vm_index]
 
-            # Create progress task
             launch_vm_task = progress.add_task(f"Launch {vm_name}", total=100)
 
             try:
-                # Launch the VM (monitor will detect it booting)
                 launch_vm(
                     config,
-                    name=f"guardian-test-vm-{20 + vm_index}",  # Use IP octet (20-24) for consistency
-                    mac=TEST_VM_MACS[vm_index],
-                    ip=TEST_VM_IPS[vm_index],
-                    cid=TEST_VM_CIDS[vm_index],
+                    name=f"guardian-test-vm-{octet}",
+                    mac=f"52:54:00:12:34:{octet:02x}",
+                    ip=ip,
+                    cid=octet,
                     bios_path=f"{workspace}/test-vm-result/OVMF_DEBUG.fd",
                     disk_path=f"{workspace}/test-vm-result/boot.img",
                 )
 
-                # Wait for VM to reach operational state (LEADER, FOLLOWER, or CANDIDATE)
-                monitor.wait_for_status(vm_state, (VMStatus.LEADER, VMStatus.FOLLOWER, VMStatus.CANDIDATE), timeout=120)
+                monitor.wait_for_status(
+                    vm_state,
+                    (VMStatus.LEADER, VMStatus.FOLLOWER, VMStatus.CANDIDATE),
+                    timeout=120,
+                )
 
                 progress.update(launch_vm_task, completed=100)
                 return vm_index, True, None
@@ -297,68 +262,56 @@ def main(launch_tui=True, test_name=None):
                 progress.update(launch_vm_task, completed=100)
                 return vm_index, False, str(e)
 
-        # Launch all 5 VMs concurrently using ThreadPoolExecutor
-        logger.info("🚀 Launching 5 test VMs concurrently...")
+        # Launch VMs concurrently
+        logger.info(f"🚀 Launching {len(test_ips)} test VMs concurrently...")
 
         failed_vms = []
-        with ThreadPoolExecutor(max_workers=5) as executor:
-            # Submit all VM launch tasks
-            futures = [executor.submit(_launch_vm, i) for i in range(5)]
+        with ThreadPoolExecutor(max_workers=len(test_ips)) as executor:
+            futures = [executor.submit(_launch_vm, i) for i in range(len(test_ips))]
 
-            # Process results as they complete
             for future in as_completed(futures):
                 vm_index, success, error = future.result()
-                vm_name = f"VM-{vm_index + 1}"
-                vm_ip = TEST_VM_IPS[vm_index]
+                ip = test_ips[vm_index]
+                octet = ip.split(".")[-1]
 
                 if success:
-                    logger.info(f"✅ {vm_name} online ({vm_ip})")
+                    logger.info(f"✅ VM-{octet} online ({ip})")
                 else:
-                    logger.info(f"❌ {vm_name} failed: {error}")
-                    failed_vms.append((vm_name, error))
+                    logger.info(f"❌ VM-{octet} failed: {error}")
+                    failed_vms.append((f"VM-{octet}", error))
 
-        # Check if any VMs failed
         if failed_vms:
             logger.info("\n⚠️  Some VMs failed to launch:")
             for vm_name, error in failed_vms:
                 logger.info(f"  - {vm_name}: {error}")
             logger.info("\nContinuing with available VMs...")
         else:
-            logger.info("\n✅ All 5 test VMs are online and ready")
+            logger.info(f"\n✅ All {len(test_ips)} test VMs are online and ready")
 
         # Auto-spawn VM log tabs in single-test mode
         if test_name and launch_tui and tab_manager:
             tab_manager.spawn_multiple_tabs([3, 4, 5, 6, 7])
 
+        # Run pytest
         task_id = progress.add_task("Run integration tests", total=None)
         logger.info("\n🧪 Running integration tests...")
 
-        # Run pytest LOCALLY (not on remote host)
         pytest_cmd = [
             "pytest",
-            "-n",
-            "1",
-            "--dist=loadscope",
+            f"--cluster-ids={cluster.cluster_id}",
             "-v",
             "--tb=short",
         ]
 
-        # Add test filter if specified
         if test_name:
-            # Hybrid approach: support both exact pytest paths and test names
             if "::" in test_name or test_name.endswith(".py"):
-                # Full or partial pytest path provided (e.g., test_file.py::test_name or test_file.py)
-                # Prepend tests/integration/ to create the full path
                 test_path = f"tests/integration/{test_name}"
                 pytest_cmd.append(test_path)
                 logger.info(f"📍 Running specific test: {test_path}")
             else:
-                # Simple test name provided - use -k for flexibility across multiple test files
-                # Note: -k does substring matching, so be specific with test names
                 pytest_cmd.extend(["tests/integration", "-k", test_name])
                 logger.info(f"📍 Filtering tests with pattern: {test_name}")
         else:
-            # No filter - run all integration tests
             pytest_cmd.append("tests/integration")
 
         logger.info(f"Running: {' '.join(pytest_cmd)}")
@@ -381,18 +334,18 @@ def main(launch_tui=True, test_name=None):
 
         progress.update(task_id, completed=1, total=1)
 
-        # Wait for user (only in TUI mode)
         if launch_tui:
             wait_for_user_exit()
 
     finally:
         monitor.stop()
+        clear_cluster_registry(config, cluster.cluster_id)
+        allocator.release(cluster)
 
     return exit_code
 
 
 if __name__ == "__main__":
-    # Called from launch_zellij() with TUI enabled
     import argparse
 
     parser = argparse.ArgumentParser()

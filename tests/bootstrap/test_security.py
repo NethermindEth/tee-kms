@@ -4,6 +4,7 @@ Tests that nodes with different TDX measurements (different hardware config)
 are rejected from joining the cluster.
 """
 
+import subprocess
 import time
 
 import pytest
@@ -12,9 +13,9 @@ from guardian_cli.utils.vm_monitor import VMStatus
 from tests.helpers import (
     create_monitor,
     get_health,
-    kill_vms,
-    launch_vms,
-    set_log_context,
+    kill_vms_parallel,
+    launch_vms_parallel,
+    set_test_context,
     wait_for_ready,
 )
 
@@ -45,17 +46,17 @@ def test_mismatched_measurements_rejected(cluster_ips):
     rogue_ips = cluster_ips[3:5]
     all_ips = cluster_ips[:5]
 
-    kill_vms(cluster_ips)
+    kill_vms_parallel(cluster_ips)
 
     # Launch legitimate nodes with standard config
     print(f"Launching legitimate nodes: {legitimate_ips}")
-    launch_vms(legitimate_ips, memory="8G", cpus=4)
+    launch_vms_parallel(legitimate_ips, memory="8G", cpus=4)
 
     # Create monitor for all nodes
     monitor = create_monitor(all_ips)
 
     try:
-        set_log_context(legitimate_ips, "test-id", "test_mismatched_measurements_rejected", monitor)
+        set_test_context(legitimate_ips, "test_mismatched_measurements_rejected")
 
         # Wait for legitimate cluster to form
         operational = (VMStatus.LEADER, VMStatus.FOLLOWER, VMStatus.CANDIDATE)
@@ -67,7 +68,7 @@ def test_mismatched_measurements_rejected(cluster_ips):
         # Now launch rogue nodes with different resources
         # Different CPU/memory = different TDX measurements
         print(f"Launching rogue nodes with different measurements: {rogue_ips}")
-        launch_vms(rogue_ips, memory="6G", cpus=3)
+        launch_vms_parallel(rogue_ips, memory="6G", cpus=3)
 
         # Set log context on rogue nodes when they come up
         for vm in monitor.vms[3:5]:
@@ -137,17 +138,17 @@ def test_late_rogue_node_rejected(cluster_ips):
     legitimate_ips = cluster_ips[:5]
     rogue_ip = cluster_ips[5]  # Use IP from the extra allocation
 
-    kill_vms(cluster_ips)
+    kill_vms_parallel(cluster_ips)
 
     # Launch and form legitimate 5-node cluster
     print(f"Launching legitimate 5-node cluster: {legitimate_ips}")
-    launch_vms(legitimate_ips, memory="8G", cpus=4)
+    launch_vms_parallel(legitimate_ips, memory="8G", cpus=4)
 
     # Monitor initially for legitimate nodes only
     monitor = create_monitor(legitimate_ips)
 
     try:
-        set_log_context(legitimate_ips, "test-id", "test_late_rogue_node_rejected", monitor)
+        set_test_context(legitimate_ips, "test_late_rogue_node_rejected")
         wait_for_ready(monitor)
 
         # Record initial cluster state
@@ -157,7 +158,10 @@ def test_late_rogue_node_rejected(cluster_ips):
 
         # Now launch rogue node with different measurements
         print(f"Launching late rogue node: {rogue_ip}")
-        launch_vms([rogue_ip], memory="6G", cpus=3)
+        subprocess.run(
+            ["guardian", "vm", "launch", "-t", rogue_ip, "--memory", "6G", "--cpus", "3"],
+            check=True,
+        )
 
         # Give rogue node time to boot and attempt attestation
         print("Waiting for rogue attestation attempts (45 seconds)...")
@@ -196,4 +200,4 @@ def test_late_rogue_node_rejected(cluster_ips):
     finally:
         monitor.stop()
         # Clean up rogue node
-        kill_vms([rogue_ip])
+        subprocess.run(["guardian", "vm", "kill", "-t", rogue_ip], check=False)

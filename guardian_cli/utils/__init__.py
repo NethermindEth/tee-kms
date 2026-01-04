@@ -335,14 +335,27 @@ def format_table(rows: list, headers: list | None = None) -> str:
 
 
 def load_config() -> dict:
-    """Load guardian config from ~/.guardian/config.yaml."""
+    """Load guardian config from ~/.guardian/config.yaml.
+
+    If GUARDIAN_PARALLEL is set, appends '-parallel-N' to the workspace path.
+    This enables multiple worktrees to run tests in parallel without conflicts.
+    """
+    import os
+
     if not CONFIG_PATH.exists():
         return {}
     try:
         with open(CONFIG_PATH) as f:
-            return yaml.safe_load(f) or {}
+            config = yaml.safe_load(f) or {}
     except Exception:
         return {}
+
+    # Apply parallel workspace suffix if set
+    parallel_id = os.environ.get("GUARDIAN_PARALLEL")
+    if parallel_id and "paths" in config and "workspace" in config["paths"]:
+        config["paths"]["workspace"] = f"{config['paths']['workspace']}-parallel-{parallel_id}"
+
+    return config
 
 
 def save_config(config: dict) -> None:

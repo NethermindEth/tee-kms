@@ -5,6 +5,7 @@ The RAFT coordinator requires BOOTSTRAP_QUORUM=3 mutually-attested nodes
 before it will form a cluster (see crates/consensus/src/coordinator.rs).
 """
 
+import subprocess
 import time
 
 import pytest
@@ -19,9 +20,9 @@ from tests.helpers import (
     create_monitor,
     get_cluster_state,
     get_health,
-    kill_vms,
-    launch_vms,
-    set_log_context,
+    kill_vms_parallel,
+    launch_vms_parallel,
+    set_test_context,
 )
 
 
@@ -42,14 +43,14 @@ def test_progressive_bootstrap(cluster_ips):
     - All nodes maintain consistent term throughout
     """
     test_ips = cluster_ips[:5]
-    kill_vms(cluster_ips)
+    kill_vms_parallel(cluster_ips)
 
     initial_size = 3
     monitor = create_monitor(test_ips[:initial_size])
-    launch_vms(test_ips[:initial_size])
+    launch_vms_parallel(test_ips[:initial_size])
 
     try:
-        set_log_context(test_ips[:initial_size], "test-id", "test_progressive_bootstrap", monitor)
+        set_test_context(test_ips[:initial_size], "test_progressive_bootstrap")
         operational = (VMStatus.LEADER, VMStatus.FOLLOWER, VMStatus.CANDIDATE)
         for vm in monitor.vms:
             monitor.wait_for_status(vm, operational, timeout=120)
@@ -63,7 +64,7 @@ def test_progressive_bootstrap(cluster_ips):
 
         # Phase 2: Add node 4
         print(f"Adding node 4: {test_ips[3]}")
-        launch_vms([test_ips[3]])
+        subprocess.run(["guardian", "vm", "launch", "-t", test_ips[3]], check=True)
 
         monitor.vms.append(
             VMState(
@@ -72,7 +73,7 @@ def test_progressive_bootstrap(cluster_ips):
                 health_url=f"http://{test_ips[3]}:8443/health",
             )
         )
-        set_log_context(test_ips[3], "test-id", "test_progressive_bootstrap", monitor)
+        set_test_context([test_ips[3]], "test_progressive_bootstrap")
         monitor.wait_for_status(monitor.vms[3], VMStatus.FOLLOWER, timeout=60)
 
         # Verify node 4 joined as follower
@@ -81,7 +82,7 @@ def test_progressive_bootstrap(cluster_ips):
 
         # Phase 3: Add node 5
         print(f"Adding node 5: {test_ips[4]}")
-        launch_vms([test_ips[4]])
+        subprocess.run(["guardian", "vm", "launch", "-t", test_ips[4]], check=True)
 
         monitor.vms.append(
             VMState(
@@ -90,7 +91,7 @@ def test_progressive_bootstrap(cluster_ips):
                 health_url=f"http://{test_ips[4]}:8443/health",
             )
         )
-        set_log_context(test_ips[4], "test-id", "test_progressive_bootstrap", monitor)
+        set_test_context([test_ips[4]], "test_progressive_bootstrap")
         monitor.wait_for_status(monitor.vms[4], VMStatus.FOLLOWER, timeout=60)
 
         # Give cluster a moment to stabilize
@@ -188,14 +189,14 @@ def test_gossip_peer_discovery(cluster_ips):
 
     all_ips = registry_ips + [gossip_ip]
 
-    kill_vms(cluster_ips)
+    kill_vms_parallel(cluster_ips)
 
     # Launch registry nodes first to form cluster
     monitor = create_monitor(registry_ips)
-    launch_vms(registry_ips)
+    launch_vms_parallel(registry_ips)
 
     try:
-        set_log_context(registry_ips, "test-id", "test_gossip_peer_discovery", monitor)
+        set_test_context(registry_ips, "test_gossip_peer_discovery")
         operational = (VMStatus.LEADER, VMStatus.FOLLOWER, VMStatus.CANDIDATE)
         for vm in monitor.vms:
             monitor.wait_for_status(vm, operational, timeout=120)
@@ -212,7 +213,7 @@ def test_gossip_peer_discovery(cluster_ips):
         # 2. Attest with those peers
         # 3. Join the cluster
         print(f"Launching gossip-only node: {gossip_ip}")
-        launch_vms([gossip_ip])
+        subprocess.run(["guardian", "vm", "launch", "-t", gossip_ip], check=True)
 
         # Add gossip node to monitor
         monitor.vms.append(
@@ -222,7 +223,7 @@ def test_gossip_peer_discovery(cluster_ips):
                 health_url=f"http://{gossip_ip}:8443/health",
             )
         )
-        set_log_context(gossip_ip, "test-id", "test_gossip_peer_discovery", monitor)
+        set_test_context([gossip_ip], "test_gossip_peer_discovery")
 
         # Wait for gossip node to join cluster as FOLLOWER
         # This proves gossip worked - the node couldn't have found the cluster otherwise

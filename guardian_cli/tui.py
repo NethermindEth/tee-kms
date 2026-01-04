@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from rich.console import Console
 from rich.progress import Progress
 
-from .utils.tab_manager import TabManager, SOCKET_PATH, render_zellij_config
+from .utils.tab_manager import TabManager, get_socket_path, get_status_file_path, render_zellij_config
 from .utils.status_renderer import start_background_renderer
 
 
@@ -27,12 +27,15 @@ def launch_zellij(tab_name: str, python_module: str, module_args: list[str] | No
         python_module: Python module to run
         module_args: Optional list of arguments to pass to the Python module
     """
+    socket_path = get_socket_path()
+    status_file = get_status_file_path()
+
     # Check if the communication socket is active
-    if os.path.exists(SOCKET_PATH):
+    if os.path.exists(socket_path):
         try:
             test_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             test_sock.settimeout(0.5)
-            test_sock.connect(SOCKET_PATH)
+            test_sock.connect(socket_path)
             test_sock.close()
             print("Another Guardian Test Session is active. Please wait for it to complete.")
             return
@@ -40,7 +43,7 @@ def launch_zellij(tab_name: str, python_module: str, module_args: list[str] | No
             pass  # Socket exists but not active, safe to proceed
 
     # Clean up old status file
-    Path("/tmp/guardian_status.txt").unlink(missing_ok=True)
+    Path(status_file).unlink(missing_ok=True)
 
     # Render config and layout dynamically (no TabManager needed - just static KDL)
     config_kdl = render_zellij_config()
@@ -73,6 +76,8 @@ def _render_simple_layout(tab_name: str, python_module: str, module_args: list[s
     Returns:
         KDL layout string
     """
+    status_file = get_status_file_path()
+
     # Build args line for KDL
     args_parts = [f'"-m"', f'"{python_module}"']
     if module_args:
@@ -83,7 +88,7 @@ def _render_simple_layout(tab_name: str, python_module: str, module_args: list[s
     tab name="{tab_name}" focus=true split_direction="horizontal" {{
         pane size=9 {{
             command "bash"
-            args "-c" "while true; do tput cup 0 0; cat /tmp/guardian_status.txt 2>/dev/null; sleep 0.1; done"
+            args "-c" "while true; do tput cup 0 0; cat {status_file} 2>/dev/null; sleep 0.1; done"
         }}
         pane focus=true {{
             command "python3"
@@ -111,8 +116,11 @@ def startup_tui(title, tabs_config, metrics) -> tuple[TabManager, Progress]:
         The stop_renderer callback is automatically registered with atexit,
         so you don't need to manually call cleanup_tui() in most cases.
     """
-    # Cleanup old state files
-    for f in ["/tmp/guardian_status.txt", "/tmp/guardian_panes.json", "/tmp/guardian_state.json"]:
+    status_file = get_status_file_path()
+    socket_path = get_socket_path()
+
+    # Cleanup old state files (use namespaced paths)
+    for f in [status_file, socket_path]:
         try:
             Path(f).unlink(missing_ok=True)
         except Exception:

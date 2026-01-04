@@ -1,5 +1,6 @@
 """Bootstrap tests for cluster initialization and RAFT consensus verification."""
 
+import subprocess
 import time
 
 import pytest
@@ -13,9 +14,9 @@ from tests.helpers import (
     create_monitor,
     get_cluster_state,
     get_health,
-    kill_vms,
-    launch_vms,
-    set_log_context,
+    kill_vms_parallel,
+    launch_vms_parallel,
+    set_test_context,
     wait_for_ready,
 )
 
@@ -34,12 +35,12 @@ def test_cluster_bootstrap(cluster_ips):
     """
     test_ips = cluster_ips[:5]
 
-    kill_vms(cluster_ips)
-    launch_vms(test_ips)
+    kill_vms_parallel(cluster_ips)
+    launch_vms_parallel(test_ips)
 
     monitor = create_monitor(test_ips)
     try:
-        set_log_context(test_ips, "test-id", "test_cluster_bootstrap", monitor)
+        set_test_context(test_ips, "test_cluster_bootstrap")
         wait_for_ready(monitor)
 
         # Give cluster a moment to fully stabilize
@@ -93,12 +94,12 @@ def test_bootstrap_failover(cluster_ips):
     test_ips = cluster_ips[:5]
     bootstrap_ip = test_ips[0]  # .20 is the bootstrap coordinator
 
-    kill_vms(cluster_ips)
-    launch_vms(test_ips)
+    kill_vms_parallel(cluster_ips)
+    launch_vms_parallel(test_ips)
 
     monitor = create_monitor(test_ips)
     try:
-        set_log_context(test_ips, "test-id", "test_bootstrap_failover", monitor)
+        set_test_context(test_ips, "test_bootstrap_failover")
 
         # Wait for bootstrap coordinator to have at least 1 trusted peer, then kill it
         bootstrap_vm = monitor.vms[0]
@@ -119,7 +120,7 @@ def test_bootstrap_failover(cluster_ips):
             raise TimeoutError(f"Bootstrap node {bootstrap_ip} never discovered peers")
 
         # Kill bootstrap coordinator early
-        kill_vms([bootstrap_ip])
+        subprocess.run(["guardian", "vm", "kill", "-t", bootstrap_ip], check=True)
         monitor.wait_for_status(bootstrap_vm, VMStatus.STOPPED, timeout=30)
         print(f"Killed bootstrap coordinator: {bootstrap_ip}")
 
@@ -138,7 +139,7 @@ def test_bootstrap_failover(cluster_ips):
 
         # Now kill the elected leader to force a new election
         print(f"Killing leader: {first_leader}")
-        kill_vms([first_leader])
+        subprocess.run(["guardian", "vm", "kill", "-t", first_leader], check=True)
         leader_vm = next(vm for vm in monitor.vms if vm.ip == first_leader)
         monitor.wait_for_status(leader_vm, VMStatus.STOPPED, timeout=30)
 
@@ -158,7 +159,7 @@ def test_bootstrap_failover(cluster_ips):
 
         # Restart the original bootstrap coordinator
         print(f"Restarting bootstrap coordinator: {bootstrap_ip}")
-        launch_vms([bootstrap_ip])
+        subprocess.run(["guardian", "vm", "launch", "-t", bootstrap_ip], check=True)
         monitor.wait_for_status(bootstrap_vm, (VMStatus.LEADER, VMStatus.FOLLOWER), timeout=120)
 
         # Give cluster time to stabilize

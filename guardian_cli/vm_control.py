@@ -180,3 +180,56 @@ def reconnect(target):
         remote_execute(config, cmd, streaming=False, raise_on_nonzero=False)
 
     click.echo(f"✅ VM reconnected")
+
+
+@vm.command("read-measurements")
+def read_measurements():
+    """Read TDX measurements from global cache for current workspace's boot.img.
+
+    Computes the SHA256 hash of the workspace's boot.img, looks up measurements
+    in the global cache (/tmp/guardian-rtmr-cache/{hash}/), and prints the
+    raw tdx-info output to stdout.
+
+    This command is designed for use by pytest fixtures to load measurements
+    without needing to know the boot image hash.
+
+    Examples:
+        guardian vm read-measurements              # Print measurements to stdout
+        guardian vm read-measurements | grep RTMR  # Filter for RTMR lines
+    """
+    import sys
+    from guardian_cli.utils import load_config, remote_execute
+
+    config = load_config()
+    workspace = config["paths"]["workspace"]
+    boot_image = f"{workspace}/test-vm-result/boot.img"
+    cache_dir = "/tmp/guardian-rtmr-cache"
+
+    # Compute boot image hash
+    result = remote_execute(
+        config,
+        f"sha256sum {boot_image} | cut -d' ' -f1",
+        streaming=False,
+        raise_on_nonzero=True,
+    )
+    boot_hash = result.stdout.strip()
+
+    # Read from cache
+    cache_file = f"{cache_dir}/{boot_hash}/measurements.txt"
+    result = remote_execute(
+        config,
+        f"cat {cache_file}",
+        streaming=False,
+        raise_on_nonzero=False,
+    )
+
+    if result.returncode != 0:
+        click.echo(f"❌ Measurements not found in cache for boot.img hash {boot_hash[:16]}...", err=True)
+        click.echo(f"   Cache file: {cache_file}", err=True)
+        click.echo(
+            f"   Run 'guardian test integration' or 'guardian test bootstrap' to extract measurements first.", err=True
+        )
+        sys.exit(1)
+
+    # Print raw measurements to stdout (for pytest to capture)
+    click.echo(result.stdout, nl=False)

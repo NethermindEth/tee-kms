@@ -1,426 +1,288 @@
 """
-Integration tests for node failure and recovery scenarios.
+Integration tests for node failure scenarios (simulated via network isolation).
 
-Tests cover:
-- Follower crashes and recovery
-- Leader crashes and recovery
-- Multiple node failures
-- Non-graceful shutdowns (SIGKILL)
-- Graceful shutdowns
-- Data persistence across restarts
+These tests verify cluster behavior when nodes become unreachable. Network
+isolation is used to simulate node failures, allowing the test to verify
+recovery without needing to restart VMs.
+
+Tests covered by bootstrap (not duplicated here):
+- Follower crash and restart: test_bootstrap/test_core.py::test_bootstrap_failover
+- Leader crash and restart: test_bootstrap/test_core.py::test_bootstrap_failover
+
+Tests in this file:
+- Multiple follower failures (maintain quorum)
+- Majority failure blocks cluster progress
+- Repeated failures of same node
 """
+
+import subprocess
+import time
 
 import pytest
 
-
-@pytest.mark.integration
-def test_follower_crash_and_recovery(vm_monitor):
-    """
-    Test follower crash and recovery.
-
-    Verifies:
-    - Cluster continues operation when follower crashes
-    - Follower catches up on restart
-    - No data loss for follower
-    """
-    # --- Setup: 5-node cluster
-    # subprocess.call(["guardian", "cluster", "start", "--nodes", "5"])
-    # vm_monitor.wait_for_all_healthy(timeout=30.0)
-
-    # --- Write initial data
-    # leader = get_leader(vm_monitor)
-    # for i in range(10):
-    #     write_key(leader.ip, f"pre_crash_{i}", f"value_{i}")
-
-    # --- Wait for replication
-    # wait_for_log_index_on_all(vm_monitor, expected_index=10, timeout=5.0)
-
-    # --- Get a follower and kill it
-    # follower = get_follower(vm_monitor, index=0)
-    # follower_id = follower.id
-    # subprocess.call(["guardian", "vm", "kill", "--target", follower.ip])
-
-    # --- Wait for VM to be marked as KILLED
-    # vm_monitor.wait_for_status(follower_id, status="KILLED", timeout=5.0)
-
-    # --- Write more data while follower is down
-    # for i in range(10, 20):
-    #     write_key(leader.ip, f"during_crash_{i}", f"value_{i}")
-
-    # --- Verify: Remaining nodes have new data
-    # for node in vm_monitor.nodes:
-    #     if node.id == follower_id:
-    #         continue
-    #     value = read_key(node.ip, "during_crash_15")
-    #     assert value == "value_15"
-
-    # --- Restart follower
-    # subprocess.call(["guardian", "vm", "restart", "--target", follower.ip])
-    # vm_monitor.wait_for_status(follower_id, status="READY", timeout=30.0)
-
-    # --- Wait for follower to catch up
-    # leader_log_index = get_metrics(leader.ip)["last_log_index"]
-    # wait_for_condition(
-    #     lambda: get_metrics(follower.ip)["last_log_index"] >= leader_log_index,
-    #     timeout=10.0,
-    #     description="Follower catches up"
-    # )
-
-    # --- Verify: Follower has all data
-    # for i in range(20):
-    #     if i < 10:
-    #         value = read_key(follower.ip, f"pre_crash_{i}")
-    #         assert value == f"value_{i}"
-    #     else:
-    #         value = read_key(follower.ip, f"during_crash_{i}")
-    #         assert value == f"value_{i}"
-
-    # --- Verify: Follower is healthy member of cluster
-    # follower_metrics = get_metrics(follower.ip)
-    # assert follower_metrics["server_state"] == "Follower"
-    # assert follower_metrics["current_leader"] == leader.id
-
-    pass
+from tests.helpers import (
+    assert_consistent_term,
+    assert_single_leader,
+    get_cluster_state,
+    get_health,
+    wait_for_healthy_cluster,
+    wait_for_leader,
+)
 
 
 @pytest.mark.integration
-def test_leader_crash_and_recovery(vm_monitor):
+def test_multiple_follower_failures(cluster_ips, cluster_logs):
     """
-    Test leader crash and recovery.
+    Test that cluster survives multiple follower failures (minority failure).
+
+    This verifies that when multiple followers become unreachable but quorum
+    is maintained (leader + 2 followers = 3/5), the cluster continues operating.
 
     Verifies:
-    - New leader elected after crash
-    - Old leader becomes follower on restart
-    - Old leader's log reconciled with cluster
-    - No split-brain when old leader returns
+    - Cluster survives when minority of followers fail
+    - Leader remains stable
+    - Cluster continues to have quorum (3 of 5)
+    - Full recovery when nodes return
+
+    Test sequence:
+    1. Start 5-node cluster
+    2. Disconnect 2 followers simultaneously
+    3. Verify cluster operational (leader + 2 remaining followers)
+    4. Reconnect both followers
+    5. Verify full recovery
     """
-    # --- Setup: 5-node cluster
-    # subprocess.call(["guardian", "cluster", "start", "--nodes", "5"])
-    # vm_monitor.wait_for_all_healthy(timeout=30.0)
+    test_ips = cluster_ips[:5]
+    disconnected_ips: list[str] = []
 
-    # --- Write initial data
-    # leader = get_leader(vm_monitor)
-    # leader_id = leader.id
-    # initial_term = get_metrics(leader.ip)["raft_term"]
-    #
-    # for i in range(10):
-    #     write_key(leader.ip, f"pre_crash_{i}", f"value_{i}")
+    try:
+        # Wait for cluster formation
+        cluster_logs.wait_for_pattern(
+            r"Cluster bootstrap successful|Joined cluster",
+            match_all=[{"host_id": ip} for ip in test_ips],
+            timeout=120,
+        )
 
-    # --- Kill leader (hard crash)
-    # subprocess.call(["guardian", "vm", "kill", "--target", leader.ip])
-    # vm_monitor.wait_for_status(leader_id, status="KILLED", timeout=5.0)
+        initial_state = get_cluster_state(test_ips)
+        initial_leader = assert_single_leader(initial_state)
+        initial_term = assert_consistent_term(initial_state)
+        print(f"Initial: leader={initial_leader}, term={initial_term}")
 
-    # --- Wait for new leader election
-    # remaining_nodes = [n for n in vm_monitor.nodes if n.id != leader_id]
-    # wait_for_condition(
-    #     lambda: any(get_metrics(n.ip)["raft_is_leader"] == 1 for n in remaining_nodes),
-    #     timeout=10.0,
-    #     description="New leader elected"
-    # )
+        # Disconnect 2 followers (keeping leader + 2 others for quorum)
+        followers = [ip for ip in test_ips if ip != initial_leader]
+        nodes_to_fail = followers[:2]
+        surviving_ips = [initial_leader] + followers[2:]
 
-    # --- Get new leader
-    # new_leader = get_leader_from_nodes(remaining_nodes)
-    # new_term = get_metrics(new_leader.ip)["raft_term"]
-    # assert new_term > initial_term, "New leader should have higher term"
+        print(f"Failing 2 followers: {nodes_to_fail}")
+        print(f"Surviving nodes: {surviving_ips}")
+        for ip in nodes_to_fail:
+            subprocess.run(["guardian", "vm", "disconnect", "-t", ip], check=True)
+        disconnected_ips = list(nodes_to_fail)
 
-    # --- Write data with new leader
-    # for i in range(10, 20):
-    #     write_key(new_leader.ip, f"new_leader_{i}", f"value_{i}")
+        # Give cluster time to detect failures
+        time.sleep(10)
 
-    # --- Restart old leader
-    # subprocess.call(["guardian", "vm", "restart", "--target", leader.ip])
-    # vm_monitor.wait_for_status(leader_id, status="READY", timeout=30.0)
+        # Verify cluster still operational with 3 nodes (quorum)
+        mid_state = get_cluster_state(surviving_ips)
+        mid_leader = assert_single_leader(mid_state)
+        mid_term = assert_consistent_term(mid_state)
 
-    # --- Verify: Old leader becomes follower
-    # wait_for_condition(
-    #     lambda: get_metrics(leader.ip)["server_state"] == "Follower",
-    #     timeout=10.0,
-    #     description="Old leader becomes follower"
-    # )
+        assert mid_leader == initial_leader, f"Leader should remain: {initial_leader} -> {mid_leader}"
+        assert mid_term == initial_term, f"Term should not change: {initial_term} -> {mid_term}"
+        print(f"Cluster operational with 3 nodes: leader={mid_leader}, term={mid_term}")
 
-    # --- Verify: Old leader recognizes new leader
-    # old_leader_metrics = get_metrics(leader.ip)
-    # assert old_leader_metrics["current_leader"] == new_leader.id
-    # assert old_leader_metrics["raft_term"] >= new_term
+        # Reconnect both followers
+        print(f"Reconnecting followers: {nodes_to_fail}")
+        for ip in nodes_to_fail:
+            subprocess.run(["guardian", "vm", "reconnect", "-t", ip], check=True)
+        disconnected_ips = []
 
-    # --- Verify: Old leader syncs all new data
-    # new_leader_log_index = get_metrics(new_leader.ip)["last_log_index"]
-    # wait_for_condition(
-    #     lambda: get_metrics(leader.ip)["last_log_index"] >= new_leader_log_index,
-    #     timeout=10.0,
-    #     description="Old leader syncs log"
-    # )
+        # Wait for full recovery
+        final_state = wait_for_healthy_cluster(test_ips, timeout=60)
+        assert_single_leader(final_state)
+        print("Full cluster recovery achieved")
 
-    # --- Verify: Old leader has all data
-    # for i in range(10, 20):
-    #     value = read_key(leader.ip, f"new_leader_{i}")
-    #     assert value == f"value_{i}"
+        print("Multiple follower failures test passed")
 
-    # --- Verify: Only one leader in cluster
-    # leader_count = sum(
-    #     1 for n in vm_monitor.nodes if get_metrics(n.ip)["raft_is_leader"] == 1
-    # )
-    # assert leader_count == 1
-
-    pass
+    finally:
+        for ip in disconnected_ips:
+            subprocess.run(["guardian", "vm", "reconnect", "-t", ip], check=False)
 
 
 @pytest.mark.integration
-def test_multiple_node_failures(vm_monitor):
+def test_majority_failure_blocks_cluster(cluster_ips, cluster_logs):
     """
-    Test multiple nodes failing simultaneously.
+    Test that majority failure blocks cluster operation.
+
+    This verifies the fundamental RAFT property that a cluster cannot make
+    progress without quorum. When majority is unreachable, remaining nodes
+    cannot elect a leader.
 
     Verifies:
-    - Cluster survives if majority remains
-    - Cluster stops if majority lost
-    - Recovery when nodes return
+    - Cluster loses quorum when majority fails
+    - Remaining minority cannot elect leader
+    - Cluster recovers when enough nodes return to form quorum
+
+    Test sequence:
+    1. Start 5-node cluster
+    2. Disconnect 3 nodes (majority)
+    3. Verify remaining 2 nodes cannot elect leader
+    4. Reconnect 1 node to restore quorum
+    5. Verify cluster recovers with 3 nodes
+    6. Reconnect remaining nodes
+    7. Verify full recovery
     """
-    # --- Setup: 5-node cluster
-    # subprocess.call(["guardian", "cluster", "start", "--nodes", "5"])
-    # vm_monitor.wait_for_all_healthy(timeout=30.0)
+    test_ips = cluster_ips[:5]
+    disconnected_ips: list[str] = []
 
-    # --- Write initial data
-    # leader = get_leader(vm_monitor)
-    # for i in range(10):
-    #     write_key(leader.ip, f"initial_{i}", f"value_{i}")
+    try:
+        # Wait for cluster formation
+        cluster_logs.wait_for_pattern(
+            r"Cluster bootstrap successful|Joined cluster",
+            match_all=[{"host_id": ip} for ip in test_ips],
+            timeout=120,
+        )
 
-    # --- Scenario 1: Kill 2 nodes (minority) - cluster should survive
-    # nodes_to_kill = [vm_monitor.nodes[0], vm_monitor.nodes[1]]
-    # for node in nodes_to_kill:
-    #     subprocess.call(["guardian", "vm", "kill", "--target", node.ip])
+        initial_state = get_cluster_state(test_ips)
+        assert_single_leader(initial_state)
 
-    # --- Wait for kills to register
-    # for node in nodes_to_kill:
-    #     vm_monitor.wait_for_status(node.id, status="KILLED", timeout=5.0)
+        # Disconnect 3 nodes (majority)
+        nodes_to_fail = test_ips[:3]
+        minority_ips = test_ips[3:]
+        print(f"Failing majority: {nodes_to_fail}")
+        print(f"Minority remaining: {minority_ips}")
+        for ip in nodes_to_fail:
+            subprocess.run(["guardian", "vm", "disconnect", "-t", ip], check=True)
+        disconnected_ips = list(nodes_to_fail)
 
-    # --- Verify: Cluster still has leader
-    # remaining = [n for n in vm_monitor.nodes if n not in nodes_to_kill]
-    # wait_for_condition(
-    #     lambda: any(get_metrics(n.ip)["raft_is_leader"] == 1 for n in remaining),
-    #     timeout=10.0,
-    #     description="Leader exists with 3/5 nodes"
-    # )
+        # Wait for minority to attempt elections
+        print("Waiting for minority to attempt elections...")
+        time.sleep(15)
 
-    # --- Verify: Cluster accepts writes
-    # current_leader = get_leader_from_nodes(remaining)
-    # response = write_key(current_leader.ip, "minority_failure", "value")
-    # assert response.status == 200
+        # Verify no leader in minority
+        leader_count = 0
+        for ip in minority_ips:
+            try:
+                health = get_health(ip, timeout=3)
+                if health["status"] == "LEADER":
+                    leader_count += 1
+                print(f"Minority node {ip}: status={health['status']}")
+            except Exception as e:
+                print(f"Minority node {ip}: error={e}")
 
-    # --- Restart killed nodes
-    # for node in nodes_to_kill:
-    #     subprocess.call(["guardian", "vm", "restart", "--target", node.ip])
-    #     vm_monitor.wait_for_status(node.id, status="READY", timeout=30.0)
+        assert leader_count == 0, f"Minority should not elect leader, found {leader_count}"
+        print("Minority correctly cannot elect leader (quorum lost)")
 
-    # --- Wait for full cluster recovery
-    # asyncio.sleep(10.0)
+        # Reconnect 1 node to restore quorum (2 minority + 1 = 3 = quorum)
+        node_to_restore = nodes_to_fail[0]
+        print(f"Reconnecting one node to restore quorum: {node_to_restore}")
+        subprocess.run(["guardian", "vm", "reconnect", "-t", node_to_restore], check=True)
+        disconnected_ips.remove(node_to_restore)
 
-    # --- Verify: All 5 nodes healthy
-    # vm_monitor.wait_for_all_healthy(timeout=30.0)
+        # Wait for cluster to recover with 3 nodes
+        active_ips = minority_ips + [node_to_restore]
+        wait_for_leader(active_ips, timeout=30)
+        print("Cluster recovered with quorum (3 nodes), leader elected")
 
-    # --- Scenario 2: Kill 3 nodes (majority) - cluster should stop
-    # nodes_to_kill_2 = [vm_monitor.nodes[0], vm_monitor.nodes[1], vm_monitor.nodes[2]]
-    # for node in nodes_to_kill_2:
-    #     subprocess.call(["guardian", "vm", "kill", "--target", node.ip])
+        # Reconnect remaining nodes
+        remaining = disconnected_ips[:]
+        if remaining:
+            print(f"Reconnecting remaining nodes: {remaining}")
+            for ip in remaining:
+                subprocess.run(["guardian", "vm", "reconnect", "-t", ip], check=True)
+            disconnected_ips = []
 
-    # --- Wait for kills
-    # for node in nodes_to_kill_2:
-    #     vm_monitor.wait_for_status(node.id, status="KILLED", timeout=5.0)
+        # Verify full recovery
+        final_state = wait_for_healthy_cluster(test_ips, timeout=60)
+        assert_single_leader(final_state)
+        print("Full cluster recovery achieved")
 
-    # --- Verify: Remaining 2 nodes cannot elect leader
-    # remaining_2 = [n for n in vm_monitor.nodes if n not in nodes_to_kill_2]
-    # asyncio.sleep(10.0)
-    # for node in remaining_2:
-    #     metrics = get_metrics(node.ip)
-    #     assert metrics["raft_is_leader"] == 0, "Minority cannot elect leader"
+        print("Majority failure test passed")
 
-    # --- Verify: Writes fail (no quorum)
-    # try:
-    #     response = write_key(remaining_2[0].ip, "should_fail", "value", timeout=5.0)
-    #     assert response.status != 200
-    # except TimeoutError:
-    #     pass  # Expected
-
-    # --- Restart nodes to restore majority
-    # subprocess.call(["guardian", "vm", "restart", "--target", nodes_to_kill_2[0].ip])
-    # vm_monitor.wait_for_status(nodes_to_kill_2[0].id, status="READY", timeout=30.0)
-
-    # --- Verify: Leader elected with majority restored
-    # wait_for_condition(
-    #     lambda: count_leaders(vm_monitor) == 1,
-    #     timeout=10.0,
-    #     description="Leader elected after majority restored"
-    # )
-
-    pass
+    finally:
+        for ip in disconnected_ips:
+            subprocess.run(["guardian", "vm", "reconnect", "-t", ip], check=False)
 
 
 @pytest.mark.integration
-def test_repeated_node_crashes(vm_monitor):
+def test_repeated_node_failures(cluster_ips, cluster_logs):
     """
-    Test same node crashing multiple times.
+    Test that a node can fail and recover multiple times without corruption.
+
+    This verifies cluster stability when the same node experiences repeated
+    network failures. The cluster should handle this gracefully without
+    state corruption or instability.
 
     Verifies:
-    - Node can rejoin multiple times
-    - No corruption from repeated crashes
-    - Cluster remains stable
+    - Node can become unreachable multiple times
+    - Cluster remains stable during repeated failures
+    - No corruption from repeated failures
+    - Node correctly rejoins each time
+
+    Test sequence:
+    1. Start 5-node cluster
+    2. Disconnect a follower
+    3. Reconnect the follower
+    4. Repeat steps 2-3 multiple times
+    5. Verify cluster health after each cycle
     """
-    # --- Setup: 5-node cluster
-    # subprocess.call(["guardian", "cluster", "start", "--nodes", "5"])
-    # vm_monitor.wait_for_all_healthy(timeout=30.0)
+    test_ips = cluster_ips[:5]
+    target_ip: str = ""
 
-    # --- Select a follower to repeatedly crash
-    # follower = get_follower(vm_monitor, index=0)
-    #
-    # for crash_iteration in range(5):
-    #     # --- Write some data
-    #     leader = get_leader(vm_monitor)
-    #     for i in range(5):
-    #         key = f"crash_{crash_iteration}_key_{i}"
-    #         write_key(leader.ip, key, f"value_{i}")
-    #
-    #     # --- Kill follower
-    #     subprocess.call(["guardian", "vm", "kill", "--target", follower.ip])
-    #     vm_monitor.wait_for_status(follower.id, status="KILLED", timeout=5.0)
-    #
-    #     # --- Wait a bit
-    #     asyncio.sleep(2.0)
-    #
-    #     # --- Restart follower
-    #     subprocess.call(["guardian", "vm", "restart", "--target", follower.ip])
-    #     vm_monitor.wait_for_status(follower.id, status="READY", timeout=30.0)
-    #
-    #     # --- Wait for sync
-    #     asyncio.sleep(5.0)
-    #
-    #     # --- Verify: Follower has latest data
-    #     leader_log_index = get_metrics(leader.ip)["last_log_index"]
-    #     follower_log_index = get_metrics(follower.ip)["last_log_index"]
-    #     assert follower_log_index == leader_log_index, f"Iteration {crash_iteration}: logs should match"
+    try:
+        # Wait for cluster formation
+        cluster_logs.wait_for_pattern(
+            r"Cluster bootstrap successful|Joined cluster",
+            match_all=[{"host_id": ip} for ip in test_ips],
+            timeout=120,
+        )
 
-    # --- Final verification: All data present on repeatedly crashed node
-    # for crash_iteration in range(5):
-    #     for i in range(5):
-    #         key = f"crash_{crash_iteration}_key_{i}"
-    #         value = read_key(follower.ip, key)
-    #         assert value == f"value_{i}"
+        initial_state = get_cluster_state(test_ips)
+        initial_leader = assert_single_leader(initial_state)
+        print(f"Initial leader: {initial_leader}")
 
-    pass
+        # Select a follower to repeatedly fail
+        target_ip = next(ip for ip in test_ips if ip != initial_leader)
+        print(f"Target for repeated failures: {target_ip}")
 
+        for iteration in range(3):
+            print(f"\n--- Failure iteration {iteration + 1} ---")
 
-@pytest.mark.integration
-def test_graceful_vs_ungraceful_shutdown(vm_monitor):
-    """
-    Test difference between graceful shutdown and crash.
+            # Disconnect target
+            print(f"Disconnecting: {target_ip}")
+            subprocess.run(["guardian", "vm", "disconnect", "-t", target_ip], check=True)
 
-    Verifies:
-    - Graceful shutdown saves state cleanly
-    - Ungraceful shutdown (SIGKILL) also recovers correctly
-    - Both result in consistent final state
-    """
-    # --- Setup: 3-node cluster
-    # subprocess.call(["guardian", "cluster", "start", "--nodes", "3"])
-    # vm_monitor.wait_for_all_healthy(timeout=30.0)
+            # Give cluster time to detect
+            time.sleep(5)
 
-    # --- Write data
-    # leader = get_leader(vm_monitor)
-    # for i in range(10):
-    #     write_key(leader.ip, f"key_{i}", f"value_{i}")
+            # Verify cluster still operational without target
+            remaining_ips = [ip for ip in test_ips if ip != target_ip]
+            mid_state = get_cluster_state(remaining_ips)
+            assert_single_leader(mid_state)
+            print("Cluster operational without target")
 
-    # --- Test graceful shutdown on node 0
-    # node_0 = vm_monitor.nodes[0]
-    # subprocess.call(["guardian", "vm", "stop", "--target", node_0.ip, "--graceful"])
-    # vm_monitor.wait_for_status(node_0.id, status="STOPPED", timeout=10.0)
+            # Reconnect target
+            print(f"Reconnecting: {target_ip}")
+            subprocess.run(["guardian", "vm", "reconnect", "-t", target_ip], check=True)
 
-    # --- Restart gracefully stopped node
-    # subprocess.call(["guardian", "vm", "start", "--target", node_0.ip])
-    # vm_monitor.wait_for_status(node_0.id, status="READY", timeout=30.0)
+            # Wait for target to rejoin
+            time.sleep(5)
 
-    # --- Verify: Node rejoined correctly
-    # asyncio.sleep(5.0)
-    # node_0_metrics = get_metrics(node_0.ip)
-    # assert node_0_metrics["server_state"] in ["Follower", "Leader"]
+            # Verify target rejoined correctly
+            target_health = get_health(target_ip)
+            assert target_health["status"] == "FOLLOWER", (
+                f"Iteration {iteration + 1}: target should be FOLLOWER, got {target_health['status']}"
+            )
 
-    # --- Verify: All data present
-    # for i in range(10):
-    #     value = read_key(node_0.ip, f"key_{i}")
-    #     assert value == f"value_{i}"
+            state = get_cluster_state(test_ips)
+            assert_single_leader(state)
+            print(f"Iteration {iteration + 1}: cluster healthy, target rejoined as FOLLOWER")
 
-    # --- Test ungraceful shutdown (SIGKILL) on node 1
-    # node_1 = vm_monitor.nodes[1]
-    # subprocess.call(["guardian", "vm", "kill", "--target", node_1.ip])
-    # vm_monitor.wait_for_status(node_1.id, status="KILLED", timeout=5.0)
+        # Final verification
+        final_state = wait_for_healthy_cluster(test_ips, timeout=30)
+        assert_single_leader(final_state)
+        print("\nRepeated node failures test passed")
 
-    # --- Restart killed node
-    # subprocess.call(["guardian", "vm", "restart", "--target", node_1.ip])
-    # vm_monitor.wait_for_status(node_1.id, status="READY", timeout=30.0)
-
-    # --- Verify: Node rejoined correctly after hard crash
-    # asyncio.sleep(5.0)
-    # node_1_metrics = get_metrics(node_1.ip)
-    # assert node_1_metrics["server_state"] in ["Follower", "Leader"]
-
-    # --- Verify: All data present after hard crash
-    # for i in range(10):
-    #     value = read_key(node_1.ip, f"key_{i}")
-    #     assert value == f"value_{i}"
-
-    # --- Verify: Both nodes have same log index
-    # node_0_index = get_metrics(node_0.ip)["last_log_index"]
-    # node_1_index = get_metrics(node_1.ip)["last_log_index"]
-    # assert node_0_index == node_1_index
-
-    pass
-
-
-@pytest.mark.integration
-def test_crash_during_log_replication(vm_monitor):
-    """
-    Test node crash during active log replication.
-
-    Verifies:
-    - Partial replication handled correctly
-    - No log corruption
-    - Node recovers and syncs correctly
-    """
-    # --- Setup: 3-node cluster
-    # subprocess.call(["guardian", "cluster", "start", "--nodes", "3"])
-    # vm_monitor.wait_for_all_healthy(timeout=30.0)
-
-    # --- Get leader and follower
-    # leader = get_leader(vm_monitor)
-    # follower = get_follower(vm_monitor, index=0)
-
-    # --- Start rapid writes
-    # write_task = asyncio.create_task(
-    #     rapid_writes(leader.ip, num_writes=100)
-    # )
-
-    # --- After a moment, kill follower mid-replication
-    # asyncio.sleep(0.5)
-    # subprocess.call(["guardian", "vm", "kill", "--target", follower.ip])
-
-    # --- Wait for writes to complete
-    # write_task
-
-    # --- Restart follower
-    # subprocess.call(["guardian", "vm", "restart", "--target", follower.ip])
-    # vm_monitor.wait_for_status(follower.id, status="READY", timeout=30.0)
-
-    # --- Wait for sync
-    # leader_log_index = get_metrics(leader.ip)["last_log_index"]
-    # wait_for_condition(
-    #     lambda: get_metrics(follower.ip)["last_log_index"] >= leader_log_index,
-    #     timeout=15.0,
-    #     description="Follower syncs after crash during replication"
-    # )
-
-    # --- Verify: No log corruption
-    # follower_metrics = get_metrics(follower.ip)
-    # assert follower_metrics["server_state"] == "Follower"
-
-    # --- Verify: All writes are present
-    # for i in range(100):
-    #     value = read_key(follower.ip, f"rapid_{i}")
-    #     assert value == f"value_{i}"
-
-    pass
+    finally:
+        # Ensure target is reconnected
+        if target_ip:
+            subprocess.run(["guardian", "vm", "reconnect", "-t", target_ip], check=False)

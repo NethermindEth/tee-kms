@@ -14,7 +14,24 @@ from pathlib import Path
 from typing import List
 
 
-SOCKET_PATH = "/tmp/guardian_control.sock"
+def get_socket_path() -> str:
+    """Get the control socket path, namespaced by GUARDIAN_PARALLEL if set."""
+    parallel_id = os.environ.get("GUARDIAN_PARALLEL")
+    if parallel_id:
+        return f"/tmp/guardian-parallel-{parallel_id}-control.sock"
+    return "/tmp/guardian-control.sock"
+
+
+def get_status_file_path() -> str:
+    """Get the status file path, namespaced by GUARDIAN_PARALLEL if set."""
+    parallel_id = os.environ.get("GUARDIAN_PARALLEL")
+    if parallel_id:
+        return f"/tmp/guardian-parallel-{parallel_id}-status.txt"
+    return "/tmp/guardian-status.txt"
+
+
+# Legacy constant for backwards compatibility
+SOCKET_PATH = "/tmp/guardian-control.sock"
 
 
 def render_zellij_config() -> str:
@@ -26,6 +43,8 @@ def render_zellij_config() -> str:
 
     Uses shared_except to ensure keybindings work in all modes (normal, scroll, etc).
     Dynamically generates Ctrl+1 through Ctrl+9 keybindings for tab switching.
+
+    If GUARDIAN_PARALLEL is set, includes an env block to propagate it to all panes.
 
     Returns:
         KDL config string ready to pipe to `zellij --config /dev/stdin`
@@ -39,7 +58,17 @@ def render_zellij_config() -> str:
 
     tab_keybinds_str = "\n".join(tab_keybinds)
 
-    config = f"""default_mode "normal"
+    # Propagate GUARDIAN_PARALLEL to all panes if set
+    parallel_id = os.environ.get("GUARDIAN_PARALLEL")
+    env_block = ""
+    if parallel_id:
+        env_block = f"""env {{
+    GUARDIAN_PARALLEL "{parallel_id}"
+}}
+
+"""
+
+    config = f"""{env_block}default_mode "normal"
 
 keybinds {{
     shared_except "locked" {{
@@ -66,7 +95,7 @@ def render_tab_layout(command: str, args: List[str]) -> str:
     Generate a Zellij tab layout KDL string with status bar + command pane.
 
     All Guardian tabs follow the same structure:
-    - Top pane (9 lines): Status bar reading /tmp/guardian_status.txt
+    - Top pane (9 lines): Status bar reading the namespaced status file
     - Bottom pane (remaining space): Command output
 
     Args:
@@ -82,12 +111,13 @@ def render_tab_layout(command: str, args: List[str]) -> str:
     """
     # Format args for KDL (all args on one line, space-separated, each quoted)
     args_list = " ".join(f'"{arg}"' for arg in args)
+    status_file = get_status_file_path()
 
     layout = f'''layout {{
     tab split_direction="horizontal" {{
         pane size=9 {{
             command "bash"
-            args "-c" "while true; do tput cup 0 0; cat /tmp/guardian_status.txt 2>/dev/null; sleep 0.1; done"
+            args "-c" "while true; do tput cup 0 0; cat {status_file} 2>/dev/null; sleep 0.1; done"
         }}
         pane focus=true {{
             command "{command}"
@@ -115,10 +145,10 @@ class TabManager:
         tabs = manager.get_tabs_for_display()
     """
 
-    def __init__(self, socket_path=SOCKET_PATH):
+    def __init__(self, socket_path=None):
         self.tabs = []  # List of {name, tab_index, layout, spawned, is_main}
         self.active_idx = 0
-        self.socket_path = socket_path
+        self.socket_path = socket_path or get_socket_path()
         self.server_thread = None
         self.running = False
         self.socket_server = None
@@ -186,12 +216,13 @@ class TabManager:
 
         # Format args for KDL (all args on one line, space-separated, each quoted)
         args_list = " ".join(f'"{arg}"' for arg in first_tab["args"])
+        status_file = get_status_file_path()
 
         layout = f'''layout {{
     tab name="{first_tab_name}" focus=true split_direction="horizontal" {{
         pane size=9 {{
             command "bash"
-            args "-c" "while true; do tput cup 0 0; cat /tmp/guardian_status.txt 2>/dev/null; sleep 0.1; done"
+            args "-c" "while true; do tput cup 0 0; cat {status_file} 2>/dev/null; sleep 0.1; done"
         }}
         pane focus=true {{
             command "{first_tab["command"]}"

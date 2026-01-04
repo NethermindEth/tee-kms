@@ -1,462 +1,296 @@
 """
 Integration tests for network partition scenarios.
 
-Tests cover:
-- Minority partition behavior
-- Majority partition continues operation
-- Split-brain prevention
-- Partition healing and log reconciliation
-- Asymmetric partitions
+These tests verify cluster behavior during actual network partitions using
+iptables-based network isolation (guardian vm disconnect/reconnect).
+
+Tests covered by bootstrap (not duplicated here):
+- Partition healing and node rejoin: test_bootstrap/test_core.py::test_bootstrap_failover
+
+Tests in this file:
+- Majority partition continues operation when minority isolated
+- Split-brain prevention (no two leaders in same term)
+- Cascading failures and recovery
 """
+
+import subprocess
+import time
 
 import pytest
 
+from tests.helpers import (
+    assert_consistent_term,
+    assert_single_leader,
+    get_cluster_state,
+    wait_for_healthy_cluster,
+    wait_for_new_leader,
+)
+
 
 @pytest.mark.integration
-def test_minority_partition_cannot_elect_leader(vm_monitor):
+def test_majority_continues_operation(cluster_ips, cluster_logs):
     """
-    Test that minority partition cannot elect new leader or commit writes.
+    Test that majority partition continues normal operation when minority isolated.
+
+    This verifies that when followers are partitioned away, the majority
+    (including the leader) continues operating without disruption.
 
     Verifies:
-    - Minority cannot achieve quorum
-    - Minority cannot elect leader
-    - Minority nodes remain in Candidate/Follower state
-    - Writes to minority fail or timeout
+    - Majority maintains leader
+    - Majority can continue operation (term unchanged)
+    - Recovery when minority returns
+
+    Test sequence:
+    1. Start 5-node cluster
+    2. Disconnect 2 followers (minority)
+    3. Verify leader remains stable, term unchanged
+    4. Reconnect minority
+    5. Verify full recovery
     """
-    # --- Setup: 5-node cluster
-    # subprocess.call(["guardian", "cluster", "start", "--nodes", "5"])
-    # vm_monitor.wait_for_all_healthy(timeout=30.0)
+    test_ips = cluster_ips[:5]
+    disconnected_ips: list[str] = []
 
-    # --- Get initial leader
-    # leader = get_leader(vm_monitor)
-    # initial_term = get_metrics(leader.ip)["raft_term"]
+    try:
+        # Wait for cluster formation
+        cluster_logs.wait_for_pattern(
+            r"Cluster bootstrap successful|Joined cluster",
+            match_all=[{"host_id": ip} for ip in test_ips],
+            timeout=120,
+        )
 
-    # --- Create partition: [0,1] vs [2,3,4]
-    # minority = [vm_monitor.nodes[0], vm_monitor.nodes[1]]
-    # majority = [vm_monitor.nodes[2], vm_monitor.nodes[3], vm_monitor.nodes[4]]
+        initial_state = get_cluster_state(test_ips)
+        initial_leader = assert_single_leader(initial_state)
+        initial_term = assert_consistent_term(initial_state)
+        print(f"Initial: leader={initial_leader}, term={initial_term}")
 
-    # # Disconnect minority from majority
-    # for min_node in minority:
-    #     for maj_node in majority:
-    #         subprocess.call(["guardian", "vm", "disconnect",
-    #                         "--target", min_node.ip,
-    #                         "--from", maj_node.ip])
+        # Disconnect 2 followers (minority), keeping leader + 2 others (majority)
+        followers = [ip for ip in test_ips if ip != initial_leader]
+        minority_to_isolate = followers[:2]
+        majority_ips = [ip for ip in test_ips if ip not in minority_to_isolate]
 
-    # --- Wait for partition to take effect
-    # asyncio.sleep(5.0)
+        print(f"Isolating minority: {minority_to_isolate}")
+        print(f"Majority remaining: {majority_ips}")
+        for ip in minority_to_isolate:
+            subprocess.run(["guardian", "vm", "disconnect", "-t", ip], check=True)
+        disconnected_ips = minority_to_isolate
 
-    # --- Verify: If leader in minority, new leader elected in majority
-    # if leader in minority:
-    #     # Majority should elect new leader
-    #     wait_for_condition(
-    #         lambda: any(get_metrics(n.ip)["raft_is_leader"] == 1 for n in majority),
-    #         timeout=10.0,
-    #         description="Majority elects new leader"
-    #     )
+        # Give cluster time to detect partition
+        time.sleep(10)
 
-    # --- Verify: Minority cannot elect leader
-    # for node in minority:
-    #     metrics = get_metrics(node.ip)
-    #     assert metrics["raft_is_leader"] == 0, "Minority node should not be leader"
-    #     assert metrics["server_state"] in ["Candidate", "Follower"]
+        # Verify majority still operational
+        mid_state = get_cluster_state(majority_ips)
+        mid_leader = assert_single_leader(mid_state)
+        mid_term = assert_consistent_term(mid_state)
 
-    # --- Verify: Majority has exactly one leader
-    # majority_leader_count = sum(
-    #     1 for n in majority if get_metrics(n.ip)["raft_is_leader"] == 1
-    # )
-    # assert majority_leader_count == 1
+        assert mid_leader == initial_leader, f"Majority leader should remain: {initial_leader} -> {mid_leader}"
+        assert mid_term == initial_term, f"Term should not change: {initial_term} -> {mid_term}"
+        print(f"Majority operational: leader={mid_leader}, term={mid_term} (unchanged)")
 
-    # --- Verify: Writes to majority succeed
-    # majority_leader = [n for n in majority if get_metrics(n.ip)["raft_is_leader"] == 1][0]
-    # response = write_key(majority_leader.ip, "partition_test", "value")
-    # assert response.status == 200
+        # Reconnect minority
+        print(f"Reconnecting minority: {minority_to_isolate}")
+        for ip in minority_to_isolate:
+            subprocess.run(["guardian", "vm", "reconnect", "-t", ip], check=True)
+        disconnected_ips = []
 
-    # --- Verify: Writes to minority fail or timeout
-    # try:
-    #     response = write_key(minority[0].ip, "should_fail", "value", timeout=5.0)
-    #     assert response.status != 200, "Write to minority should fail"
-    # except TimeoutError:
-    #     pass  # Expected - minority can't achieve quorum
+        # Wait for full recovery
+        final_state = wait_for_healthy_cluster(test_ips, timeout=60)
+        final_leader = assert_single_leader(final_state)
+        final_term = assert_consistent_term(final_state)
 
-    pass
+        # Leader should remain stable through the whole process
+        assert final_leader == initial_leader, f"Leader should remain: {initial_leader} -> {final_leader}"
+        print(f"Full recovery: leader={final_leader}, term={final_term}")
+
+        print("Majority continues operation test passed")
+
+    finally:
+        for ip in disconnected_ips:
+            subprocess.run(["guardian", "vm", "reconnect", "-t", ip], check=False)
 
 
 @pytest.mark.integration
-def test_majority_partition_continues_operation(vm_monitor):
-    """
-    Test that majority partition continues normal operation.
-
-    Verifies:
-    - Majority elects/maintains leader
-    - Majority accepts and commits writes
-    - Majority nodes agree on log
-    - Cluster size metrics reflect partition
-    """
-    # --- Setup: 5-node cluster
-    # subprocess.call(["guardian", "cluster", "start", "--nodes", "5"])
-    # vm_monitor.wait_for_all_healthy(timeout=30.0)
-
-    # --- Write initial data
-    # leader = get_leader(vm_monitor)
-    # for i in range(10):
-    #     write_key(leader.ip, f"pre_partition_{i}", f"value_{i}")
-
-    # --- Wait for replication
-    # wait_for_log_index_on_all(vm_monitor, expected_index=10, timeout=5.0)
-    # pre_partition_index = get_metrics(leader.ip)["last_log_index"]
-
-    # --- Create partition: [0,1] vs [2,3,4]
-    # minority = [vm_monitor.nodes[0], vm_monitor.nodes[1]]
-    # majority = [vm_monitor.nodes[2], vm_monitor.nodes[3], vm_monitor.nodes[4]]
-
-    # for min_node in minority:
-    #     for maj_node in majority:
-    #         subprocess.call(["guardian", "vm", "disconnect",
-    #                         "--target", min_node.ip,
-    #                         "--from", maj_node.ip])
-
-    # --- Wait for partition detection
-    # asyncio.sleep(5.0)
-
-    # --- Get majority leader (may be new if old leader in minority)
-    # wait_for_condition(
-    #     lambda: any(get_metrics(n.ip)["raft_is_leader"] == 1 for n in majority),
-    #     timeout=10.0
-    # )
-    # majority_leader = [n for n in majority if get_metrics(n.ip)["raft_is_leader"] == 1][0]
-
-    # --- Verify: Majority accepts new writes
-    # for i in range(10):
-    #     response = write_key(majority_leader.ip, f"during_partition_{i}", f"value_{i}")
-    #     assert response.status == 200
-    #     assert response.json()["committed"] is True
-
-    # --- Verify: All majority nodes have same log
-    # majority_log_indices = [get_metrics(n.ip)["last_log_index"] for n in majority]
-    # assert len(set(majority_log_indices)) == 1, "Majority nodes should have same log"
-    # assert majority_log_indices[0] > pre_partition_index, "Log should have advanced"
-
-    # --- Verify: All majority nodes in same term
-    # majority_terms = [get_metrics(n.ip)["raft_term"] for n in majority]
-    # assert len(set(majority_terms)) == 1
-
-    # --- Verify: All majority nodes agree on leader
-    # for node in majority:
-    #     metrics = get_metrics(node.ip)
-    #     assert metrics["current_leader"] == majority_leader.id
-
-    pass
-
-
-@pytest.mark.integration
-def test_split_brain_prevention(vm_monitor):
+def test_split_brain_prevention(cluster_ips, cluster_logs):
     """
     Test that split-brain (two leaders in same term) never occurs.
 
+    This test repeatedly isolates the leader, waits for new election,
+    and verifies that at no point do we have multiple leaders claiming
+    the same term.
+
     Verifies:
-    - At most one leader per term
-    - Even with network partitions
-    - Even with multiple partitions
-    - Leader metrics consistent across term
+    - At most one leader at any time
+    - No two leaders in same term (critical safety property)
+    - Terms increase monotonically with elections
+
+    Test sequence:
+    1. Start 5-node cluster
+    2. Isolate leader, wait for new election
+    3. Verify term increased, single leader
+    4. Reconnect old leader
+    5. Repeat 2-4 multiple times
+    6. Verify no split-brain occurred
     """
-    # --- Setup: 5-node cluster
-    # subprocess.call(["guardian", "cluster", "start", "--nodes", "5"])
-    # vm_monitor.wait_for_all_healthy(timeout=30.0)
+    test_ips = cluster_ips[:5]
+    disconnected_leader: str = ""
 
-    # --- Continuously monitor for split-brain over 60 seconds
-    # split_brain_detected = False
-    # start_time = time.time()
-    #
-    # while time.time() - start_time < 60.0:
-    #     # --- Create random partitions
-    #     partition_type = random.choice(["minority", "symmetric", "asymmetric"])
-    #
-    #     if partition_type == "minority":
-    #         # Partition [0,1] from [2,3,4]
-    #         for i in [0, 1]:
-    #             for j in [2, 3, 4]:
-    #                 subprocess.call(["guardian", "vm", "disconnect",
-    #                                 "--target", vm_monitor.nodes[i].ip,
-    #                                 "--from", vm_monitor.nodes[j].ip])
-    #
-    #     # --- Wait a bit
-    #     asyncio.sleep(random.uniform(3, 8))
-    #
-    #     # --- Check for split-brain
-    #     leaders_by_term = {}
-    #     for node in vm_monitor.nodes:
-    #         try:
-    #             metrics = get_metrics(node.ip, timeout=2.0)
-    #             if metrics["raft_is_leader"] == 1:
-    #                 term = metrics["raft_term"]
-    #                 if term not in leaders_by_term:
-    #                     leaders_by_term[term] = []
-    #                 leaders_by_term[term].append(node.id)
-    #         except:
-    #             continue  # Node unreachable
-    #
-    #     # --- Verify: At most one leader per term
-    #     for term, leaders in leaders_by_term.items():
-    #         if len(leaders) > 1:
-    #             split_brain_detected = True
-    #             pytest.fail(f"Split-brain detected! Term {term} has leaders: {leaders}")
-    #
-    #     # --- Heal partition
-    #     subprocess.call(["guardian", "vm", "reconnect", "--all"])
-    #     asyncio.sleep(2.0)
-    #
-    # assert not split_brain_detected, "No split-brain should occur"
+    try:
+        # Wait for cluster formation
+        cluster_logs.wait_for_pattern(
+            r"Cluster bootstrap successful|Joined cluster",
+            match_all=[{"host_id": ip} for ip in test_ips],
+            timeout=120,
+        )
 
-    pass
+        # Track term progression
+        terms_seen: list[int] = []
+        split_brain_detected = False
+
+        for iteration in range(3):
+            print(f"\n--- Iteration {iteration + 1} ---")
+
+            # Get current state and check for split-brain
+            state = get_cluster_state(test_ips)
+
+            # Check leader count
+            leaders = [ip for ip, h in state.health.items() if h["status"] == "LEADER"]
+            if len(leaders) > 1:
+                # Check if they're in the same term (true split-brain)
+                leader_terms = {state.health[ip]["term"] for ip in leaders}
+                if len(leader_terms) == 1:
+                    split_brain_detected = True
+                    pytest.fail(f"SPLIT-BRAIN DETECTED: Multiple leaders {leaders} in term {leader_terms}")
+
+            leader = assert_single_leader(state)
+            term = assert_consistent_term(state)
+            terms_seen.append(term)
+            print(f"Leader: {leader}, Term: {term}")
+
+            # Disconnect leader to force new election
+            print(f"Isolating leader: {leader}")
+            subprocess.run(["guardian", "vm", "disconnect", "-t", leader], check=True)
+            disconnected_leader = leader
+
+            # Wait for new election among remaining nodes
+            remaining_ips = [ip for ip in test_ips if ip != leader]
+            new_leader = wait_for_new_leader(remaining_ips, leader, timeout=30)
+            new_state = get_cluster_state(remaining_ips)
+            new_term = assert_consistent_term(new_state)
+
+            assert new_term > term, f"Term must increase: {term} -> {new_term}"
+            terms_seen.append(new_term)
+            print(f"New leader: {new_leader}, New term: {new_term}")
+
+            # Reconnect old leader
+            print(f"Reconnecting old leader: {leader}")
+            subprocess.run(["guardian", "vm", "reconnect", "-t", leader], check=True)
+            disconnected_leader = ""
+
+            # Wait for cluster to stabilize
+            time.sleep(5)
+
+        # Final verification
+        final_state = get_cluster_state(test_ips)
+        assert_single_leader(final_state)
+
+        # Verify terms increased monotonically
+        for i in range(1, len(terms_seen)):
+            assert terms_seen[i] >= terms_seen[i - 1], f"Terms should not decrease: {terms_seen}"
+
+        assert not split_brain_detected, "Split-brain was detected during test"
+        print(f"\nTerm progression: {terms_seen}")
+        print("Split-brain prevention test passed")
+
+    finally:
+        if disconnected_leader:
+            subprocess.run(["guardian", "vm", "reconnect", "-t", disconnected_leader], check=False)
 
 
 @pytest.mark.integration
-def test_partition_healing_reconciles_logs(vm_monitor):
+def test_cascading_failures_recovery(cluster_ips, cluster_logs):
     """
-    Test that logs are reconciled when partition heals.
+    Test recovery from multiple sequential network failures.
+
+    This simulates cascading network issues where multiple nodes become
+    isolated one after another, then recover in sequence.
 
     Verifies:
-    - Minority logs rolled back to match majority
-    - No committed data lost in majority
-    - All nodes eventually have same log
-    - Conflicting entries properly overwritten
-    """
-    # --- Setup: 5-node cluster
-    # subprocess.call(["guardian", "cluster", "start", "--nodes", "5"])
-    # vm_monitor.wait_for_all_healthy(timeout=30.0)
-
-    # --- Write initial data
-    # leader = get_leader(vm_monitor)
-    # for i in range(10):
-    #     write_key(leader.ip, f"initial_{i}", f"value_{i}")
-    # wait_for_log_index_on_all(vm_monitor, expected_index=10, timeout=5.0)
-
-    # --- Create partition: [0,1] vs [2,3,4]
-    # minority = [vm_monitor.nodes[0], vm_monitor.nodes[1]]
-    # majority = [vm_monitor.nodes[2], vm_monitor.nodes[3], vm_monitor.nodes[4]]
-
-    # for min_node in minority:
-    #     for maj_node in majority:
-    #         subprocess.call(["guardian", "vm", "disconnect",
-    #                         "--target", min_node.ip,
-    #                         "--from", maj_node.ip])
-
-    # --- Wait for partition
-    # asyncio.sleep(5.0)
-
-    # --- Write to majority (these WILL be committed)
-    # majority_leader = get_leader_from_nodes(majority)
-    # for i in range(20):
-    #     write_key(majority_leader.ip, f"majority_write_{i}", f"value_{i}")
-
-    # --- Minority will attempt writes but cannot commit them
-    # # These writes should fail or timeout
-
-    # --- Record majority log state before healing
-    # majority_log_index = get_metrics(majority_leader.ip)["last_log_index"]
-    # majority_data = {}
-    # for i in range(20):
-    #     majority_data[f"majority_write_{i}"] = read_key(majority_leader.ip, f"majority_write_{i}")
-
-    # --- Heal partition
-    # subprocess.call(["guardian", "vm", "reconnect", "--all"])
-
-    # --- Wait for reconciliation
-    # asyncio.sleep(10.0)
-
-    # --- Verify: All nodes now have same log
-    # final_log_indices = [get_metrics(n.ip)["last_log_index"] for n in vm_monitor.nodes]
-    # assert len(set(final_log_indices)) == 1, "All nodes should have same log after healing"
-
-    # --- Verify: All nodes agree on leader
-    # final_leader = get_leader(vm_monitor)
-    # for node in vm_monitor.nodes:
-    #     metrics = get_metrics(node.ip)
-    #     assert metrics["current_leader"] == final_leader.id
-
-    # --- Verify: Majority writes are present on all nodes
-    # for node in vm_monitor.nodes:
-    #     for i in range(20):
-    #         value = read_key(node.ip, f"majority_write_{i}")
-    #         assert value == f"value_{i}", "Majority writes should be preserved"
-
-    # --- Verify: Minority uncommitted writes are gone
-    # # (they were never committed so should not appear)
-
-    pass
-
-
-@pytest.mark.integration
-def test_asymmetric_partition(vm_monitor):
-    """
-    Test asymmetric partition where node A can reach B, but B cannot reach A.
-
-    Verifies:
-    - Cluster handles asymmetric partitions
-    - Quorum calculation correct
-    - No split-brain with asymmetric partition
-    """
-    # --- Setup: 5-node cluster
-    # subprocess.call(["guardian", "cluster", "start", "--nodes", "5"])
-    # vm_monitor.wait_for_all_healthy(timeout=30.0)
-
-    # --- Get initial leader
-    # leader = get_leader(vm_monitor)
-
-    # --- Create asymmetric partition:
-    # # Node 0 can send to node 1, but node 1 cannot send to node 0
-    # subprocess.call(["guardian", "vm", "disconnect",
-    #                 "--target", vm_monitor.nodes[1].ip,
-    #                 "--from", vm_monitor.nodes[0].ip,
-    #                 "--direction", "send"])  # Only block sends from node 1 to node 0
-
-    # --- Wait for asymmetric partition to take effect
-    # asyncio.sleep(5.0)
-
-    # --- Verify: Cluster still has exactly one leader
-    # leader_count = sum(
-    #     1 for n in vm_monitor.nodes if get_metrics(n.ip)["raft_is_leader"] == 1
-    # )
-    # assert leader_count == 1
-
-    # --- Verify: Cluster still accepts writes
-    # current_leader = get_leader(vm_monitor)
-    # response = write_key(current_leader.ip, "asymmetric_test", "value")
-    # assert response.status == 200
-
-    # --- Heal partition
-    # subprocess.call(["guardian", "vm", "reconnect", "--target", vm_monitor.nodes[1].ip])
-
-    # --- Verify: All nodes eventually consistent
-    # wait_for_log_index_on_all(vm_monitor,
-    #                                  expected_index=get_metrics(current_leader.ip)["last_log_index"],
-    #                                  timeout=10.0)
-
-    pass
-
-
-@pytest.mark.integration
-def test_cascading_partitions(vm_monitor):
-    """
-    Test multiple sequential partitions.
-
-    Verifies:
-    - Cluster survives multiple partition events
+    - Cluster survives sequential partitions (as long as quorum maintained)
     - Each partition handled correctly
-    - Final state consistent
+    - Full recovery when all nodes reconnected
+
+    Test sequence:
+    1. Start 5-node cluster
+    2. Disconnect first follower, verify cluster stable
+    3. Disconnect second follower, verify cluster stable (3 nodes = quorum)
+    4. Reconnect first follower
+    5. Reconnect second follower
+    6. Verify full recovery
     """
-    # --- Setup: 5-node cluster
-    # subprocess.call(["guardian", "cluster", "start", "--nodes", "5"])
-    # vm_monitor.wait_for_all_healthy(timeout=30.0)
+    test_ips = cluster_ips[:5]
+    disconnected_ips: list[str] = []
 
-    # --- Initial write
-    # leader = get_leader(vm_monitor)
-    # write_key(leader.ip, "initial", "value")
+    try:
+        # Wait for cluster formation
+        cluster_logs.wait_for_pattern(
+            r"Cluster bootstrap successful|Joined cluster",
+            match_all=[{"host_id": ip} for ip in test_ips],
+            timeout=120,
+        )
 
-    # --- First partition: isolate node 0
-    # subprocess.call(["guardian", "vm", "disconnect", "--target", vm_monitor.nodes[0].ip])
-    # asyncio.sleep(5.0)
+        initial_state = get_cluster_state(test_ips)
+        leader = assert_single_leader(initial_state)
+        print(f"Initial leader: {leader}")
 
-    # --- Write during first partition
-    # leader = get_leader(vm_monitor)
-    # write_key(leader.ip, "partition_1", "value")
+        # Get two followers to disconnect sequentially
+        followers = [ip for ip in test_ips if ip != leader]
+        victim1 = followers[0]
+        victim2 = followers[1]
 
-    # --- Second partition: heal first, isolate nodes 1 and 2
-    # subprocess.call(["guardian", "vm", "reconnect", "--target", vm_monitor.nodes[0].ip])
-    # subprocess.call(["guardian", "vm", "disconnect", "--target", vm_monitor.nodes[1].ip])
-    # subprocess.call(["guardian", "vm", "disconnect", "--target", vm_monitor.nodes[2].ip])
-    # asyncio.sleep(5.0)
+        # First failure
+        print(f"\n--- First failure: {victim1} ---")
+        subprocess.run(["guardian", "vm", "disconnect", "-t", victim1], check=True)
+        disconnected_ips.append(victim1)
 
-    # --- Write during second partition
-    # leader = get_leader(vm_monitor)
-    # write_key(leader.ip, "partition_2", "value")
+        time.sleep(5)
+        remaining1 = [ip for ip in test_ips if ip != victim1]
+        state1 = get_cluster_state(remaining1)
+        assert_single_leader(state1)
+        print("Cluster stable with 4 connected nodes")
 
-    # --- Third partition: heal all, then isolate different set
-    # subprocess.call(["guardian", "vm", "reconnect", "--all"])
-    # asyncio.sleep(3.0)
-    # subprocess.call(["guardian", "vm", "disconnect", "--target", vm_monitor.nodes[3].ip])
-    # subprocess.call(["guardian", "vm", "disconnect", "--target", vm_monitor.nodes[4].ip])
-    # asyncio.sleep(5.0)
+        # Second failure
+        print(f"\n--- Second failure: {victim2} ---")
+        subprocess.run(["guardian", "vm", "disconnect", "-t", victim2], check=True)
+        disconnected_ips.append(victim2)
 
-    # --- Write during third partition
-    # leader = get_leader(vm_monitor)
-    # write_key(leader.ip, "partition_3", "value")
+        time.sleep(5)
+        remaining2 = [ip for ip in test_ips if ip not in disconnected_ips]
+        state2 = get_cluster_state(remaining2)
+        assert_single_leader(state2)
+        print("Cluster stable with 3 connected nodes (quorum maintained)")
 
-    # --- Heal all partitions
-    # subprocess.call(["guardian", "vm", "reconnect", "--all"])
-    # asyncio.sleep(10.0)
+        # First recovery
+        print(f"\n--- First recovery: {victim1} ---")
+        subprocess.run(["guardian", "vm", "reconnect", "-t", victim1], check=True)
+        disconnected_ips.remove(victim1)
 
-    # --- Verify: All writes present on all nodes
-    # for node in vm_monitor.nodes:
-    #     assert read_key(node.ip, "initial") == "value"
-    #     assert read_key(node.ip, "partition_1") == "value"
-    #     assert read_key(node.ip, "partition_2") == "value"
-    #     assert read_key(node.ip, "partition_3") == "value"
+        time.sleep(5)
+        remaining3 = [ip for ip in test_ips if ip not in disconnected_ips]
+        state3 = get_cluster_state(remaining3)
+        assert_single_leader(state3)
+        print("Cluster stable with 4 connected nodes")
 
-    # --- Verify: All nodes in same term
-    # terms = [get_metrics(n.ip)["raft_term"] for n in vm_monitor.nodes]
-    # assert len(set(terms)) == 1
+        # Second recovery
+        print(f"\n--- Second recovery: {victim2} ---")
+        subprocess.run(["guardian", "vm", "reconnect", "-t", victim2], check=True)
+        disconnected_ips.remove(victim2)
 
-    # --- Verify: All nodes have same log index
-    # log_indices = [get_metrics(n.ip)["last_log_index"] for n in vm_monitor.nodes]
-    # assert len(set(log_indices)) == 1
+        # Verify full recovery
+        final_state = wait_for_healthy_cluster(test_ips, timeout=60)
+        assert_single_leader(final_state)
+        print("Full cluster recovery achieved")
 
-    pass
+        print("\nCascading failures recovery test passed")
 
-
-@pytest.mark.integration
-def test_partition_during_writes(vm_monitor):
-    """
-    Test partition occurring during active write operations.
-
-    Verifies:
-    - In-flight writes either succeed or fail cleanly
-    - No partial writes
-    - Client can determine success/failure
-    - Retry on new leader succeeds
-    """
-    # --- Setup: 5-node cluster
-    # subprocess.call(["guardian", "cluster", "start", "--nodes", "5"])
-    # vm_monitor.wait_for_all_healthy(timeout=30.0)
-
-    # --- Start concurrent writes
-    # leader = get_leader(vm_monitor)
-    # write_tasks = []
-    # for i in range(50):
-    #     task = asyncio.create_task(write_key(leader.ip, f"concurrent_{i}", f"value_{i}"))
-    #     write_tasks.append(task)
-
-    # --- Wait a moment for writes to start
-    # asyncio.sleep(0.5)
-
-    # --- Create partition while writes in progress
-    # subprocess.call(["guardian", "vm", "disconnect", "--target", vm_monitor.nodes[0].ip])
-    # subprocess.call(["guardian", "vm", "disconnect", "--target", vm_monitor.nodes[1].ip])
-
-    # --- Wait for all writes to complete (with timeout)
-    # results = asyncio.gather(*write_tasks, return_exceptions=True)
-
-    # --- Verify: Each write either succeeded or failed (no partial state)
-    # for i, result in enumerate(results):
-    #     if isinstance(result, Exception):
-    #         # Write failed - this is acceptable during partition
-    #         continue
-    #     else:
-    #         # Write succeeded - verify it's actually committed
-    #         response = result
-    #         if response.status == 200:
-    #             # Should be able to read this value from majority
-    #             pass
-
-    # --- Heal partition
-    # subprocess.call(["guardian", "vm", "reconnect", "--all"])
-    # asyncio.sleep(10.0)
-
-    # --- Verify: All successful writes are present on all nodes
-    # # All nodes should eventually have consistent state
-    # for node in vm_monitor.nodes:
-    #     node_data = get_all_keys(node.ip)
-    #     # Compare with leader's data
-    #     pass
-
-    pass
+    finally:
+        for ip in disconnected_ips:
+            subprocess.run(["guardian", "vm", "reconnect", "-t", ip], check=False)

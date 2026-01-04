@@ -58,6 +58,25 @@ class NodesResponse(BaseModel):
     nodes: List[BootstrapNode]
 
 
+class MeasurementEntry(BaseModel):
+    """Measurement entry for POST /config"""
+
+    rtmr0: str
+    rtmr1: str
+    rtmr2: str
+    rtmr3: str
+    revoked: bool = False
+    description: str = ""
+
+
+class NamespaceConfig(BaseModel):
+    """Configuration for a namespace via POST /config"""
+
+    namespace: str
+    measurements: List[MeasurementEntry]
+    nodes: List[BootstrapNode]
+
+
 # --- In-Memory Storage ---
 
 # Loaded from registry.yaml at boot
@@ -248,6 +267,111 @@ async def get_nodes(namespace: Optional[str] = "guardian"):
             return NodesResponse(nodes=[])
 
         return NodesResponse(nodes=bootstrap_nodes[namespace])
+
+
+# --- Dynamic Configuration API (for test automation) ---
+
+
+@app.post("/config")
+async def configure_namespace(config: NamespaceConfig):
+    """
+    Configure measurements and nodes for a namespace.
+
+    Called by test automation before launching VMs. Replaces any
+    existing configuration for the namespace.
+
+    POST /config
+    {
+        "namespace": "guardian",
+        "measurements": [{"rtmr0": "...", "rtmr1": "...", "rtmr2": "...", "rtmr3": "..."}],
+        "nodes": [{"ip_address": "192.168.122.20", "raft_port": 8444, "api_port": 8443}]
+    }
+    """
+    namespace = config.namespace
+
+    with registry_lock:
+        # Clear existing namespace data
+        measurements.pop(namespace, None)
+        bootstrap_nodes.pop(namespace, None)
+
+        # Add measurements
+        if config.measurements:
+            measurements[namespace] = {}
+            for entry in config.measurements:
+                measurement_hash = compute_measurement_hash(entry.rtmr0, entry.rtmr1, entry.rtmr2, entry.rtmr3)
+                trusted = TrustedMeasurement(
+                    namespace=namespace,
+                    rtmr0=entry.rtmr0,
+                    rtmr1=entry.rtmr1,
+                    rtmr2=entry.rtmr2,
+                    rtmr3=entry.rtmr3,
+                    revoked=entry.revoked,
+                )
+                measurements[namespace][measurement_hash] = trusted
+
+        # Add bootstrap nodes
+        if config.nodes:
+            bootstrap_nodes[namespace] = list(config.nodes)
+
+    logger.info(
+        f"Configured namespace '{namespace}': {len(config.measurements)} measurements, {len(config.nodes)} nodes"
+    )
+
+    return {
+        "status": "configured",
+        "namespace": namespace,
+        "measurements": len(config.measurements),
+        "nodes": len(config.nodes),
+    }
+
+
+@app.delete("/config")
+async def clear_all_config():
+    """
+    Clear all measurements and nodes.
+
+    Called by test cleanup to reset registry state.
+
+    DELETE /config
+    """
+    with registry_lock:
+        measurement_count = sum(len(ns) for ns in measurements.values())
+        node_count = sum(len(ns) for ns in bootstrap_nodes.values())
+
+        measurements.clear()
+        bootstrap_nodes.clear()
+
+    logger.info(f"Cleared all config: {measurement_count} measurements, {node_count} nodes")
+
+    return {
+        "status": "cleared",
+        "measurements_removed": measurement_count,
+        "nodes_removed": node_count,
+    }
+
+
+@app.delete("/config/{namespace}")
+async def clear_namespace(namespace: str):
+    """
+    Clear measurements and nodes for a specific namespace.
+
+    DELETE /config/{namespace}
+    """
+    with registry_lock:
+        measurement_count = len(measurements.get(namespace, {}))
+        node_count = len(bootstrap_nodes.get(namespace, []))
+
+        measurements.pop(namespace, None)
+        bootstrap_nodes.pop(namespace, None)
+
+    logger.info(f"Cleared namespace '{namespace}': {measurement_count} measurements, {node_count} nodes")
+
+    return {
+        "status": "cleared",
+        "namespace": namespace,
+        "measurements_removed": measurement_count,
+        "nodes_removed": node_count,
+    }
 
 
 # --- Startup & Shutdown ---

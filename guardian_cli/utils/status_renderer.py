@@ -20,7 +20,7 @@ from rich.panel import Panel
 from rich.progress import Progress, TimeElapsedColumn, Task, SpinnerColumn, BarColumn, TextColumn
 
 
-from .tab_manager import TabManager
+from .tab_manager import TabManager, get_status_file_path
 
 
 class ScrollingProgress(Progress):
@@ -160,7 +160,7 @@ def start_background_renderer(
     title,
     tab_manager,
     metrics_callback,
-    output_file="/tmp/guardian_status.txt",
+    output_file=None,
     interval=0.1,
 ) -> Progress:
     """
@@ -177,6 +177,10 @@ def start_background_renderer(
     Returns:
         Tuple of (stop_callback, thread) where stop_callback() stops the renderer
     """
+    # Use namespaced status file path if not explicitly provided
+    if output_file is None:
+        output_file = get_status_file_path()
+
     renderer_running = {"value": True}
 
     progress_buffer = io.StringIO()

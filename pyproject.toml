@@ -34,4 +34,5 @@ test = [
     "pytest-xdist>=3.3.0",
     "requests>=2.31.0",
     "docker>=6.1.0",
+    "polars>=1.0.0",
 ]

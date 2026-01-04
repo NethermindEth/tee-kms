@@ -1,234 +1,127 @@
 """
 PyTest fixtures for Guardian integration tests.
 
-This module provides fixtures for:
-- Cluster pool management for parallel testing
-- Test session tracking with dynamic log context
-- Log streaming and assertions via OpenObserve
+Integration tests operate on an already-running cluster. They use network
+isolation (disconnect/reconnect) to test behavior, not VM lifecycle changes.
+
+Key fixtures:
+- setup_log_context: Auto-use fixture that sets test-id log context on all nodes
+- cluster_logs: Log streaming for behavioral verification
+- create_vm_monitor: Factory for creating VMMonitors
 
 Uses shared fixtures from tests/conftest.py:
-- guardian_config: Configuration
-- worker_id: Worker identification
-- worker_index: Numeric worker index
+- cluster_ips: IP addresses allocated to this worker
 """
 
-import queue
-import sys
-import threading
-import time
-import uuid
-from datetime import datetime, timezone
-from pathlib import Path
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Generator
 
 import pytest
-import requests
 
-# Ensure test utils are importable
-parent_dir = Path(__file__).parent.parent
-if str(parent_dir) not in sys.path:
-    sys.path.insert(0, str(parent_dir))
+from tests.helpers import create_monitor, set_test_context
+from tests.utils.cluster_logs import ClusterLogs
+from tests.utils.openobserve import OpenObserveClient
 
-from tests.utils.openobserve import LogStreamer, OpenObserveClient
-
-
-# Global cluster pool (thread-safe queue)
-_cluster_pool = queue.Queue()
-_pool_initialized = threading.Lock()
+if TYPE_CHECKING:
+    from guardian_cli.utils.vm_monitor import VMMonitor
 
 
-def initialize_cluster_pool(worker_index: int):
+@pytest.fixture(scope="function", autouse=True)
+def setup_log_context(request, cluster_ips, cluster_logs: ClusterLogs):
     """
-    Initialize cluster pool for this worker.
+    Auto-use fixture that sets log context on cluster nodes before each test.
 
-    Each worker gets 10 IPs for a single cluster:
-    - Worker 0: 192.168.122.20-29 (10 IPs)
-    - Worker 1: 192.168.122.30-39 (10 IPs)
-    - Worker 2: 192.168.122.40-49 (10 IPs)
+    Integration tests assume the cluster is already running, so this runs
+    immediately at test start to ensure logs are correlated by test-id.
 
-    Typically, 5 IPs are used for the main cluster, with 5 extra IPs
-    available for tests that need to add additional peers (e.g., testing
-    cluster expansion, adding learners, etc.).
-
-    Args:
-        worker_index: Index of current worker (0, 1, 2, ...)
+    This fixture has priority by being listed first in conftest.py and using
+    autouse=True. It depends on cluster_logs to get the test_id.
     """
-    with _pool_initialized:
-        if _cluster_pool.empty():
-            # Generate IP list for this worker
-            base_octet = 20 + (worker_index * 10)
-            cluster_ips = [f"192.168.122.{base_octet + i}" for i in range(10)]
-            _cluster_pool.put(cluster_ips)
-            print(f"Initialized worker-{worker_index} with IPs {cluster_ips[0]}-{cluster_ips[-1]}")
-
-
-@pytest.fixture(scope="session", autouse=True)
-def setup_cluster_pool(worker_index):
-    """
-    Auto-initialize cluster pool at start of test session.
-
-    Uses worker_index from shared fixtures in tests/conftest.py
-
-    Args:
-        worker_index: Numeric worker index (0, 1, 2, ...)
-    """
-    initialize_cluster_pool(worker_index)
+    test_ips = cluster_ips[:5]
+    set_test_context(test_ips, cluster_logs.test_id, timeout=60)
+    yield
 
 
 @pytest.fixture(scope="function")
-def allocated_cluster(worker_id, worker_index):
+def create_vm_monitor(request):
     """
-    Allocate a cluster from the pool for this test.
-    Blocks until a cluster is available.
+    Factory fixture that returns a function to create VMMonitors.
 
-    Uses shared fixtures:
-    - worker_id: For logging
-    - worker_index: For pool initialization
+    The test specifies which IPs to monitor. The monitor is automatically
+    stopped when the test completes.
 
     Usage:
-        def test_something(allocated_cluster):
-            cluster_ips = allocated_cluster
-            # Use cluster_ips[:5] to access first 5 VMs
+        def test_something(cluster_ips, create_vm_monitor):
+            test_ips = cluster_ips[:5]
+            monitor = create_vm_monitor(test_ips)
+            # monitor.start() is called automatically
+            # Use monitor...
+            # monitor.stop() called automatically on test cleanup
 
-    Args:
-        worker_id: Worker ID string (from shared fixture)
-        worker_index: Worker numeric index (from shared fixture)
-
-    Yields:
-        list: List of IP addresses allocated to this cluster
+        def test_subset(cluster_ips, create_vm_monitor):
+            # Monitor only 3 nodes
+            monitor = create_vm_monitor(cluster_ips[:3])
+            ...
     """
-    initialize_cluster_pool(worker_index)
+    monitors: list[VMMonitor] = []
 
-    print(f"[{worker_id}] Waiting for available cluster...")
-    cluster_ips = _cluster_pool.get()  # Blocks until a cluster is available
-    print(f"[{worker_id}] Acquired cluster with IPs {cluster_ips[0]}-{cluster_ips[-1]}")
+    def _create(ips: list[str], check_interval: float = 2.0) -> VMMonitor:
+        monitor = create_monitor(ips, check_interval=check_interval)
+        monitors.append(monitor)
+        return monitor
 
-    try:
-        yield cluster_ips
-    finally:
-        # Return to pool
-        _cluster_pool.put(cluster_ips)
-        print(f"[{worker_id}] Released cluster")
+    yield _create
 
-
-def _set_log_context_sequential(ips, key, value, timeout=5):
-    """
-    Set log context on nodes sequentially (for integration tests without VMMonitor).
-
-    Args:
-        ips: List of IP addresses
-        key: Log context key
-        value: Log context value (or None to clear)
-        timeout: Request timeout per node
-
-    Returns:
-        list: List of (ip, success, error) tuples
-    """
-    results = []
-    for ip in ips:
+    # Cleanup: stop all monitors created during this test
+    for monitor in monitors:
         try:
-            response = requests.post(
-                f"http://{ip}:8443/logging/set-context",
-                json={"key": key, "value": value},
-                timeout=timeout,
+            monitor.stop()
+        except Exception:
+            pass
+
+
+@pytest.fixture(scope="function")
+def cluster_logs(request, cluster_ips) -> Generator[ClusterLogs, None, None]:
+    """
+    Provides log streaming for cluster integration tests.
+
+    - Automatically starts streaming filtered by test name (test-id)
+    - Fails immediately if OpenObserve is unavailable
+    - Provides wait_for_pattern() for behavioral verification
+
+    Usage:
+        def test_leader_election(cluster_ips, create_vm_monitor, cluster_logs):
+            # Log context is set automatically by setup_log_context fixture
+
+            # Wait for all nodes to log a pattern
+            cluster_logs.wait_for_pattern(
+                r"Cluster bootstrap successful|Joined cluster",
+                match_all=[{"host_id": ip} for ip in cluster_ips[:5]],
+                timeout=120
             )
-            response.raise_for_status()
-            results.append((ip, True, None))
-        except Exception as e:
-            results.append((ip, False, str(e)))
-    return results
 
-
-@pytest.fixture(scope="function")
-def test_session(request, allocated_cluster):
+            # Check for unexpected errors
+            errors = cluster_logs.get_logs(level="ERROR")
+            assert not errors, f"Unexpected errors: {errors}"
     """
-    Manages test session with dynamic log context.
-
-    Sets test-id and test-session-id on all Guardian nodes in the cluster,
-    then clears them after the test completes.
-
-    Usage:
-        def test_something(test_session):
-            session_id = test_session['test_session_id']
-            test_name = test_session['test_name']
-            cluster_ips = test_session['cluster_ips']
-    """
-    test_session_id = str(uuid.uuid4())
     test_name = request.node.name
-    start_time = time.time()
 
-    # Set log context on all nodes in cluster (first 5 IPs)
-    cluster_ips = allocated_cluster[:5]
-
-    # Set test-id (test name)
-    print(f"Setting log context: test-id={test_name}")
-    results = _set_log_context_sequential(cluster_ips, "test-id", test_name, timeout=5)
-    failures = [(ip, err) for ip, success, err in results if not success]
-    if failures:
-        print(f"Warning: Failed to set test-id on {len(failures)} nodes: {failures}")
-
-    # Set test-session-id
-    results = _set_log_context_sequential(cluster_ips, "test-session-id", test_session_id, timeout=5)
-    failures = [(ip, err) for ip, success, err in results if not success]
-    if failures:
-        print(f"Warning: Failed to set test-session-id on {len(failures)} nodes: {failures}")
-
-    yield {
-        "test_session_id": test_session_id,
-        "test_name": test_name,
-        "cluster_ips": allocated_cluster,
-        "start_time": start_time,
-    }
-
-    # Clear log context (set to None)
-    print(f"Clearing log context for test: {test_name}")
-    _set_log_context_sequential(cluster_ips, "test-id", None, timeout=5)
-    _set_log_context_sequential(cluster_ips, "test-session-id", None, timeout=5)
-
-
-@pytest.fixture(scope="function")
-def log_streamer(test_session):
-    """
-    Streams logs from OpenObserve filtered by test-id.
-
-    Automatically starts streaming at test start and stops at test end.
-    Filters logs by the current test's test-id.
-
-    Usage:
-        def test_leader_election(log_streamer):
-            # ... trigger some action ...
-
-            # Wait for specific log pattern
-            log = log_streamer.wait_for_log(pattern="became leader", timeout=30)
-            assert log.level == "INFO"
-
-            # Wait for multiple logs
-            logs = log_streamer.wait_for_logs(count=3, pattern="peer verified")
-
-            # Get all captured logs
-            all_logs = log_streamer.get_logs()
-
-            # Filter by level
-            errors = log_streamer.get_logs(level="ERROR")
-
-            # Assert no errors occurred
-            log_streamer.assert_no_errors()
-    """
-    streamer = LogStreamer(
-        test_id=test_session["test_name"],
-        test_session_id=test_session["test_session_id"],
-        start_time=datetime.fromtimestamp(test_session["start_time"], tz=timezone.utc),
+    logs = ClusterLogs(
+        test_id=test_name,
+        cluster_ips=cluster_ips,
     )
-    streamer.start()
-    yield streamer
-    streamer.stop()
+    logs.start()  # Raises ConnectionError if OpenObserve unavailable
+
+    yield logs
+
+    logs.stop()
 
 
 @pytest.fixture(scope="session")
 def openobserve_client():
     """
     OpenObserve client for direct log queries.
-
-    Use this for one-off queries outside of the streaming context.
 
     Usage:
         def test_something(openobserve_client):

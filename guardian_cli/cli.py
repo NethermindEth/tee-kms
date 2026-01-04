@@ -1,13 +1,22 @@
+import os
+
 import click
+
 from .test import test
 from .vm_control import vm
 from .tunnel import tunnel
 
 
 @click.group()
-def cli():
+@click.option(
+    "--parallel",
+    type=click.IntRange(0, 9),
+    help="Parallel workspace slot (0-9) for multi-worktree testing",
+)
+def cli(parallel):
     """Guardian - TDX Development CLI"""
-    pass
+    if parallel is not None:
+        os.environ["GUARDIAN_PARALLEL"] = str(parallel)
 
 
 cli.add_command(test)

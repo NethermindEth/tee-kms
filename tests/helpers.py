@@ -1,17 +1,19 @@
-"""Bootstrap test utilities."""
+"""Test utilities for Guardian bootstrap and integration tests."""
 
 from __future__ import annotations
 
 import subprocess
-import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import TypedDict
+from typing import TYPE_CHECKING, TypedDict
 
 import requests
 
 from guardian_cli.utils.vm_monitor import VMMonitor, VMState, VMStatus
+
+if TYPE_CHECKING:
+    from typing import Callable
 
 
 class HealthResponse(TypedDict):
@@ -40,7 +42,12 @@ class ClusterState:
         return self.leader_count == 1 and self.term is not None and self.cluster_size is not None
 
 
-def launch_vms(targets: list, memory: str = "8G", cpus: int = 4) -> None:
+# =============================================================================
+# VM Control (for bootstrap tests only)
+# =============================================================================
+
+
+def launch_vms_parallel(targets: list, memory: str = "8G", cpus: int = 4) -> None:
     """Launch VMs concurrently. Raises on failure.
 
     Args:
@@ -62,7 +69,7 @@ def launch_vms(targets: list, memory: str = "8G", cpus: int = 4) -> None:
         raise RuntimeError(f"Failed to launch: {failures}")
 
 
-def kill_vms(targets: list) -> None:
+def kill_vms_parallel(targets: list) -> None:
     """Kill VMs concurrently. Raises on failure."""
 
     def kill(target):
@@ -75,6 +82,11 @@ def kill_vms(targets: list) -> None:
     failures = [(t, err) for t, ok, err in results if not ok]
     if failures:
         raise RuntimeError(f"Failed to kill: {failures}")
+
+
+# =============================================================================
+# VMMonitor helpers
+# =============================================================================
 
 
 def create_monitor(ips: list[str], check_interval: float = 2.0) -> VMMonitor:
@@ -92,60 +104,57 @@ def wait_for_ready(monitor: VMMonitor, timeout: int = 120) -> None:
         monitor.wait_for_status(vm, operational, timeout=timeout)
 
 
-def set_log_context(ips: str | list[str], key: str, value: str | None, monitor: VMMonitor, timeout: int = 60) -> None:
-    """Set log context on Guardian nodes when API becomes available."""
-    if isinstance(ips, str):
-        ips = [ips]
-    ip_to_vm = {vm.ip: vm for vm in monitor.vms if vm.ip in ips}
-    if len(ip_to_vm) != len(ips):
-        raise ValueError(f"Monitor missing IPs: {set(ips) - set(ip_to_vm)}")
+# =============================================================================
+# Log context (for test correlation in OpenObserve)
+# =============================================================================
 
-    results: dict[str, tuple[bool, str | None]] = {}
-    lock = threading.Lock()
-    done = threading.Event()
 
-    def set_context(ip: str, vm: VMState):
-        try:
-            # Wait for API to come online
-            api_ready = (
-                VMStatus.BOOTSTRAPPING,
-                VMStatus.LEARNER,
-                VMStatus.CANDIDATE,
-                VMStatus.FOLLOWER,
-                VMStatus.LEADER,
-            )
-            monitor.wait_for_status(vm, api_ready, timeout=timeout)
+def set_test_context(ips: list[str], test_id: str, timeout: float = 60.0, poll_interval: float = 2.0) -> None:
+    """
+    Set test-id log context on Guardian nodes.
 
-            # Set context via direct HTTP
-            requests.post(
-                f"http://{ip}:8443/logging/set-context",
-                json={"key": key, "value": value},
-                timeout=5,
-            ).raise_for_status()
+    Waits for nodes to be reachable, then sets the test-id context via HTTP POST.
+    Call this after nodes are running and API is responding.
 
-            with lock:
-                results[ip] = (True, None)
-        except Exception as e:
-            with lock:
-                results[ip] = (False, str(e))
-        finally:
-            with lock:
-                if len(results) == len(ips):
-                    done.set()
+    Args:
+        ips: Node IP addresses to configure
+        test_id: Test identifier for log filtering
+        timeout: Max time to wait for nodes to be reachable
+        poll_interval: Seconds between reachability checks
 
-    threads = [threading.Thread(target=set_context, args=(ip, vm), daemon=True) for ip, vm in ip_to_vm.items()]
-    for t in threads:
-        t.start()
+    Raises:
+        TimeoutError: If nodes not reachable within timeout
+        RuntimeError: If setting context fails on any node
+    """
+    deadline = time.time() + timeout
+    pending = set(ips)
+    errors: dict[str, str] = {}
 
-    if not done.wait(timeout=timeout):
-        with lock:
-            pending = set(ips) - set(results)
-        raise TimeoutError(f"Timeout setting log context. Pending: {pending}")
+    while pending and time.time() < deadline:
+        for ip in list(pending):
+            try:
+                response = requests.post(
+                    f"http://{ip}:8443/logging/set-context",
+                    json={"key": "test-id", "value": test_id},
+                    timeout=5,
+                )
+                response.raise_for_status()
+                pending.discard(ip)
+                errors.pop(ip, None)
+            except requests.RequestException as e:
+                errors[ip] = str(e)
 
-    with lock:
-        failures = [(ip, err) for ip, (ok, err) in results.items() if not ok]
-    if failures:
-        raise RuntimeError(f"Failed to set log context: {failures}")
+        if pending:
+            time.sleep(poll_interval)
+
+    if pending:
+        error_details = "\n".join(f"  {ip}: {errors.get(ip, 'unknown')}" for ip in pending)
+        raise TimeoutError(f"Timeout setting test context on {len(pending)} nodes:\n{error_details}")
+
+
+# =============================================================================
+# Health check utilities
+# =============================================================================
 
 
 def get_health(ip: str, timeout: int = 5) -> HealthResponse:
@@ -190,6 +199,11 @@ def ip_to_node_id(ip: str) -> int:
     """Convert IP to node_id (full 32-bit integer, matching Rust implementation)."""
     parts = ip.split(".")
     return (int(parts[0]) << 24) | (int(parts[1]) << 16) | (int(parts[2]) << 8) | int(parts[3])
+
+
+# =============================================================================
+# Cluster state assertions
+# =============================================================================
 
 
 def _check_mutual_trust(ips: list[str], state: ClusterState) -> tuple[bool, str | None]:
@@ -292,3 +306,217 @@ def assert_cluster_size(state: ClusterState, expected: int) -> None:
         raise AssertionError(f"Inconsistent cluster sizes: {sizes}")
     if state.cluster_size != expected:
         raise AssertionError(f"Expected cluster_size={expected}, got {state.cluster_size}")
+
+
+# =============================================================================
+# Polling utilities for integration tests
+# =============================================================================
+
+
+def get_leader(ips: list[str], timeout: int = 5) -> str:
+    """
+    Get the current leader IP from a list of node IPs.
+
+    Args:
+        ips: List of node IPs to query
+        timeout: HTTP request timeout
+
+    Returns:
+        IP address of the leader
+
+    Raises:
+        RuntimeError: If no leader found or multiple leaders (split-brain)
+    """
+    state = get_cluster_state(ips, timeout)
+    return assert_single_leader(state)
+
+
+def get_followers(ips: list[str], timeout: int = 5) -> list[str]:
+    """
+    Get all follower IPs from a list of node IPs.
+
+    Args:
+        ips: List of node IPs to query
+        timeout: HTTP request timeout
+
+    Returns:
+        List of follower IP addresses
+    """
+    state = get_cluster_state(ips, timeout)
+    return [ip for ip, h in state.health.items() if h["status"] == "FOLLOWER"]
+
+
+def wait_for_condition(
+    condition: Callable[[], bool],
+    timeout: float = 30.0,
+    poll_interval: float = 1.0,
+    description: str = "condition",
+) -> None:
+    """
+    Wait for a condition to become true.
+
+    Args:
+        condition: Callable that returns True when condition is met
+        timeout: Maximum seconds to wait
+        poll_interval: Seconds between polls
+        description: Description for timeout error message
+
+    Raises:
+        TimeoutError: If condition not met within timeout
+    """
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            if condition():
+                return
+        except Exception:
+            pass  # Condition check failed, keep polling
+        time.sleep(poll_interval)
+
+    raise TimeoutError(f"Timeout waiting for {description} after {timeout}s")
+
+
+def wait_for_healthy_cluster(
+    ips: list[str],
+    timeout: float = 120.0,
+    poll_interval: float = 2.0,
+    require_mutual_trust: bool = True,
+) -> ClusterState:
+    """
+    Wait for cluster to reach a healthy state.
+
+    A healthy cluster has:
+    - Exactly one leader
+    - All nodes agree on term
+    - All nodes agree on cluster size
+    - (Optional) All nodes mutually trust each other
+
+    Args:
+        ips: List of node IPs
+        timeout: Maximum seconds to wait
+        poll_interval: Seconds between polls
+        require_mutual_trust: If True, also verify mutual trust
+
+    Returns:
+        ClusterState when healthy
+
+    Raises:
+        TimeoutError: If cluster doesn't become healthy within timeout
+    """
+    deadline = time.time() + timeout
+    last_error: str | None = None
+
+    while time.time() < deadline:
+        try:
+            state = get_cluster_state(ips)
+
+            # Check for single leader
+            if state.leader_count != 1:
+                last_error = f"Leader count: {state.leader_count}"
+                time.sleep(poll_interval)
+                continue
+
+            # Check for consistent term
+            if state.term is None:
+                terms = {ip: h["term"] for ip, h in state.health.items()}
+                last_error = f"Inconsistent terms: {terms}"
+                time.sleep(poll_interval)
+                continue
+
+            # Check for consistent cluster size
+            if state.cluster_size is None:
+                sizes = {ip: h["cluster_size"] for ip, h in state.health.items()}
+                last_error = f"Inconsistent cluster sizes: {sizes}"
+                time.sleep(poll_interval)
+                continue
+
+            # Check mutual trust if required
+            if require_mutual_trust:
+                ok, err = _check_mutual_trust(ips, state)
+                if not ok:
+                    last_error = err
+                    time.sleep(poll_interval)
+                    continue
+
+            return state
+
+        except Exception as e:
+            last_error = str(e)
+            time.sleep(poll_interval)
+
+    raise TimeoutError(f"Cluster not healthy after {timeout}s: {last_error}")
+
+
+def wait_for_leader(
+    ips: list[str],
+    timeout: float = 30.0,
+    poll_interval: float = 1.0,
+) -> str:
+    """
+    Wait for exactly one leader to be elected.
+
+    Args:
+        ips: List of node IPs
+        timeout: Maximum seconds to wait
+        poll_interval: Seconds between polls
+
+    Returns:
+        IP of the elected leader
+
+    Raises:
+        TimeoutError: If no single leader within timeout
+    """
+    deadline = time.time() + timeout
+    last_error: str | None = None
+
+    while time.time() < deadline:
+        try:
+            state = get_cluster_state(ips)
+            if state.leader_count == 1 and state.leader_ip:
+                return state.leader_ip
+            last_error = f"Leader count: {state.leader_count}"
+        except Exception as e:
+            last_error = str(e)
+        time.sleep(poll_interval)
+
+    raise TimeoutError(f"No leader elected after {timeout}s: {last_error}")
+
+
+def wait_for_new_leader(
+    ips: list[str],
+    old_leader_ip: str,
+    timeout: float = 30.0,
+    poll_interval: float = 1.0,
+) -> str:
+    """
+    Wait for a new leader to be elected (different from old_leader_ip).
+
+    Args:
+        ips: List of node IPs to query
+        old_leader_ip: IP of the previous leader (we want a different one)
+        timeout: Maximum seconds to wait
+        poll_interval: Seconds between polls
+
+    Returns:
+        IP of the new leader
+
+    Raises:
+        TimeoutError: If no new leader within timeout
+    """
+    deadline = time.time() + timeout
+    last_error: str | None = None
+
+    while time.time() < deadline:
+        try:
+            state = get_cluster_state(ips)
+            if state.leader_count == 1 and state.leader_ip and state.leader_ip != old_leader_ip:
+                return state.leader_ip
+            if state.leader_count == 1 and state.leader_ip == old_leader_ip:
+                last_error = f"Still same leader: {old_leader_ip}"
+            else:
+                last_error = f"Leader count: {state.leader_count}"
+        except Exception as e:
+            last_error = str(e)
+        time.sleep(poll_interval)
+
+    raise TimeoutError(f"No new leader elected after {timeout}s: {last_error}")
