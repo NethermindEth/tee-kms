@@ -91,18 +91,13 @@ impl QuoteHeader {
 
 impl fmt::Display for QuoteHeader {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(
-            f,
-            "Quote Header:\n\
-             \tVersion: {}\n\
-             \tAttestation Key Type: {}\n\
-             \tTEE Type: {}\n\
-             \tVendor ID: {}",
-            hex::encode(self.version),
-            hex::encode(self.att_key_type),
-            hex::encode(self.tee_type),
-            hex::encode(self.vendor_id),
-        )
+        writeln!(f, "-- Quote Header --")?;
+        writeln!(f, "Version:               {}", hex::encode(self.version))?;
+        writeln!(f, "Attestation Key Type:  {}", hex::encode(self.att_key_type))?;
+        writeln!(f, "TEE Type:              {}", hex::encode(self.tee_type))?;
+        writeln!(f, "Vendor ID:             {}", hex::encode(self.vendor_id))?;
+        writeln!(f, "User Data:             {}", hex::encode(self.user_data))?;
+        Ok(())
     }
 }
 
@@ -163,26 +158,16 @@ pub struct TdxReportBody {
 
 impl fmt::Display for TdxReportBody {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(
-            f,
-            "TD Report Body:\n\
-             \tTCB SVN: {}\n\
-             \tMRSEAM: {}\n\
-             \tMRTD: {}\n\
-             \tRTMR[0]: {}\n\
-             \tRTMR[1]: {}\n\
-             \tRTMR[2]: {}\n\
-             \tRTMR[3]: {}\n\
-             \tReport Data: {}",
-            hex::encode(self.tcb_svn),
-            hex::encode(self.mr_seam),
-            hex::encode(self.mr_td),
-            hex::encode(self.rtmr_0),
-            hex::encode(self.rtmr_1),
-            hex::encode(self.rtmr_2),
-            hex::encode(self.rtmr_3),
-            hex::encode(self.report_data),
-        )
+        writeln!(f, "-- TD Report Body --");
+        writeln!(f, "TCB SVN:      {}", hex::encode(self.tcb_svn))?;
+        writeln!(f, "MRSEAM:       {}", hex::encode(self.mr_seam))?;
+        writeln!(f, "MRTD:         {}", hex::encode(self.mr_td))?;
+        writeln!(f, "RTMR[0]:      {}", hex::encode(self.rtmr_0))?;
+        writeln!(f, "RTMR[1]:      {}", hex::encode(self.rtmr_1))?;
+        writeln!(f, "RTMR[2]:      {}", hex::encode(self.rtmr_2))?;
+        writeln!(f, "RTMR[3]:      {}", hex::encode(self.rtmr_3))?;
+        writeln!(f, "Report Data:  {}", hex::encode(self.report_data))?;
+        Ok(())
     }
 }
 
@@ -249,30 +234,18 @@ pub struct TdxReportBodyV15 {
 
 impl fmt::Display for TdxReportBodyV15 {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(
-            f,
-            "TD Report Body (v1.5):\n\
-             \tTCB SVN: {}\n\
-             \tMRSEAM: {}\n\
-             \tMRTD: {}\n\
-             \tRTMR[0]: {}\n\
-             \tRTMR[1]: {}\n\
-             \tRTMR[2]: {}\n\
-             \tRTMR[3]: {}\n\
-             \tReport Data: {}\n\
-             \tTEE TCB SVN2: {}\n\
-             \tMR SERVICETD: {}",
-            hex::encode(self.tcb_svn),
-            hex::encode(self.mr_seam),
-            hex::encode(self.mr_td),
-            hex::encode(self.rtmr_0),
-            hex::encode(self.rtmr_1),
-            hex::encode(self.rtmr_2),
-            hex::encode(self.rtmr_3),
-            hex::encode(self.report_data),
-            hex::encode(self.tee_tcb_svn2),
-            hex::encode(self.mr_servicetd),
-        )
+        writeln!(f, "-- TD Report Body (v1.5) --")?;
+        writeln!(f, "TCB SVN:      {}", hex::encode(self.tcb_svn))?;
+        writeln!(f, "MRSEAM:       {}", hex::encode(self.mr_seam))?;
+        writeln!(f, "MRTD:         {}", hex::encode(self.mr_td))?;
+        writeln!(f, "RTMR[0]:      {}", hex::encode(self.rtmr_0))?;
+        writeln!(f, "RTMR[1]:      {}", hex::encode(self.rtmr_1))?;
+        writeln!(f, "RTMR[2]:      {}", hex::encode(self.rtmr_2))?;
+        writeln!(f, "RTMR[3]:      {}", hex::encode(self.rtmr_3))?;
+        writeln!(f, "Report Data:  {}", hex::encode(self.report_data))?;
+        writeln!(f, "TEE TCB SVN2: {}", hex::encode(self.tee_tcb_svn2))?;
+        writeln!(f, "MR SERVICETD: {}", hex::encode(self.mr_servicetd))?;
+        Ok(())
     }
 }
 
@@ -294,19 +267,14 @@ impl QuoteV5Type {
     /// Parse type from 2-byte little-endian value.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < 2 {
-            return Err(Error::QuoteParsing(
-                "Quote v5 type field too short".to_string(),
-            ));
+            return Err(Error::QuoteParsing("Quote v5 type field too short".to_string()));
         }
 
         let type_value = u16::from_le_bytes([bytes[0], bytes[1]]);
         match type_value {
             2 => Ok(Self::Tdx10),
             3 => Ok(Self::Tdx15),
-            _ => Err(Error::QuoteParsing(format!(
-                "Unknown quote v5 type: {}",
-                type_value
-            ))),
+            _ => Err(Error::QuoteParsing(format!("Unknown quote v5 type: {}", type_value))),
         }
     }
 
@@ -482,12 +450,7 @@ impl fmt::Display for Quote {
             Self::V4 { header, body } => {
                 write!(f, "TD Quote (v4):\n{}\n{}", header, body)
             }
-            Self::V5 {
-                header,
-                quote_type,
-                body_size,
-                body,
-            } => {
+            Self::V5 { header, quote_type, body_size, body } => {
                 write!(
                     f,
                     "TD Quote (v5):\n{}\nType: {}\nBody Size: {}\n{}",
@@ -538,10 +501,7 @@ pub fn parse_quote(quote_bytes: &[u8]) -> Result<Quote> {
     match header.version {
         [4, 0] => parse_quote_v4(quote_bytes, header),
         [5, 0] => parse_quote_v5(quote_bytes, header),
-        _ => Err(Error::QuoteParsing(format!(
-            "Unsupported quote version: {:?}",
-            header.version
-        ))),
+        _ => Err(Error::QuoteParsing(format!("Unsupported quote version: {:?}", header.version))),
     }
 }
 
@@ -602,11 +562,9 @@ fn parse_quote_v5(quote_bytes: &[u8], header: QuoteHeader) -> Result<Quote> {
                 )));
             }
 
-            let report_body = quote_bytes
-                .pread::<TdxReportBody>(body_offset)
-                .map_err(|e| {
-                    Error::QuoteParsing(format!("Failed to parse quote v5 TDX 1.0 body: {}", e))
-                })?;
+            let report_body = quote_bytes.pread::<TdxReportBody>(body_offset).map_err(|e| {
+                Error::QuoteParsing(format!("Failed to parse quote v5 TDX 1.0 body: {}", e))
+            })?;
 
             QuoteV5Body::Tdx10(report_body)
         }
@@ -620,22 +578,15 @@ fn parse_quote_v5(quote_bytes: &[u8], header: QuoteHeader) -> Result<Quote> {
                 )));
             }
 
-            let report_body = quote_bytes
-                .pread::<TdxReportBodyV15>(body_offset)
-                .map_err(|e| {
-                    Error::QuoteParsing(format!("Failed to parse quote v5 TDX 1.5 body: {}", e))
-                })?;
+            let report_body = quote_bytes.pread::<TdxReportBodyV15>(body_offset).map_err(|e| {
+                Error::QuoteParsing(format!("Failed to parse quote v5 TDX 1.5 body: {}", e))
+            })?;
 
             QuoteV5Body::Tdx15(report_body)
         }
     };
 
-    Ok(Quote::V5 {
-        header,
-        quote_type,
-        body_size,
-        body,
-    })
+    Ok(Quote::V5 { header, quote_type, body_size, body })
 }
 
 #[cfg(test)]
@@ -699,14 +650,8 @@ mod tests {
 
     #[test]
     fn test_quote_v5_type_parsing() {
-        assert_eq!(
-            QuoteV5Type::from_bytes(&[2, 0]).unwrap(),
-            QuoteV5Type::Tdx10
-        );
-        assert_eq!(
-            QuoteV5Type::from_bytes(&[3, 0]).unwrap(),
-            QuoteV5Type::Tdx15
-        );
+        assert_eq!(QuoteV5Type::from_bytes(&[2, 0]).unwrap(), QuoteV5Type::Tdx10);
+        assert_eq!(QuoteV5Type::from_bytes(&[3, 0]).unwrap(), QuoteV5Type::Tdx15);
         assert!(QuoteV5Type::from_bytes(&[99, 0]).is_err());
         assert!(QuoteV5Type::from_bytes(&[2]).is_err());
     }
