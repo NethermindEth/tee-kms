@@ -13,7 +13,9 @@ import requests
 from guardian_cli.utils.vm_monitor import VMMonitor, VMState, VMStatus
 
 if TYPE_CHECKING:
-    from typing import Callable
+    from typing import Callable, TypeVar
+
+    T = TypeVar("T")
 
 
 class HealthResponse(TypedDict):
@@ -256,27 +258,19 @@ def assert_mutual_trust(
     """
     # Try with provided state first
     if state is not None:
-        ok, err = _check_mutual_trust(ips, state)
+        ok, _ = _check_mutual_trust(ips, state)
         if ok:
             return state
 
-    # Poll until success or timeout
-    deadline = time.time() + timeout
-    last_error: str | None = None
+    def check() -> ClusterState | None:
+        current_state = get_cluster_state(ips)
+        ok, _ = _check_mutual_trust(ips, current_state)
+        return current_state if ok else None
 
-    while time.time() < deadline:
-        try:
-            current_state = get_cluster_state(ips)
-            ok, err = _check_mutual_trust(ips, current_state)
-            if ok:
-                return current_state
-            last_error = err
-        except Exception as e:
-            last_error = str(e)
-
-        time.sleep(poll_interval)
-
-    raise AssertionError(f"Timeout waiting for mutual trust: {last_error}")
+    try:
+        return poll_until(check, timeout, poll_interval, "mutual trust")
+    except TimeoutError as e:
+        raise AssertionError(str(e)) from e
 
 
 def assert_single_leader(state: ClusterState) -> str:
@@ -311,6 +305,42 @@ def assert_cluster_size(state: ClusterState, expected: int) -> None:
 # =============================================================================
 # Polling utilities for integration tests
 # =============================================================================
+
+
+def poll_until(
+    check_fn: Callable[[], T | None],
+    timeout: float,
+    poll_interval: float,
+    description: str,
+) -> T:
+    """
+    Generic polling helper that waits for a condition to be met.
+
+    Args:
+        check_fn: Callable that returns a truthy value when condition is met,
+                  or None/falsy to continue polling. Exceptions are caught and ignored.
+        timeout: Maximum seconds to wait
+        poll_interval: Seconds between polls
+        description: Description for timeout error message
+
+    Returns:
+        The truthy value returned by check_fn
+
+    Raises:
+        TimeoutError: If condition not met within timeout
+    """
+    deadline = time.time() + timeout
+    last_error: str | None = None
+
+    while time.time() < deadline:
+        try:
+            if result := check_fn():
+                return result
+        except Exception as e:
+            last_error = str(e)
+        time.sleep(poll_interval)
+
+    raise TimeoutError(f"Timeout waiting for {description} after {timeout}s: {last_error}")
 
 
 def get_leader(ips: list[str], timeout: int = 5) -> str:
@@ -364,16 +394,7 @@ def wait_for_condition(
     Raises:
         TimeoutError: If condition not met within timeout
     """
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        try:
-            if condition():
-                return
-        except Exception:
-            pass  # Condition check failed, keep polling
-        time.sleep(poll_interval)
-
-    raise TimeoutError(f"Timeout waiting for {description} after {timeout}s")
+    poll_until(lambda: True if condition() else None, timeout, poll_interval, description)
 
 
 def wait_for_healthy_cluster(
@@ -403,48 +424,18 @@ def wait_for_healthy_cluster(
     Raises:
         TimeoutError: If cluster doesn't become healthy within timeout
     """
-    deadline = time.time() + timeout
-    last_error: str | None = None
 
-    while time.time() < deadline:
-        try:
-            state = get_cluster_state(ips)
+    def check() -> ClusterState | None:
+        state = get_cluster_state(ips)
+        if not state.is_healthy:
+            return None
+        if require_mutual_trust:
+            ok, _ = _check_mutual_trust(ips, state)
+            if not ok:
+                return None
+        return state
 
-            # Check for single leader
-            if state.leader_count != 1:
-                last_error = f"Leader count: {state.leader_count}"
-                time.sleep(poll_interval)
-                continue
-
-            # Check for consistent term
-            if state.term is None:
-                terms = {ip: h["term"] for ip, h in state.health.items()}
-                last_error = f"Inconsistent terms: {terms}"
-                time.sleep(poll_interval)
-                continue
-
-            # Check for consistent cluster size
-            if state.cluster_size is None:
-                sizes = {ip: h["cluster_size"] for ip, h in state.health.items()}
-                last_error = f"Inconsistent cluster sizes: {sizes}"
-                time.sleep(poll_interval)
-                continue
-
-            # Check mutual trust if required
-            if require_mutual_trust:
-                ok, err = _check_mutual_trust(ips, state)
-                if not ok:
-                    last_error = err
-                    time.sleep(poll_interval)
-                    continue
-
-            return state
-
-        except Exception as e:
-            last_error = str(e)
-            time.sleep(poll_interval)
-
-    raise TimeoutError(f"Cluster not healthy after {timeout}s: {last_error}")
+    return poll_until(check, timeout, poll_interval, "healthy cluster")
 
 
 def wait_for_leader(
@@ -466,20 +457,12 @@ def wait_for_leader(
     Raises:
         TimeoutError: If no single leader within timeout
     """
-    deadline = time.time() + timeout
-    last_error: str | None = None
 
-    while time.time() < deadline:
-        try:
-            state = get_cluster_state(ips)
-            if state.leader_count == 1 and state.leader_ip:
-                return state.leader_ip
-            last_error = f"Leader count: {state.leader_count}"
-        except Exception as e:
-            last_error = str(e)
-        time.sleep(poll_interval)
+    def check() -> str | None:
+        state = get_cluster_state(ips)
+        return state.leader_ip if state.leader_count == 1 else None
 
-    raise TimeoutError(f"No leader elected after {timeout}s: {last_error}")
+    return poll_until(check, timeout, poll_interval, "leader election")
 
 
 def wait_for_new_leader(
@@ -503,20 +486,11 @@ def wait_for_new_leader(
     Raises:
         TimeoutError: If no new leader within timeout
     """
-    deadline = time.time() + timeout
-    last_error: str | None = None
 
-    while time.time() < deadline:
-        try:
-            state = get_cluster_state(ips)
-            if state.leader_count == 1 and state.leader_ip and state.leader_ip != old_leader_ip:
-                return state.leader_ip
-            if state.leader_count == 1 and state.leader_ip == old_leader_ip:
-                last_error = f"Still same leader: {old_leader_ip}"
-            else:
-                last_error = f"Leader count: {state.leader_count}"
-        except Exception as e:
-            last_error = str(e)
-        time.sleep(poll_interval)
+    def check() -> str | None:
+        state = get_cluster_state(ips)
+        if state.leader_count == 1 and state.leader_ip and state.leader_ip != old_leader_ip:
+            return state.leader_ip
+        return None
 
-    raise TimeoutError(f"No new leader elected after {timeout}s: {last_error}")
+    return poll_until(check, timeout, poll_interval, f"new leader (not {old_leader_ip})")

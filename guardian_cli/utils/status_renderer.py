@@ -319,3 +319,54 @@ def start_background_renderer(
     atexit.register(stop_renderer)
 
     return progress
+
+
+# =============================================================================
+# Test TUI configuration helpers
+# =============================================================================
+
+DOCKER_SERVICES_BASE = ["measurement-registry", "openobserve"]
+
+
+def get_docker_cmd(workspace: str, cluster_ids: list[int]) -> str:
+    """Build docker compose command for the given clusters."""
+    services = DOCKER_SERVICES_BASE + [f"registry-cluster-{cid}" for cid in cluster_ids]
+    return f"cd {workspace}/tests/docker && docker compose up --build {' '.join(services)}"
+
+
+def get_tests_tab_conf(workspace: str, cluster_ids: list[int], vm_ips: list[str]) -> list[dict]:
+    """
+    Generate tab configuration for test TUI.
+
+    Args:
+        workspace: Remote workspace path
+        cluster_ids: List of cluster IDs for Docker services
+        vm_ips: List of VM IP addresses to create log tabs for
+
+    Returns:
+        List of tab configuration dicts for TabManager
+    """
+    docker_cmd = get_docker_cmd(workspace, cluster_ids)
+
+    tabs = [
+        {"name": "Guardian", "is_main": True, "default_mode": "scroll"},
+        {
+            "name": "Host-Docker",
+            "command": "guardian",
+            "args": ["ssh-host", "-i", docker_cmd],
+            "default_mode": "normal",
+        },
+    ]
+
+    for ip in vm_ips:
+        octet = ip.split(".")[-1]
+        tabs.append(
+            {
+                "name": f".{octet}",
+                "command": "guardian",
+                "args": ["ssh", "-t", octet, "-i", "hl -F -P --tail 1000 /var/log/guardian.log"],
+                "default_mode": "scroll",
+            }
+        )
+
+    return tabs

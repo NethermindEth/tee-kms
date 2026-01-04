@@ -37,9 +37,7 @@ parent_dir = Path(__file__).parent.parent
 if str(parent_dir) not in sys.path:
     sys.path.insert(0, str(parent_dir))
 
-from guardian_cli.utils import load_config
-from guardian_cli.utils.cluster import registry_backend_url
-from guardian_cli.utils.vm_monitor import VMMonitor, VMState, VMStatus
+from guardian_cli.utils.cluster import cluster_id_to_ips, registry_backend_url
 
 
 def parse_tdx_info_output(text: str) -> dict[str, str]:
@@ -72,12 +70,6 @@ def pytest_configure(config):
 
 
 @pytest.fixture(scope="session")
-def guardian_config():
-    """Guardian configuration from ~/.guardian/config.yaml."""
-    return load_config()
-
-
-@pytest.fixture(scope="session")
 def cluster_ids(request) -> list[int]:
     """
     List of cluster IDs allocated for this test session.
@@ -101,25 +93,6 @@ def cluster_id(cluster_ids) -> int:
         First cluster ID from the allocated list
     """
     return cluster_ids[0]
-
-
-def cluster_id_to_ips(cluster_id: int) -> list[str]:
-    """
-    Convert a cluster ID to its IP range.
-
-    Cluster 0: 192.168.122.20-29
-    Cluster 1: 192.168.122.30-39
-    ...
-    Cluster 9: 192.168.122.110-119
-
-    Note: This is a local copy for use in conftest.py. The canonical
-    implementation is in guardian_cli.utils.cluster.
-    """
-    if cluster_id < 0 or cluster_id > 9:
-        raise ValueError(f"cluster_id must be 0-9, got {cluster_id}")
-
-    base_octet = 20 + (cluster_id * 10)
-    return [f"192.168.122.{base_octet + i}" for i in range(10)]
 
 
 @pytest.fixture(scope="session")
@@ -146,18 +119,6 @@ def all_cluster_ips(cluster_ids) -> dict[int, list[str]]:
         Dict mapping cluster_id -> list of 10 IPs
     """
     return {cid: cluster_id_to_ips(cid) for cid in cluster_ids}
-
-
-@pytest.fixture(scope="session")
-def registry_ips(cluster_ips) -> list[str]:
-    """First 5 IPs of the cluster (registry/bootstrap nodes)."""
-    return cluster_ips[:5]
-
-
-@pytest.fixture(scope="session")
-def gossip_ips(cluster_ips) -> list[str]:
-    """Last 5 IPs of the cluster (gossip-only nodes)."""
-    return cluster_ips[5:]
 
 
 @pytest.fixture(scope="session")
@@ -241,43 +202,3 @@ def configure_all_registries(cluster_ids, measurements, all_cluster_ips) -> Gene
             requests.delete(f"{url}/config", timeout=10)
         except Exception:
             pass  # Best effort cleanup
-
-
-@pytest.fixture
-def restore_registry(cluster_id, measurements, cluster_ips):
-    """
-    Fixture that restores the registry to its original state after a test.
-
-    Use this in tests that modify the registry configuration.
-
-    Example:
-        def test_something(restore_registry, registry_backend):
-            # Modify registry...
-            requests.delete(f"{registry_backend}/config")
-            # Test behavior with empty registry...
-            # restore_registry will restore it after test
-    """
-    yield
-
-    # Restore original configuration
-    bootstrap_ips = cluster_ips[:5]
-    url = registry_backend_url(cluster_id)
-    payload = {
-        "namespace": "guardian",
-        "measurements": [
-            {
-                "rtmr0": measurements["rtmr0"],
-                "rtmr1": measurements["rtmr1"],
-                "rtmr2": measurements["rtmr2"],
-                "rtmr3": measurements["rtmr3"],
-                "revoked": False,
-                "description": f"Cluster {cluster_id} test measurement (restored)",
-            }
-        ],
-        "nodes": [{"ip_address": ip, "raft_port": 8444, "api_port": 8443} for ip in bootstrap_ips],
-    }
-
-    try:
-        requests.post(f"{url}/config", json=payload, timeout=10)
-    except Exception:
-        pass  # Best effort restoration

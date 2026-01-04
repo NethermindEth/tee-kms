@@ -7,7 +7,6 @@ isolation (disconnect/reconnect) to test behavior, not VM lifecycle changes.
 Key fixtures:
 - setup_log_context: Auto-use fixture that sets test-id log context on all nodes
 - cluster_logs: Log streaming for behavioral verification
-- create_vm_monitor: Factory for creating VMMonitors
 
 Uses shared fixtures from tests/conftest.py:
 - cluster_ips: IP addresses allocated to this worker
@@ -15,16 +14,12 @@ Uses shared fixtures from tests/conftest.py:
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Generator
+from typing import Generator
 
 import pytest
 
-from tests.helpers import create_monitor, set_test_context
+from tests.helpers import set_test_context
 from tests.utils.cluster_logs import ClusterLogs
-from tests.utils.openobserve import OpenObserveClient
-
-if TYPE_CHECKING:
-    from guardian_cli.utils.vm_monitor import VMMonitor
 
 
 @pytest.fixture(scope="function", autouse=True)
@@ -44,44 +39,6 @@ def setup_log_context(request, cluster_ips, cluster_logs: ClusterLogs):
 
 
 @pytest.fixture(scope="function")
-def create_vm_monitor(request):
-    """
-    Factory fixture that returns a function to create VMMonitors.
-
-    The test specifies which IPs to monitor. The monitor is automatically
-    stopped when the test completes.
-
-    Usage:
-        def test_something(cluster_ips, create_vm_monitor):
-            test_ips = cluster_ips[:5]
-            monitor = create_vm_monitor(test_ips)
-            # monitor.start() is called automatically
-            # Use monitor...
-            # monitor.stop() called automatically on test cleanup
-
-        def test_subset(cluster_ips, create_vm_monitor):
-            # Monitor only 3 nodes
-            monitor = create_vm_monitor(cluster_ips[:3])
-            ...
-    """
-    monitors: list[VMMonitor] = []
-
-    def _create(ips: list[str], check_interval: float = 2.0) -> VMMonitor:
-        monitor = create_monitor(ips, check_interval=check_interval)
-        monitors.append(monitor)
-        return monitor
-
-    yield _create
-
-    # Cleanup: stop all monitors created during this test
-    for monitor in monitors:
-        try:
-            monitor.stop()
-        except Exception:
-            pass
-
-
-@pytest.fixture(scope="function")
 def cluster_logs(request, cluster_ips) -> Generator[ClusterLogs, None, None]:
     """
     Provides log streaming for cluster integration tests.
@@ -91,7 +48,7 @@ def cluster_logs(request, cluster_ips) -> Generator[ClusterLogs, None, None]:
     - Provides wait_for_pattern() for behavioral verification
 
     Usage:
-        def test_leader_election(cluster_ips, create_vm_monitor, cluster_logs):
+        def test_leader_election(cluster_ips, cluster_logs):
             # Log context is set automatically by setup_log_context fixture
 
             # Wait for all nodes to log a pattern
@@ -116,18 +73,3 @@ def cluster_logs(request, cluster_ips) -> Generator[ClusterLogs, None, None]:
     yield logs
 
     logs.stop()
-
-
-@pytest.fixture(scope="session")
-def openobserve_client():
-    """
-    OpenObserve client for direct log queries.
-
-    Usage:
-        def test_something(openobserve_client):
-            logs = openobserve_client.query(
-                start_time=datetime.now(timezone.utc) - timedelta(minutes=5),
-                test_id="my_test",
-            )
-    """
-    return OpenObserveClient()

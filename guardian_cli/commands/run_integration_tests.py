@@ -15,47 +15,11 @@ from guardian_cli.tui import startup_tui, wait_for_user_exit
 from guardian_cli.utils import load_config, remote_execute
 from guardian_cli.utils.cluster import cluster_id_to_ips, clear_cluster_registry
 from guardian_cli.utils.measurements import extract_measurements
-from guardian_cli.utils.status_renderer import ClusterVMMetrics, HEALTH_PORT
+from guardian_cli.utils.status_renderer import ClusterVMMetrics, HEALTH_PORT, get_docker_cmd, get_tests_tab_conf
 from guardian_cli.utils.vm import build_vm_image, launch_vm
 from guardian_cli.utils.vm_monitor import VMMonitor, VMStatus, VMState
 
 logger = logging.getLogger("guardian.integration_tests")
-
-DOCKER_SERVICES_BASE = ["measurement-registry", "openobserve"]
-
-
-def get_docker_cmd(workspace: str, cluster_ids: list[int]) -> str:
-    """Build docker compose command for the given clusters."""
-    services = DOCKER_SERVICES_BASE + [f"registry-cluster-{cid}" for cid in cluster_ids]
-    return f"cd {workspace}/tests/docker && docker compose up --build {' '.join(services)}"
-
-
-def get_tab_config(workspace: str, cluster_ids: list[int], test_ips: list[str]):
-    """Generate tab configuration for TUI."""
-    docker_cmd = get_docker_cmd(workspace, cluster_ids)
-
-    tabs = [
-        {"name": "Guardian", "is_main": True, "default_mode": "scroll"},
-        {
-            "name": "Host-Docker",
-            "command": "guardian",
-            "args": ["ssh-host", "-i", docker_cmd],
-            "default_mode": "normal",
-        },
-    ]
-
-    for ip in test_ips:
-        octet = ip.split(".")[-1]
-        tabs.append(
-            {
-                "name": f".{octet}",
-                "command": "guardian",
-                "args": ["ssh", "-t", octet, "-i", "hl -F -P --tail 1000 /var/log/guardian.log"],
-                "default_mode": "scroll",
-            }
-        )
-
-    return tabs
 
 
 def _kill_vm(target: str) -> None:
@@ -116,7 +80,7 @@ def main(launch_tui=True, test_name=None, cluster_ids: list[int] = None):
     metrics = ClusterVMMetrics(monitor)
 
     if launch_tui:
-        tab_conf = get_tab_config(workspace, cluster_ids, test_ips)
+        tab_conf = get_tests_tab_conf(workspace, cluster_ids, test_ips)
         tab_manager, progress = startup_tui("Guardian Integration Tests", tab_conf, metrics)
     else:
         from rich.progress import Progress
