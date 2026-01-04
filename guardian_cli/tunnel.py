@@ -57,16 +57,16 @@ def start(routes, daemon):
         if result.returncode != 0:
             raise click.ClickException(f"Failed to start tunnel (exit code {result.returncode})")
         if daemon:
-            click.echo("✅ Tunnel started")
+            click.echo("[OK] Tunnel started")
     except KeyboardInterrupt:
-        click.echo("\n🛑 Stopped")
+        click.echo("\nStopped")
 
 
 @tunnel.command()
 def stop():
     """Stop running tunnel"""
     result = _run_with_sudo(["pkill", "-f", "sshuttle.*192.168.122"])
-    click.echo("✅ Stopped" if result.returncode == 0 else "No tunnel running")
+    click.echo("[OK] Stopped" if result.returncode == 0 else "No tunnel running")
 
 
 @tunnel.command()
@@ -83,7 +83,7 @@ def status():
     try:
         sock.connect(("192.168.122.1", 22))
         sock.close()
-        click.echo("✅ Running and reachable")
+        click.echo("[OK] Running and reachable")
     except (socket.timeout, ConnectionRefusedError, OSError):
         raise click.ClickException("Running but gateway unreachable (TCP check failed)")
     finally:

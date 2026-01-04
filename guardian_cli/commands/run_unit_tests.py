@@ -1,20 +1,9 @@
 #!/usr/bin/env python3
-"""
-Unit tests command for Guardian TUI.
-Runs cargo test in guest VM with progress tracking and background status rendering.
-"""
+"""Unit tests: run cargo test in guest VM with progress tracking."""
 
-import sys
-from pathlib import Path
-
-# Add parent directory to path
-parent_dir = Path(__file__).parent.parent.parent
-sys.path.insert(0, str(parent_dir))
-
-import time
 import logging
-import atexit
 import subprocess
+from pathlib import Path
 
 from guardian_cli.utils import load_config, sync_to_guest_vm, remote_execute
 from guardian_cli.utils.vm import build_vm_image, launch_vm, setup_trust_authority_config
@@ -45,32 +34,28 @@ class TestMetrics:
         if self.monitor and self.monitor.vms:
             vm = self.monitor.vms[0]
             status_display = {
-                VMStatus.STOPPED: "[dim]○ Stopped[/dim]",
-                VMStatus.BOOTING: "[yellow]◐ Booting[/yellow]",
-                VMStatus.SSH_ONLINE: "[green]● SSH Online[/green]",
-                VMStatus.OFFLINE: f"[red]✗ Offline[/red]: {vm.error_message or 'unreachable'}",
+                VMStatus.STOPPED: "[dim]Stopped[/dim]",
+                VMStatus.BOOTING: "[yellow]Booting[/yellow]",
+                VMStatus.SSH_ONLINE: "[green]SSH Online[/green]",
+                VMStatus.OFFLINE: f"[red]Offline[/red]: {vm.error_message or 'unreachable'}",
             }
-            status_str = status_display.get(vm.status, f"[dim]○ {vm.status.value}[/dim]")
+            status_str = status_display.get(vm.status, f"[dim]{vm.status.value}[/dim]")
             metrics.append(f"VM {status_str}")
 
         if self.tests_passed > 0 or self.tests_failed > 0:
-            metrics.append(f"[green]✓ {self.tests_passed}[/green] [red]✗ {self.tests_failed}[/red] tests")
+            metrics.append(f"[green]{self.tests_passed}[/green] passed [red]{self.tests_failed}[/red] failed")
 
         return metrics
 
 
 def main(launch_tui=True):
-    """Main entry point for unit tests command.
-
-    Args:
-        launch_tui: If True, launch TUI with status renderer and tab manager
-    """
-    logger.info("\nGuardian Unit Tests")
+    """Run unit tests in guest VM."""
+    logger.info("=" * 40)
+    logger.info("Guardian Unit Tests")
     logger.info("=" * 40)
 
     config = load_config()
 
-    # Create dev VM state for monitoring (no health_url = SSH-only check)
     dev_vm = VMState(vm_id="Guest-VM", ip="192.168.122.10")
     monitor = VMMonitor([dev_vm], check_interval=2.0)
     monitor.start()
@@ -80,11 +65,11 @@ def main(launch_tui=True):
     else:
         progress = Progress(disable=True)
 
-    logger.info("\n🔍 Checking guest VM status...")
+    logger.info("Checking guest VM status...")
     monitor.wait_for_update(dev_vm, timeout=10)
 
     if dev_vm.status in (VMStatus.STOPPED, VMStatus.UNKNOWN):
-        logger.info("🚀 Guest VM not ready, Syncing VM Config & Building Image...")
+        logger.info("Guest VM not ready, building image...")
 
         build_vm_image(
             config,
@@ -95,7 +80,7 @@ def main(launch_tui=True):
             progress=progress,
         )
 
-        logger.info("Guest VM Built, launching...")
+        logger.info("Launching guest VM...")
         vm_launch_task = progress.add_task("Launching Guest VM", total=100, completed=0)
 
         launch_vm(
@@ -106,30 +91,28 @@ def main(launch_tui=True):
             cid=10,
             bios_path="~/nixos-tdx/guest-vm-result/OVMF_DEBUG.fd",
             disk_path="~/nixos-tdx/guest-vm-result/boot.img",
-            memory="16G",  # Extra RAM for compiling/linking tests
+            memory="16G",
         )
 
-        logger.info("⏳ Waiting for guest VM SSH...")
+        logger.info("Waiting for SSH...")
         monitor.wait_for_status(dev_vm, VMStatus.SSH_ONLINE, timeout=120)
         progress.update(vm_launch_task, completed=100)
 
-        # Setup Trust Authority if configured
         if config.get("trustauthority", {}).get("api_key"):
-            logger.info("🔐 Setting up Trust Authority...")
+            logger.info("Configuring Trust Authority...")
             setup_trust_authority_config(config)
 
     elif dev_vm.status == VMStatus.BOOTING:
-        logger.info("⏳ Guest VM booting, waiting for SSH...")
+        logger.info("Guest VM booting, waiting for SSH...")
         monitor.wait_for_status(dev_vm, VMStatus.SSH_ONLINE, timeout=120)
     else:
-        logger.info("✅ Guest VM already running")
+        logger.info("Guest VM already running")
 
-    logger.info("Syncing Cargo Files to Guest VM...")
+    logger.info("Syncing cargo files...")
     cargo_sync_task = progress.add_task("Syncing Cargo Files", total=100, completed=0)
     sync_to_guest_vm()
     progress.update(cargo_sync_task, completed=100)
 
-    # Check if direnv is allowed, cache exists, and flake files haven't changed
     cache_check = remote_execute(
         config,
         "cd /workspace && "
@@ -145,7 +128,7 @@ def main(launch_tui=True):
     needs_setup = cache_check.stdout.strip() != "ready"
 
     if needs_setup:
-        logger.info("\n🔄 Building dev environment...")
+        logger.info("Building dev environment...")
         dev_env_task = progress.add_task("Building Dev Environment", total=100, completed=0)
         remote_execute(
             config,
@@ -155,9 +138,9 @@ def main(launch_tui=True):
             allocate_tty=launch_tui,
         )
         progress.update(dev_env_task, completed=100)
-        logger.info("✅ Dev environment ready\n")
+        logger.info("Dev environment ready")
 
-    logger.info("🧪 Running cargo test in guest VM...")
+    logger.info("Running cargo test...")
     test_task = progress.add_task("Running Tests", total=100, completed=0)
     remote_execute(
         config,

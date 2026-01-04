@@ -521,27 +521,3 @@ def clear_cluster_registry(config: dict, cluster_id: int) -> None:
         logger.info(f"Cleared registry for cluster-{cluster_id}")
     except Exception as e:
         logger.warning(f"Failed to clear registry for cluster-{cluster_id}: {e}")
-
-
-def start_cluster_docker_services(config: dict, cluster_ids: list[int], workspace: str) -> None:
-    """
-    Start Docker services for specific clusters.
-
-    Starts measurement-registry proxy, openobserve, and registry-cluster-N containers
-    for the specified cluster IDs.
-
-    Args:
-        config: Guardian config
-        cluster_ids: List of cluster IDs to start
-        workspace: Workspace path on remote host
-    """
-    from . import remote_execute
-
-    services = ["measurement-registry", "openobserve"]
-    services.extend([f"registry-cluster-{cid}" for cid in cluster_ids])
-
-    services_str = " ".join(services)
-    cmd = f"cd {workspace}/tests && docker compose up --build -d {services_str}"
-
-    logger.info(f"Starting Docker services: {services_str}")
-    remote_execute(config, cmd, streaming=True, raise_on_nonzero=True)

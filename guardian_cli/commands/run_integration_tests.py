@@ -1,62 +1,52 @@
 #!/usr/bin/env python3
-"""
-Integration tests command for Guardian TUI.
+"""Integration tests runner: build image, launch VMs, run pytest.
 
-Acquires a test cluster, launches VMs, and runs integration tests.
-
-Flow:
-1. Acquire 1 cluster (integration tests use 5 VMs from single cluster)
-2. Build VM image
-3. Extract TDX measurements using first allocated IP
-4. Write measurements to workspace/measurements/cluster-{N}.txt
-5. Start Docker services for allocated cluster
-6. Launch pytest with --cluster-ids=N
-7. Pytest fixtures read measurements and configure registry
+This module is invoked with pre-acquired cluster IDs. Cluster acquisition
+and release is handled by the CLI (test.py).
 """
 
+import logging
 import subprocess
 import sys
-import logging
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-# Add parent directory to path
-parent_dir = Path(__file__).parent.parent.parent
-sys.path.insert(0, str(parent_dir))
-
-from guardian_cli.utils import load_config, require_tdx_host_ssh, require_tunnel, remote_execute
-from guardian_cli.utils.vm import build_vm_image, launch_vm
-from guardian_cli.utils.cluster import (
-    ClusterAllocator,
-    ClusterAllocation,
-    clear_cluster_registry,
-    start_cluster_docker_services,
-)
-from guardian_cli.utils.measurements import extract_measurements
 from guardian_cli.tui import startup_tui, wait_for_user_exit
+from guardian_cli.utils import load_config, remote_execute
+from guardian_cli.utils.cluster import cluster_id_to_ips, clear_cluster_registry
+from guardian_cli.utils.measurements import extract_measurements
+from guardian_cli.utils.status_renderer import ClusterVMMetrics, HEALTH_PORT
+from guardian_cli.utils.vm import build_vm_image, launch_vm
 from guardian_cli.utils.vm_monitor import VMMonitor, VMStatus, VMState
 
 logger = logging.getLogger("guardian.integration_tests")
 
-HEALTH_PORT = 8443
+DOCKER_SERVICES_BASE = ["measurement-registry", "openobserve"]
 
 
-def get_integration_tests_tab_conf(workspace: str, cluster: ClusterAllocation):
-    """Generate tab configuration for a specific cluster."""
-    tab_config = [
+def get_docker_cmd(workspace: str, cluster_ids: list[int]) -> str:
+    """Build docker compose command for the given clusters."""
+    services = DOCKER_SERVICES_BASE + [f"registry-cluster-{cid}" for cid in cluster_ids]
+    return f"cd {workspace}/tests/docker && docker compose up --build {' '.join(services)}"
+
+
+def get_tab_config(workspace: str, cluster_ids: list[int], test_ips: list[str]):
+    """Generate tab configuration for TUI."""
+    docker_cmd = get_docker_cmd(workspace, cluster_ids)
+
+    tabs = [
         {"name": "Guardian", "is_main": True, "default_mode": "scroll"},
         {
             "name": "Host-Docker",
             "command": "guardian",
-            "args": ["ssh-host", "-i", "docker compose up --build", "-w", f"{workspace}/tests"],
+            "args": ["ssh-host", "-i", docker_cmd],
             "default_mode": "normal",
         },
     ]
 
-    # Add tabs for the first 5 VMs in the cluster
-    for i, ip in enumerate(cluster.first_five_ips):
+    for ip in test_ips:
         octet = ip.split(".")[-1]
-        tab_config.append(
+        tabs.append(
             {
                 "name": f".{octet}",
                 "command": "guardian",
@@ -65,80 +55,56 @@ def get_integration_tests_tab_conf(workspace: str, cluster: ClusterAllocation):
             }
         )
 
-    return tab_config
+    return tabs
 
 
-class TestMetrics:
-    """Metrics tracking for integration tests with VMMonitor."""
-
-    def __init__(self, monitor: VMMonitor):
-        self.monitor = monitor
-
-    def to_metrics_list(self):
-        """Convert VM states to table format."""
-        status_icons = {
-            VMStatus.BOOTSTRAPPING: "[yellow]◐[/yellow]",
-            VMStatus.LEARNER: "[yellow]◑[/yellow]",
-            VMStatus.CANDIDATE: "[cyan]◎[/cyan]",
-            VMStatus.FOLLOWER: "[green]●[/green]",
-            VMStatus.LEADER: "[green bold]★[/green bold]",
-            VMStatus.SSH_ONLINE: "[green]●[/green]",
-            VMStatus.INVALID: "[red]✗[/red]",
-            VMStatus.OFFLINE: "[yellow]⚠[/yellow]",
-            VMStatus.STOPPED: "[dim]○[/dim]",
-        }
-
-        state_display = {
-            "BOOTSTRAPPING": "[yellow]Bootstrap[/yellow]",
-            "LEARNER": "[yellow]Learner  [/yellow]",
-            "CANDIDATE": "[cyan]Candidate[/cyan]",
-            "FOLLOWER": "[green]Follower [/green]",
-            "LEADER": "[green bold]Leader   [/green bold]",
-            "INVALID": "[red]Invalid  [/red]",
-        }
-
-        lines = []
-        for vm in self.monitor.vms[:5]:
-            icon = status_icons.get(vm.status, "[dim]?[/dim]")
-            if vm.node_state is None or vm.term is None or vm.verified_peers is None:
-                lines.append(f"{icon} [dim]{vm.ip:<15} {'---':<9} T-- -P[/dim]")
-            else:
-                node_state = state_display.get(vm.node_state, f"[white]{vm.node_state:<9}[/white]")
-                term_str = f"[yellow]T{vm.term:<2}[/yellow]"
-                peers_str = f"[magenta]{vm.verified_peers}P[/magenta]"
-                lines.append(f"{icon} {vm.ip:<15} {node_state} {term_str} {peers_str}")
-
-        return lines + [""] * (5 - len(lines))
+def _kill_vm(target: str) -> None:
+    """Kill a VM by target octet."""
+    subprocess.run(["guardian", "vm", "kill", "-t", target], capture_output=True)
 
 
-def main(launch_tui=True, test_name=None):
-    """Main entry point for integration tests command.
+def _launch_vm(config: dict, workspace: str, octet: int) -> tuple[int, bool, str | None]:
+    """Launch a VM. Returns (octet, success, error)."""
+    try:
+        launch_vm(
+            config,
+            name=f"guardian-test-vm-{octet}",
+            mac=f"52:54:00:12:34:{octet:02x}",
+            ip=f"192.168.122.{octet}",
+            cid=octet,
+            bios_path=f"{workspace}/test-vm-result/OVMF_DEBUG.fd",
+            disk_path=f"{workspace}/test-vm-result/boot.img",
+        )
+        return octet, True, None
+    except Exception as e:
+        return octet, False, str(e)
+
+
+def main(launch_tui=True, test_name=None, cluster_ids: list[int] = None):
+    """Run integration tests.
 
     Args:
-        launch_tui: If True, launch TUI with status renderer and tab manager
+        launch_tui: If True, launch TUI with status renderer
         test_name: If provided, run only tests matching this pattern
+        cluster_ids: List of pre-acquired cluster IDs (required)
     """
+    if not cluster_ids:
+        logger.error("cluster_ids required")
+        return 1
+
     logger.info("=" * 60)
     logger.info("Guardian Integration Tests")
     logger.info("=" * 60)
-    logger.info("")
 
     config = load_config()
     workspace = config["paths"]["workspace"]
 
-    # Pre-flight checks
-    require_tdx_host_ssh(config)
-    require_tunnel()
+    logger.info(f"Clusters: {cluster_ids}")
 
-    # Acquire test cluster
-    logger.info("🔒 Acquiring test cluster...")
-    allocator = ClusterAllocator(config)
-    cluster = allocator.acquire(purpose="integration-tests")
+    # Use first 5 IPs from primary cluster
+    test_ips = cluster_id_to_ips(cluster_ids[0])[:5]
+    test_octets = [int(ip.split(".")[-1]) for ip in test_ips]
 
-    test_ips = cluster.first_five_ips
-    logger.info(f"✅ Acquired cluster-{cluster.cluster_id} (IPs: {test_ips[0]} - {test_ips[-1]})")
-
-    # Create VM states for monitoring
     vm_states = [
         VMState(vm_id=f"VM-{ip.split('.')[-1]}", ip=ip, health_url=f"http://{ip}:{HEALTH_PORT}/health")
         for ip in test_ips
@@ -147,10 +113,10 @@ def main(launch_tui=True, test_name=None):
     monitor = VMMonitor(vm_states, check_interval=0.5, health_timeout=5)
     monitor.start()
 
-    metrics = TestMetrics(monitor)
+    metrics = ClusterVMMetrics(monitor)
 
     if launch_tui:
-        tab_conf = get_integration_tests_tab_conf(workspace, cluster)
+        tab_conf = get_tab_config(workspace, cluster_ids, test_ips)
         tab_manager, progress = startup_tui("Guardian Integration Tests", tab_conf, metrics)
     else:
         from rich.progress import Progress
@@ -169,7 +135,7 @@ def main(launch_tui=True, test_name=None):
             rsync_includes=[
                 "crates/***",
                 "releases/***",
-                "tests/***",
+                "tests/docker/***",
                 "pyproject.toml",
                 "uv.lock",
                 "Cargo.*",
@@ -179,168 +145,103 @@ def main(launch_tui=True, test_name=None):
             progress=progress,
         )
 
-        # Extract TDX measurements (cached globally at /tmp/guardian-rtmr-cache/{hash}/)
-        logger.info("🔬 Extracting TDX measurements...")
-
-        extraction_ip_octet = int(cluster.ips[0].split(".")[-1])
-
+        # Extract measurements
+        extraction_octet = test_octets[0]
         try:
-            extract_measurements(
-                config=config,
-                workspace=workspace,
-                ip_octet=extraction_ip_octet,
-                progress=progress,
-            )
-            logger.info("✅ Measurements extracted and cached")
+            extract_measurements(config=config, workspace=workspace, ip_octet=extraction_octet, progress=progress)
         except Exception as e:
-            logger.error(f"❌ Failed to extract measurements: {e}")
-            logger.error("TDX hardware is required for integration tests.")
+            logger.error(f"Failed to extract measurements: {e}")
             return 1
 
-        # Start Docker services for this cluster
-        logger.info("📦 Starting Docker services...")
+        # Start Docker
+        logger.info("Starting Docker services...")
+        docker_cmd = get_docker_cmd(workspace, cluster_ids)
         if launch_tui and tab_manager:
             tab_manager.spawn_tab(2, focus=False)
         else:
-            start_cluster_docker_services(config, [cluster.cluster_id], workspace)
+            remote_execute(config, f"{docker_cmd} -d", streaming=True)
 
-        # Note: Registry configuration is now done by pytest fixtures
-        logger.info("📝 Registry will be configured by pytest fixtures")
-
-        # Cleanup existing test VMs for this cluster
+        # Cleanup existing VMs (unless running single test)
         if not test_name:
-            logger.info("🧹 Cleaning up existing test VMs...")
-            for ip in test_ips:
-                octet = ip.split(".")[-1]
-                remote_execute(
-                    config,
-                    f"pkill -9 -f 'guardian-test-vm-{octet}' || true",
-                    streaming=False,
-                    raise_on_nonzero=False,
-                )
+            logger.info("Cleaning up VMs...")
+            with ThreadPoolExecutor(max_workers=len(test_octets)) as executor:
+                list(executor.map(lambda o: _kill_vm(str(o)), test_octets))
 
             for vm_state in vm_states:
                 try:
                     monitor.wait_for_status(vm_state, VMStatus.STOPPED, timeout=10)
-                except:
+                except Exception:
                     pass
-        else:
-            logger.info("⏭️  Skipping VM cleanup (single-test mode)")
 
-        def _launch_vm(vm_index: int):
-            """Launch a single VM."""
-            ip = test_ips[vm_index]
-            octet = int(ip.split(".")[-1])
-            vm_name = f"VM-{octet}"
-            vm_state = vm_states[vm_index]
+        # Launch VMs
+        logger.info(f"Launching {len(test_ips)} VMs...")
+        failed = []
 
-            launch_vm_task = progress.add_task(f"Launch {vm_name}", total=100)
-
-            try:
-                launch_vm(
-                    config,
-                    name=f"guardian-test-vm-{octet}",
-                    mac=f"52:54:00:12:34:{octet:02x}",
-                    ip=ip,
-                    cid=octet,
-                    bios_path=f"{workspace}/test-vm-result/OVMF_DEBUG.fd",
-                    disk_path=f"{workspace}/test-vm-result/boot.img",
-                )
-
-                monitor.wait_for_status(
-                    vm_state,
-                    (VMStatus.LEADER, VMStatus.FOLLOWER, VMStatus.CANDIDATE),
-                    timeout=120,
-                )
-
-                progress.update(launch_vm_task, completed=100)
-                return vm_index, True, None
-
-            except Exception as e:
-                vm_state.status = VMStatus.INVALID
-                vm_state.error_message = str(e)
-                progress.update(launch_vm_task, completed=100)
-                return vm_index, False, str(e)
-
-        # Launch VMs concurrently
-        logger.info(f"🚀 Launching {len(test_ips)} test VMs concurrently...")
-
-        failed_vms = []
-        with ThreadPoolExecutor(max_workers=len(test_ips)) as executor:
-            futures = [executor.submit(_launch_vm, i) for i in range(len(test_ips))]
+        with ThreadPoolExecutor(max_workers=len(test_octets)) as executor:
+            futures = {executor.submit(_launch_vm, config, workspace, o): o for o in test_octets}
 
             for future in as_completed(futures):
-                vm_index, success, error = future.result()
-                ip = test_ips[vm_index]
-                octet = ip.split(".")[-1]
+                octet, success, error = future.result()
+                vm_idx = test_octets.index(octet)
+                vm_state = vm_states[vm_idx]
 
                 if success:
-                    logger.info(f"✅ VM-{octet} online ({ip})")
+                    try:
+                        monitor.wait_for_status(
+                            vm_state,
+                            (VMStatus.LEADER, VMStatus.FOLLOWER, VMStatus.CANDIDATE),
+                            timeout=120,
+                        )
+                    except Exception as e:
+                        vm_state.status = VMStatus.INVALID
+                        vm_state.error_message = str(e)
+                        failed.append((octet, str(e)))
                 else:
-                    logger.info(f"❌ VM-{octet} failed: {error}")
-                    failed_vms.append((f"VM-{octet}", error))
+                    vm_state.status = VMStatus.INVALID
+                    vm_state.error_message = error
+                    logger.warning(f"VM-{octet}: {error}")
+                    failed.append((octet, error))
 
-        if failed_vms:
-            logger.info("\n⚠️  Some VMs failed to launch:")
-            for vm_name, error in failed_vms:
-                logger.info(f"  - {vm_name}: {error}")
-            logger.info("\nContinuing with available VMs...")
+        if failed:
+            logger.warning(f"{len(failed)} VMs failed, continuing with available")
         else:
-            logger.info(f"\n✅ All {len(test_ips)} test VMs are online and ready")
+            logger.info(f"All {len(test_ips)} VMs online")
 
-        # Auto-spawn VM log tabs in single-test mode
         if test_name and launch_tui and tab_manager:
             tab_manager.spawn_multiple_tabs([3, 4, 5, 6, 7])
 
         # Run pytest
-        task_id = progress.add_task("Run integration tests", total=None)
-        logger.info("\n🧪 Running integration tests...")
-
-        pytest_cmd = [
-            "pytest",
-            f"--cluster-ids={cluster.cluster_id}",
-            "-v",
-            "--tb=short",
-        ]
+        pytest_cmd = ["pytest", f"--cluster-ids={','.join(map(str, cluster_ids))}", "-v", "--tb=short"]
 
         if test_name:
             if "::" in test_name or test_name.endswith(".py"):
-                test_path = f"tests/integration/{test_name}"
-                pytest_cmd.append(test_path)
-                logger.info(f"📍 Running specific test: {test_path}")
+                pytest_cmd.append(f"tests/integration/{test_name}")
             else:
                 pytest_cmd.extend(["tests/integration", "-k", test_name])
-                logger.info(f"📍 Filtering tests with pattern: {test_name}")
         else:
             pytest_cmd.append("tests/integration")
 
         logger.info(f"Running: {' '.join(pytest_cmd)}")
-        logger.info("")
 
-        try:
-            result = subprocess.run(
-                pytest_cmd,
-                cwd=str(Path(__file__).parent.parent.parent),
-            )
-            exit_code = result.returncode
+        result = subprocess.run(pytest_cmd, cwd=str(Path(__file__).parent.parent.parent))
+        exit_code = result.returncode
 
-            if exit_code == 0:
-                logger.info("\n✅ Integration tests passed")
-            else:
-                logger.info(f"\n❌ Integration tests failed (exit code: {exit_code})")
-        except Exception as e:
-            logger.error(f"\n❌ Failed to run integration tests: {e}")
-            exit_code = 1
-
-        progress.update(task_id, completed=1, total=1)
+        if exit_code == 0:
+            logger.info("[OK] Tests passed")
+        else:
+            logger.error(f"[FAIL] Tests failed (exit {exit_code})")
 
         if launch_tui:
             wait_for_user_exit()
 
     finally:
         monitor.stop()
-        clear_cluster_registry(config, cluster.cluster_id)
-        allocator.release(cluster)
+        # Clear registries (cluster release handled by caller)
+        for cid in cluster_ids:
+            try:
+                clear_cluster_registry(config, cid)
+            except Exception:
+                pass
 
     return exit_code
 
@@ -349,6 +250,9 @@ if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser()
-    parser.add_argument("--test", default=None, help="Run specific test(s) matching pattern")
+    parser.add_argument("--test", default=None, help="Test pattern")
+    parser.add_argument("--cluster-ids", required=True, help="Comma-separated cluster IDs")
     args = parser.parse_args()
-    sys.exit(main(launch_tui=True, test_name=args.test))
+
+    cids = [int(x.strip()) for x in args.cluster_ids.split(",")]
+    sys.exit(main(launch_tui=True, test_name=args.test, cluster_ids=cids))

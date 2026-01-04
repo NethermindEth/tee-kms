@@ -75,15 +75,15 @@ def require_tdx_host_ssh(config: dict) -> None:
 
     logger = logging.getLogger("guardian.ssh")
 
-    logger.info("🔐 Establishing SSH connection...")
+    logger.info("Establishing SSH connection...")
     try:
         result = remote_execute(config, "echo 'SSH OK'", streaming=False, timeout=30, raise_on_nonzero=True)
         if "SSH OK" not in result.stdout:
-            logger.error("❌ SSH connection check failed")
+            logger.error("SSH connection check failed")
             sys.exit(1)
-        logger.info("✅ SSH connection established")
+        logger.info("SSH connection established")
     except Exception as e:
-        logger.error(f"❌ Cannot establish SSH connection: {e}")
+        logger.error(f"Cannot establish SSH connection: {e}")
         sys.exit(1)
 
 
@@ -265,7 +265,11 @@ exec {shell}
 
 
 def sync_to_guest_vm(config: dict | None = None):
-    """Sync local workspace to guest VM via ProxyJump."""
+    """Sync local workspace to guest VM via ProxyJump.
+
+    Syncs Rust crates and build files for running cargo tests in the dev VM.
+    Does NOT sync Python test files or Docker configs.
+    """
     if config is None:
         config = load_config()
 
@@ -280,11 +284,9 @@ def sync_to_guest_vm(config: dict | None = None):
         "-e",
         f"ssh {ssh_opts}",
         "--include=crates/***",
-        "--include=tests/***",
         "--include=Cargo.toml",
         "--include=Cargo.lock",
         "--include=rust-toolchain.toml",
-        "--include=pyproject.toml",
         "--include=flake.nix",
         "--include=flake.lock",
         "--include=.envrc",

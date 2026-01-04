@@ -102,7 +102,7 @@ class VMMonitor:
         while time.time() - start < timeout:
             with vm._lock:
                 if vm.status in targets:
-                    logger.info(f"✅ {vm.vm_id} reached {vm.status.value} ({int(time.time() - start)}s)")
+                    logger.info(f"{vm.vm_id} reached {vm.status.value} ({int(time.time() - start)}s)")
                     return
             vm._status_changed.wait(timeout=min(timeout - (time.time() - start), 2.0))
             vm._status_changed.clear()

@@ -9,18 +9,94 @@ with subprocess streams (like cargo test output) and the shared console used
 elsewhere in the application.
 """
 
-import time
-import threading
 import atexit
 import io
+import threading
+import time
+
 from rich.console import Console
 from rich.layout import Layout
-from rich.text import Text
 from rich.panel import Panel
-from rich.progress import Progress, TimeElapsedColumn, Task, SpinnerColumn, BarColumn, TextColumn
-
+from rich.progress import BarColumn, Progress, SpinnerColumn, Task, TextColumn, TimeElapsedColumn
+from rich.text import Text
 
 from .tab_manager import TabManager, get_status_file_path
+from .vm_monitor import VMMonitor, VMStatus
+
+# Shared constants for test commands
+HEALTH_PORT = 8443
+
+# Status icons for VM state display (Rich markup)
+VM_STATUS_ICONS = {
+    VMStatus.BOOTSTRAPPING: "[yellow]◐[/yellow]",
+    VMStatus.LEARNER: "[yellow]◑[/yellow]",
+    VMStatus.CANDIDATE: "[cyan]◎[/cyan]",
+    VMStatus.FOLLOWER: "[green]●[/green]",
+    VMStatus.LEADER: "[green bold]★[/green bold]",
+    VMStatus.SSH_ONLINE: "[green]●[/green]",
+    VMStatus.INVALID: "[red]✗[/red]",
+    VMStatus.OFFLINE: "[yellow]⚠[/yellow]",
+    VMStatus.STOPPED: "[dim]○[/dim]",
+}
+
+# Node state display strings (Rich markup)
+NODE_STATE_DISPLAY = {
+    "BOOTSTRAPPING": "[yellow]Bootstrap[/yellow]",
+    "LEARNER": "[yellow]Learner  [/yellow]",
+    "CANDIDATE": "[cyan]Candidate[/cyan]",
+    "FOLLOWER": "[green]Follower [/green]",
+    "LEADER": "[green bold]Leader   [/green bold]",
+    "INVALID": "[red]Invalid  [/red]",
+}
+
+
+class ClusterVMMetrics:
+    """Metrics tracking for cluster tests with VMMonitor.
+
+    Displays VM status in a two-column layout: Registry (first 5) and Gossip (last 5).
+    Used by both bootstrap and integration tests.
+    """
+
+    def __init__(self, monitor: VMMonitor):
+        self.monitor = monitor
+        self.phase = "Initializing..."
+
+    def _format_vm_line(self, vm) -> str:
+        """Format a single VM status line."""
+        icon = VM_STATUS_ICONS.get(vm.status, "[dim]?[/dim]")
+        octet = vm.ip.split(".")[-1]
+        if vm.node_state is None or vm.term is None or vm.verified_peers is None:
+            return f"{icon} [dim].{octet:<3} {'---':<9} T-- -P[/dim]"
+        else:
+            node_state = NODE_STATE_DISPLAY.get(vm.node_state, f"[white]{vm.node_state:<9}[/white]")
+            term_str = f"[yellow]T{vm.term:<2}[/yellow]"
+            peers_str = f"[magenta]{vm.verified_peers}P[/magenta]"
+            return f"{icon} .{octet:<3} {node_state} {term_str} {peers_str}"
+
+    def to_metrics_list(self):
+        """Convert VM states to two-column format: Registry (first 5) and Gossip (last 5)."""
+        # Split into registry (first 5) and gossip (last 5)
+        registry_vms = self.monitor.vms[:5]
+        gossip_vms = self.monitor.vms[5:10] if len(self.monitor.vms) > 5 else []
+
+        lines = []
+        for i in range(5):
+            left = ""
+            right = ""
+
+            if i < len(registry_vms):
+                left = self._format_vm_line(registry_vms[i])
+            else:
+                left = " " * 28
+
+            if i < len(gossip_vms):
+                right = self._format_vm_line(gossip_vms[i])
+            else:
+                right = ""
+
+            lines.append(f"{left} [dim]│[/dim] {right}")
+
+        return lines
 
 
 class ScrollingProgress(Progress):

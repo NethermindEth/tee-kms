@@ -307,11 +307,11 @@ class TabManager:
                         ["zellij", "action", "go-to-tab", str(current_tab_index)],
                         capture_output=True,
                     )
-                    print(f"✅ Tab {tab_index} ({tab['name']}) spawned in background")
+                    print(f"Tab {tab_index} ({tab['name']}) spawned in background")
                 else:
                     # Update active index since we're now on the new tab
                     self.active_idx = tab_index - 1
-                    print(f"✅ Tab {tab_index} ({tab['name']}) spawned")
+                    print(f"Tab {tab_index} ({tab['name']}) spawned")
 
                 return True
             else:

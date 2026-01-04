@@ -1,14 +1,16 @@
+"""VM utilities: QEMU command building, VM launching, and image management."""
+
 import json
-import time
-import subprocess
 import logging
-from typing import Optional
+import subprocess
 from dataclasses import dataclass
+from typing import Optional
+
 from rich.progress import Progress
-from . import remote_execute, _build_rsync_ssh_opts, SSHResult
+
+from . import _build_rsync_ssh_opts, remote_execute
 
 logger = logging.getLogger("guardian.vm")
-
 
 BRIDGE_NAME = "br0"
 DEV_VM_IP = "192.168.122.10"
@@ -34,16 +36,9 @@ def parse_vm_target(target: str | int) -> VMTarget:
 
     Returns:
         VMTarget with ip, mac, cid, name, and octet
-
-    Examples:
-        >>> parse_vm_target("20")
-        VMTarget(ip='192.168.122.20', mac='52:54:00:12:34:14', cid=20, name='guardian-test-vm-20', octet=20)
-        >>> parse_vm_target("192.168.122.21")
-        VMTarget(ip='192.168.122.21', mac='52:54:00:12:34:15', cid=21, name='guardian-test-vm-21', octet=21)
     """
     target_str = str(target)
 
-    # Extract last octet
     if "." in target_str:
         octet = int(target_str.split(".")[-1])
         full_ip = target_str
@@ -51,7 +46,6 @@ def parse_vm_target(target: str | int) -> VMTarget:
         octet = int(target_str)
         full_ip = f"192.168.122.{octet}"
 
-    # Derive MAC and CID from octet
     mac = f"52:54:00:12:34:{octet:02x}"
     cid = octet
     name = f"guardian-test-vm-{octet}"
@@ -70,19 +64,7 @@ def build_qemu_command(
     memory: str = "8G",
     cpus: int = 4,
 ) -> str:
-    """Build QEMU command for bridge-networked VM.
-
-    Args:
-        name: VM name
-        ip: IP address (unused in command, for reference)
-        mac: MAC address
-        cid: vsock CID
-        disk: Path to disk image
-        bios: Path to BIOS file
-        tdx: Enable TDX support (default: True)
-        memory: Memory allocation (default: "8G")
-        cpus: Number of CPUs (default: 4)
-    """
+    """Build QEMU command for bridge-networked VM."""
     if tdx:
         machine = "q35,accel=kvm,kernel-irqchip=split,confidential-guest-support=tdx,hpet=off"
         tdx_obj = '-object \'{"qom-type":"tdx-guest","id":"tdx","quote-generation-socket":{"type":"vsock","cid":"2","port":"4050"}}\''
@@ -140,17 +122,16 @@ def setup_trust_authority_config(config):
     }
 
     if region not in region_urls:
-        logger.info(f"Invalid region: {region}")
+        logger.warning(f"Invalid Trust Authority region: {region}")
         return
 
-    logger.info(f"Setting up Trust Authority ({region})...")
+    logger.info(f"Configuring Trust Authority ({region})...")
 
     config_data = {**region_urls[region], "trustauthority_api_key": api_key}
     config_json = json.dumps(config_data, indent=2)
     target = DEV_VM_IP
 
     try:
-        # Setup config file with proper permissions in a single command chain
         setup_cmd = f"""
         mkdir -p /etc/trustauthority && \\
         cat > /etc/trustauthority/config.json << 'EOF'
@@ -162,7 +143,7 @@ EOF
         remote_execute(config, setup_cmd, streaming=False, target=target, timeout=10)
         logger.info("Trust Authority configured")
     except Exception as e:
-        logger.info(f"Trust Authority setup failed: {e}")
+        logger.warning(f"Trust Authority setup failed: {e}")
 
 
 def build_vm_image(
@@ -175,26 +156,21 @@ def build_vm_image(
     progress: Optional[Progress] = None,
     silent: bool = False,
 ):
-    """
-    Build a VM image with configurable source sync and build command.
+    """Build a VM image with configurable source sync and build command.
 
     Args:
         config: Guardian config
-        local_path: Local directory to sync (default: auto-detect git root)
+        local_path: Local directory to sync
         remote_path: Remote destination path
         build_cmd: Build command to execute in remote_path
         rsync_excludes: List of patterns to exclude from rsync
-        progress: Optional Rich Progress object for detailed progress tracking
-        silent: If True, suppress progress messages
-
-    Raises:
-        Exception: If sync or build fails
+        rsync_includes: List of patterns to include in rsync
+        progress: Optional Rich Progress object for progress tracking
+        silent: If True, suppress log messages
     """
-
     if rsync_excludes is None:
         rsync_excludes = ["logs/", "*.qcow2", "result", "*-result"]
 
-    # Progress tracking
     sync_task = None
     build_task = None
 
@@ -202,7 +178,7 @@ def build_vm_image(
         sync_task = progress.add_task("Syncing files to remote", total=100)
 
     if not silent:
-        logger.info(f"Syncing {local_path} to {remote_path}...")
+        logger.info(f"Syncing {local_path} -> {remote_path}")
 
     include_args = " ".join([f"--include='{pattern}'" for pattern in rsync_includes]) if rsync_includes else ""
     exclude_args = " ".join([f"--exclude='{pattern}'" for pattern in rsync_excludes])
@@ -223,16 +199,12 @@ def build_vm_image(
     if progress and sync_task is not None:
         progress.update(sync_task, completed=100)
 
-    if not silent:
-        logger.info("✅ Sync complete\n")
-
-    # Build phase
     if progress:
         build_task = progress.add_task("Building VM image", total=100)
         progress.update(build_task, completed=10)
 
     if not silent:
-        logger.info("Building VM image (this may take several minutes)...")
+        logger.info("Building VM image...")
 
     remote_execute(config, f"cd {remote_path} && {build_cmd}", streaming=True, raise_on_nonzero=True)
 
@@ -240,7 +212,7 @@ def build_vm_image(
         progress.update(build_task, completed=100)
 
     if not silent:
-        logger.info("\n✅ VM image built successfully\n")
+        logger.info("VM image built")
 
 
 def launch_vm(
@@ -255,7 +227,7 @@ def launch_vm(
     memory: str = "8G",
     cpus: int = 4,
 ):
-    """Launch a VM with a given name, MAC address, CID, BIOS path, and disk image path.
+    """Launch a VM with the given parameters.
 
     Args:
         config: Guardian config
@@ -268,16 +240,13 @@ def launch_vm(
         memory: Memory allocation (default: "8G")
         cpus: Number of CPUs (default: 4)
     """
-
-    # Check for duplicate MAC address
     check = remote_execute(config, f"pgrep -f 'mac={mac}'", streaming=False, raise_on_nonzero=False)
     if check.returncode == 0:
-        raise ValueError(f"MAC address {mac} is already in use by another VM")
+        raise ValueError(f"MAC address {mac} already in use")
 
-    # Copy boot image & change to read/write
     writable_boot_path = f"/tmp/guardian-{name}.img"
     remote_execute(config, f"rm -f {writable_boot_path}", streaming=False)
-    logger.info(f"Copying boot image {name} to writable location...")
+    logger.info(f"Copying boot image for {name}...")
 
     remote_execute(
         config,
