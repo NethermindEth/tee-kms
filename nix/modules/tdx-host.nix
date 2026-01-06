@@ -1,11 +1,25 @@
-# Consolidated TDX/SGX Host-OS Attestation Module
-# Includes: Quote Generation Service (QGS) + Multi-Package Registration (MPA) + PCCS
+# Intel TDX Host Module
+#
+# Configures a NixOS host for Intel TDX (Trust Domain Extensions) confidential computing.
+# Includes:
+#   - Quote Generation Service (QGS) for attestation
+#   - Multi-Package Registration Agent (MPA)
+#   - Provisioning Certificate Caching Service (PCCS)
+#   - SGX device permissions and udev rules
+#
+# Usage:
+#   services.tdx-host = {
+#     enable = true;
+#     attestation.vsockPort = 4050;
+#     pccs.apiKeyFile = config.sops.secrets."intel-pcs-api-key".path;
+#   };
+
 { config, lib, pkgs, ... }:
 
 with lib;
 
 let
-  cfg = config.services.tdx-host-attestation;
+  cfg = config.services.tdx-host;
   
   mpaConfigFile = pkgs.writeText "mpa_registration.conf" ''
     ${optionalString (cfg.mpaSubscriptionKey != null) "subscription key = ${cfg.mpaSubscriptionKey}"}
@@ -58,8 +72,8 @@ let
   };
 
 in {
-  options.services.tdx-host-attestation = {
-    enable = mkEnableOption "Intel TDX/SGX attestation services (QGS + MPA + PCCS)";
+  options.services.tdx-host = {
+    enable = mkEnableOption "Intel TDX confidential computing host";
     
     # === QGS (Quote Generation Service) Options ===
     
