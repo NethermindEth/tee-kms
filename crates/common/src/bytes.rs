@@ -3,298 +3,115 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 
-/// 48-byte array (used for TDX measurements like RTMR, mr_td, mr_seam).
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Bytes48(pub [u8; 48]);
+macro_rules! define_fixed_bytes {
+    ($name:ident, $size:expr, $doc:expr) => {
+        #[doc = $doc]
+        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+        pub struct $name(pub [u8; $size]);
 
-impl Bytes48 {
-    /// Create from a byte slice. Panics if slice length != 48.
-    #[must_use]
-    pub fn from_slice(slice: &[u8]) -> Self {
-        let mut arr = [0u8; 48];
-        arr.copy_from_slice(slice);
-        Self(arr)
-    }
+        impl $name {
+            /// Create from a byte slice. Panics if slice length != $size.
+            #[must_use]
+            pub fn from_slice(slice: &[u8]) -> Self {
+                let mut arr = [0u8; $size];
+                arr.copy_from_slice(slice);
+                Self(arr)
+            }
 
-    /// Returns the inner byte array.
-    #[must_use]
-    pub const fn as_bytes(&self) -> &[u8; 48] {
-        &self.0
-    }
+            /// Returns the inner byte array.
+            #[must_use]
+            pub const fn as_bytes(&self) -> &[u8; $size] {
+                &self.0
+            }
 
-    /// Returns hex-encoded string.
-    #[must_use]
-    pub fn to_hex(&self) -> String {
-        hex::encode(self.0)
-    }
+            /// Returns hex-encoded string.
+            #[must_use]
+            pub fn to_hex(&self) -> String {
+                hex::encode(self.0)
+            }
 
-    #[must_use]
-    pub fn from_hex(s: &str) -> Result<Self, hex::FromHexError> {
-        let bytes = hex::decode(s)?;
-        if bytes.len() != 48 {
-            return Err(hex::FromHexError::InvalidStringLength);
+            /// Parse from a hex string. Returns error if invalid hex or wrong length.
+            #[must_use]
+            pub fn from_hex(s: &str) -> Result<Self, hex::FromHexError> {
+                let bytes = hex::decode(s)?;
+                if bytes.len() != $size {
+                    return Err(hex::FromHexError::InvalidStringLength);
+                }
+                Ok(Self::from_slice(&bytes))
+            }
         }
-        Ok(Self::from_slice(&bytes))
-    }
-}
 
-impl Default for Bytes48 {
-    fn default() -> Self {
-        Self([0u8; 48])
-    }
-}
-
-impl From<[u8; 48]> for Bytes48 {
-    fn from(arr: [u8; 48]) -> Self {
-        Self(arr)
-    }
-}
-
-impl From<Bytes48> for [u8; 48] {
-    fn from(b: Bytes48) -> Self {
-        b.0
-    }
-}
-
-impl AsRef<[u8]> for Bytes48 {
-    fn as_ref(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-impl fmt::Debug for Bytes48 {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "0x{}", self.to_hex())
-    }
-}
-
-impl fmt::Display for Bytes48 {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "0x{}", self.to_hex())
-    }
-}
-
-impl Serialize for Bytes48 {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(&self.to_hex())
-    }
-}
-
-impl<'de> Deserialize<'de> for Bytes48 {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let s = String::deserialize(deserializer)?;
-        let s = s.strip_prefix("0x").unwrap_or(&s);
-        let bytes = hex::decode(s).map_err(serde::de::Error::custom)?;
-        if bytes.len() != 48 {
-            return Err(serde::de::Error::custom(format!(
-                "expected 48 bytes, got {}",
-                bytes.len()
-            )));
+        impl From<[u8; $size]> for $name {
+            fn from(arr: [u8; $size]) -> Self {
+                Self(arr)
+            }
         }
-        Ok(Self::from_slice(&bytes))
-    }
-}
 
-/// 32-byte array (used for SHA256 hashes like measurement_id, platform_id).
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Bytes32(pub [u8; 32]);
-
-impl Bytes32 {
-    /// Create from a byte slice. Panics if slice length != 32.
-    #[must_use]
-    pub fn from_slice(slice: &[u8]) -> Self {
-        let mut arr = [0u8; 32];
-        arr.copy_from_slice(slice);
-        Self(arr)
-    }
-
-    /// Returns the inner byte array.
-    #[must_use]
-    pub const fn as_bytes(&self) -> &[u8; 32] {
-        &self.0
-    }
-
-    /// Returns hex-encoded string.
-    #[must_use]
-    pub fn to_hex(&self) -> String {
-        hex::encode(self.0)
-    }
-
-    #[must_use]
-    pub fn from_hex(s: &str) -> Result<Self, hex::FromHexError> {
-        let bytes = hex::decode(s)?;
-        if bytes.len() != 32 {
-            return Err(hex::FromHexError::InvalidStringLength);
+        impl From<$name> for [u8; $size] {
+            fn from(b: $name) -> Self {
+                b.0
+            }
         }
-        Ok(Self::from_slice(&bytes))
-    }
-}
 
-impl Default for Bytes32 {
-    fn default() -> Self {
-        Self([0u8; 32])
-    }
-}
-
-impl From<[u8; 32]> for Bytes32 {
-    fn from(arr: [u8; 32]) -> Self {
-        Self(arr)
-    }
-}
-
-impl From<Bytes32> for [u8; 32] {
-    fn from(b: Bytes32) -> Self {
-        b.0
-    }
-}
-
-impl AsRef<[u8]> for Bytes32 {
-    fn as_ref(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-impl fmt::Debug for Bytes32 {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "0x{}", self.to_hex())
-    }
-}
-
-impl fmt::Display for Bytes32 {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "0x{}", self.to_hex())
-    }
-}
-
-impl Serialize for Bytes32 {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(&self.to_hex())
-    }
-}
-
-impl<'de> Deserialize<'de> for Bytes32 {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let s = String::deserialize(deserializer)?;
-        let s = s.strip_prefix("0x").unwrap_or(&s);
-        let bytes = hex::decode(s).map_err(serde::de::Error::custom)?;
-        if bytes.len() != 32 {
-            return Err(serde::de::Error::custom(format!(
-                "expected 32 bytes, got {}",
-                bytes.len()
-            )));
+        impl AsRef<[u8]> for $name {
+            fn as_ref(&self) -> &[u8] {
+                &self.0
+            }
         }
-        Ok(Self::from_slice(&bytes))
-    }
-}
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Bytes64(pub [u8; 64]);
-
-impl Bytes64 {
-    /// Create from a byte slice. Panics if slice length != 64.
-    #[must_use]
-    pub fn from_slice(slice: &[u8]) -> Self {
-        let mut arr = [0u8; 64];
-        arr.copy_from_slice(slice);
-        Self(arr)
-    }
-
-    /// Returns the inner byte array.
-    #[must_use]
-    pub const fn as_bytes(&self) -> &[u8; 64] {
-        &self.0
-    }
-
-    /// Returns hex-encoded string.
-    #[must_use]
-    pub fn to_hex(&self) -> String {
-        hex::encode(self.0)
-    }
-
-    #[must_use]
-    pub fn from_hex(s: &str) -> Result<Self, hex::FromHexError> {
-        let bytes = hex::decode(s)?;
-        if bytes.len() != 64 {
-            return Err(hex::FromHexError::InvalidStringLength);
+        impl fmt::Debug for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "0x{}", self.to_hex())
+            }
         }
-        Ok(Self::from_slice(&bytes))
-    }
-}
 
-impl Default for Bytes64 {
-    fn default() -> Self {
-        Self([0u8; 64])
-    }
-}
-
-impl From<[u8; 64]> for Bytes64 {
-    fn from(arr: [u8; 64]) -> Self {
-        Self(arr)
-    }
-}
-
-impl From<Bytes64> for [u8; 64] {
-    fn from(b: Bytes64) -> Self {
-        b.0
-    }
-}
-
-impl AsRef<[u8]> for Bytes64 {
-    fn as_ref(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-impl fmt::Debug for Bytes64 {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "0x{}", self.to_hex())
-    }
-}
-
-impl fmt::Display for Bytes64 {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "0x{}", self.to_hex())
-    }
-}
-
-impl Serialize for Bytes64 {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        serializer.serialize_str(&self.to_hex())
-    }
-}
-
-impl<'de> Deserialize<'de> for Bytes64 {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let s = String::deserialize(deserializer)?;
-        let s = s.strip_prefix("0x").unwrap_or(&s);
-        let bytes = hex::decode(s).map_err(serde::de::Error::custom)?;
-        if bytes.len() != 64 {
-            return Err(serde::de::Error::custom(format!(
-                "expected 64 bytes, got {}",
-                bytes.len()
-            )));
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "0x{}", self.to_hex())
+            }
         }
-        Ok(Self::from_slice(&bytes))
-    }
+
+        impl Serialize for $name {
+            fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: Serializer,
+            {
+                serializer.serialize_str(&self.to_hex())
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                let s = String::deserialize(deserializer)?;
+                let s = s.strip_prefix("0x").unwrap_or(&s);
+                let bytes = hex::decode(s).map_err(serde::de::Error::custom)?;
+                if bytes.len() != $size {
+                    return Err(serde::de::Error::custom(format!(
+                        "expected {} bytes, got {}",
+                        $size,
+                        bytes.len()
+                    )));
+                }
+                Ok(Self::from_slice(&bytes))
+            }
+        }
+    };
 }
+
+define_fixed_bytes!(
+    Bytes48,
+    48,
+    "48-byte array (used for TDX measurements like RTMR, mr_td, mr_seam)."
+);
+define_fixed_bytes!(
+    Bytes32,
+    32,
+    "32-byte array (used for SHA256 hashes like measurement_id, platform_id)."
+);
+define_fixed_bytes!(Bytes64, 64, "64-byte array (used for SHA512 hashes like mr_enclave).");
 
 #[cfg(test)]
 mod tests {

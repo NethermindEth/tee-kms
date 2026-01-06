@@ -26,9 +26,10 @@ Node is starting up and establishing trust before joining the RAFT cluster.
 - Initialize logging and metrics systems
 - Check TDX platform availability
 - Discover network identity (IP address, node ID)
-- Generate TDX attestation with RTMR measurements
-- Verify attestation signature (DCAP)
-- Query measurement registry to verify measurements are whitelisted
+- Generate ephemeral node keypair (ECDSA P-256)
+- Generate TDX quote with keypair hash in REPORTDATA (identity binding)
+- Verify quote signature chain (DCAP: AK -> PCK -> Intel Root CA)
+- Query measurement registry to verify RTMRs are whitelisted
 - Discover existing cluster members from registry
 
 **Duration:** Typically 5-10 seconds
@@ -246,14 +247,16 @@ stateDiagram-v2
 
 When a node joins an existing cluster:
 
-1. **BOOTSTRAPPING**: Node starts, generates attestation, verifies own measurements with registry
-2. **Mutual attestation**: `PeerAttestationManager` discovers and attests other nodes
-3. **Trust established**: Both nodes add each other to `TrustedPeerRegistry`
+1. **BOOTSTRAPPING**: Node starts, generates ephemeral keypair, creates TDX quote with keypair hash in REPORTDATA
+2. **Mutual attestation**: `PeerAttestationManager` discovers and attests other nodes (verifies quote signature chain and REPORTDATA binding)
+3. **Trust established**: Both nodes add each other to `TrustedPeerRegistry` with verified public keys
 4. **Router allows RPC**: Once trusted, RAFT messages can flow
 5. **Leader adds peer**: Leader's `PeerAttestationManager` calls `add_peer()`
 6. **LEARNER**: Added to cluster as non-voting member, receives log replication
 7. **FOLLOWER**: Promoted to voting member once caught up
 
 **Key insight**: The RAFT layer doesn't verify attestations. The `Router` blocks all RPC to untrusted peers, so untrusted nodes simply appear as "unreachable" to OpenRaft.
+
+**Identity binding**: TDX measurements (MRTD, RTMRs) are deterministic for identical software. The REPORTDATA field binds an ephemeral keypair to the attestation, providing per-instance uniqueness. Without this binding, two identical TDX VMs would have indistinguishable attestations.
 
 If attestation fails → peer is not added to `TrustedPeerRegistry` → Router blocks all RPC → node cannot join cluster

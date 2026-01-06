@@ -93,11 +93,7 @@ impl MeasurementRegistryClient {
             .build()
             .expect("Failed to create HTTP client");
 
-        Self {
-            base_url,
-            client,
-            max_retries,
-        }
+        Self { base_url, client, max_retries }
     }
 
     /// Query if a measurement hash is in the trusted whitelist.
@@ -117,10 +113,7 @@ impl MeasurementRegistryClient {
         namespace: &str,
         measurement_hash: &str,
     ) -> Result<bool, MeasurementRegistryError> {
-        let url = format!(
-            "{}/measurements/{}/{}",
-            self.base_url, namespace, measurement_hash
-        );
+        let url = format!("{}/measurements/{}/{}", self.base_url, namespace, measurement_hash);
 
         debug!(url = %url, "Querying measurement registry");
 
@@ -133,10 +126,7 @@ impl MeasurementRegistryClient {
         } else {
             let status = response.status().as_u16();
             let body = response.text().await.unwrap_or_default();
-            Err(MeasurementRegistryError::RegistryError {
-                status,
-                message: body,
-            })
+            Err(MeasurementRegistryError::RegistryError { status, message: body })
         }
     }
 
@@ -160,16 +150,10 @@ impl MeasurementRegistryClient {
         if !response.status().is_success() {
             let status = response.status().as_u16();
             let body = response.text().await.unwrap_or_default();
-            return Err(MeasurementRegistryError::RegistryError {
-                status,
-                message: body,
-            });
+            return Err(MeasurementRegistryError::RegistryError { status, message: body });
         }
 
-        response
-            .json()
-            .await
-            .map_err(|e| MeasurementRegistryError::ParseError(e.to_string()))
+        response.json().await.map_err(|e| MeasurementRegistryError::ParseError(e.to_string()))
     }
 
     /// Get bootstrap nodes registered for a namespace.
@@ -204,10 +188,7 @@ impl MeasurementRegistryClient {
         } else {
             let status = response.status().as_u16();
             let body = response.text().await.unwrap_or_default();
-            Err(MeasurementRegistryError::RegistryError {
-                status,
-                message: body,
-            })
+            Err(MeasurementRegistryError::RegistryError { status, message: body })
         }
     }
 

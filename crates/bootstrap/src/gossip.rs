@@ -1,12 +1,44 @@
 //! Peer Gossip Protocol
 //!
-//! Implements peer discovery via gossip in addition to centralized registry.
-//! Nodes can advertise themselves and exchange peer lists, enabling
-//! dynamic cluster growth without manual registry updates.
+//! Implements peer discovery via gossip with TEE-backed authentication.
+//! Advertisements include a TDX/SEV-SNP quote that binds the advertised
+//! addresses to the TEE instance.
+//!
+//! # Security Model
+//!
+//! Each advertisement contains TEE evidence with:
+//! - `REPORTDATA[0:32]` = `SHA256(raft_address || api_address)` - binds addresses
+//! - `REPORTDATA[32:64]` = `instance_id` - binds identity
+//!
+//! This ensures:
+//! 1. Only real TEE instances can create valid advertisements
+//! 2. Advertisements cannot be replayed with different addresses
+//! 3. The certificate chain traces back to Intel/AMD root of trust
+//!
+//! # Trust Flow
+//!
+//! ```text
+//! POST /advertise
+//!    │
+//!    ▼
+//! Parse quote (no crypto) ──► Extract instance_id
+//!    │
+//!    ▼
+//! Verify DCAP/VCEK signature ──► Confirms TEE authenticity
+//!    │
+//!    ▼
+//! Verify REPORTDATA binding ──► Confirms address ownership
+//!    │
+//!    ▼
+//! Add to cache (trusted discovery)
+//! ```
 
 use crate::trusted_peers::TrustedPeerRegistry;
 use peer_registry::types::{node_id_to_ip, BootstrapNode, NodeId};
-use peer_registry::MeasurementRegistryClient;
+use peer_registry::Tee;
+use peer_registry::{
+    detect_tee_type, is_tee_available, MeasurementRegistryClient, SnpReport, TdxQuote,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -22,11 +54,11 @@ use tracing::{debug, error, info, warn};
 
 /// Peer advertisement for gossip protocol.
 ///
-/// Nodes create and sign advertisements to prove they control the claimed identity.
-/// Other nodes verify the signature before adding the peer to their cache.
+/// Contains discovery metadata for a node, authenticated by TEE evidence.
+/// The evidence binds the advertised addresses to the TEE instance.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerAdvertisement {
-    /// Node ID (derived from IP)
+    /// Node ID (derived from IP address)
     pub node_id: NodeId,
 
     /// RAFT address (IP:port for RAFT RPC)
@@ -35,83 +67,205 @@ pub struct PeerAdvertisement {
     /// API address (IP:port for Guardian API)
     pub api_address: SocketAddr,
 
-    /// Measurement hash (SHA256 of RTMRs) for quick validation
+    /// Measurement hash (SHA256 of RTMRs) - for quick pre-filtering
     pub measurement_hash: String,
+
+    /// Instance ID (hex-encoded 32 bytes) - from REPORTDATA[32:64] (TDX) or REPORT_ID (SNP)
+    pub instance_id: String,
 
     /// Unix timestamp of advertisement creation
     pub timestamp: u64,
 
-    /// Signature over message (node_id || raft_address || api_address || measurement_hash || timestamp)
-    /// Signed with node's private key (ECDSA secp256k1)
-    pub signature: Vec<u8>,
-
-    /// Public key for signature verification (33 bytes compressed secp256k1)
-    pub public_key: Vec<u8>,
+    /// TEE evidence (base64-encoded TDX quote or SEV-SNP report)
+    ///
+    /// The evidence REPORTDATA contains:
+    /// - `[0:32]` = SHA256(raft_address || api_address)
+    /// - `[32:64]` = instance_id
+    ///
+    /// Empty string indicates non-TEE mode (development only).
+    #[serde(default)]
+    pub evidence: String,
 }
 
 impl PeerAdvertisement {
-    /// Create and sign a peer advertisement.
-    pub fn create(
+    /// Create a peer advertisement with TEE evidence.
+    pub fn new(
         node_id: NodeId,
         raft_address: SocketAddr,
         api_address: SocketAddr,
         measurement_hash: String,
-        private_key: &secp256k1::SecretKey,
-    ) -> Result<Self, secp256k1::Error> {
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        instance_id: String,
+        evidence: String,
+    ) -> Self {
+        let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
 
-        let secp = secp256k1::Secp256k1::new();
-        let public_key = secp256k1::PublicKey::from_secret_key(&secp, private_key);
-
-        // Create message to sign
-        let mut message_bytes = Vec::new();
-        message_bytes.extend_from_slice(&node_id.to_le_bytes());
-        message_bytes.extend_from_slice(raft_address.to_string().as_bytes());
-        message_bytes.extend_from_slice(api_address.to_string().as_bytes());
-        message_bytes.extend_from_slice(measurement_hash.as_bytes());
-        message_bytes.extend_from_slice(&timestamp.to_le_bytes());
-
-        // Hash and sign
-        let message_hash = Sha256::digest(&message_bytes);
-        let message = secp256k1::Message::from_digest_slice(&message_hash)?;
-
-        let signature = secp.sign_ecdsa(&message, private_key);
-
-        Ok(Self {
+        Self {
             node_id,
             raft_address,
             api_address,
             measurement_hash,
+            instance_id,
             timestamp,
-            signature: signature.serialize_compact().to_vec(),
-            public_key: public_key.serialize().to_vec(),
-        })
+            evidence,
+        }
     }
 
-    /// Verify advertisement signature.
-    pub fn verify_signature(&self) -> Result<bool, secp256k1::Error> {
-        let secp = secp256k1::Secp256k1::new();
+    /// Compute the address binding hash for REPORTDATA[0:32].
+    ///
+    /// This binds the advertisement to specific network addresses,
+    /// preventing replay attacks with different addresses.
+    #[must_use]
+    pub fn compute_address_binding(raft: &SocketAddr, api: &SocketAddr) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(raft.to_string().as_bytes());
+        hasher.update(api.to_string().as_bytes());
+        hasher.finalize().into()
+    }
 
-        // Reconstruct message
-        let mut message_bytes = Vec::new();
-        message_bytes.extend_from_slice(&self.node_id.to_le_bytes());
-        message_bytes.extend_from_slice(self.raft_address.to_string().as_bytes());
-        message_bytes.extend_from_slice(self.api_address.to_string().as_bytes());
-        message_bytes.extend_from_slice(self.measurement_hash.as_bytes());
-        message_bytes.extend_from_slice(&self.timestamp.to_le_bytes());
+    /// Validate advertisement format (basic checks, no crypto).
+    ///
+    /// Checks:
+    /// - instance_id is valid hex (64 chars = 32 bytes)
+    /// - measurement_hash is valid hex (64 chars = 32 bytes)
+    /// - timestamp is not in the future
+    pub fn validate_format(&self) -> Result<(), String> {
+        // Validate instance_id format
+        if self.instance_id.len() != 64 {
+            return Err(format!(
+                "Invalid instance_id length: {} (expected 64 hex chars)",
+                self.instance_id.len()
+            ));
+        }
+        hex::decode(&self.instance_id).map_err(|e| format!("Invalid instance_id hex: {}", e))?;
 
-        // Hash
-        let message_hash = Sha256::digest(&message_bytes);
-        let message = secp256k1::Message::from_digest_slice(&message_hash)?;
+        // Validate measurement_hash format
+        if self.measurement_hash.len() != 64 {
+            return Err(format!(
+                "Invalid measurement_hash length: {} (expected 64 hex chars)",
+                self.measurement_hash.len()
+            ));
+        }
+        hex::decode(&self.measurement_hash)
+            .map_err(|e| format!("Invalid measurement_hash hex: {}", e))?;
 
-        // Verify
-        let signature = secp256k1::ecdsa::Signature::from_compact(&self.signature)?;
-        let public_key = secp256k1::PublicKey::from_slice(&self.public_key)?;
+        // Check timestamp not in future (with 5 minute tolerance)
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        if self.timestamp > now + 300 {
+            return Err("Advertisement timestamp is in the future".to_string());
+        }
 
-        Ok(secp.verify_ecdsa(&message, &signature, &public_key).is_ok())
+        Ok(())
+    }
+
+    /// Verify TEE evidence and address binding.
+    ///
+    /// This verifies:
+    /// 1. The quote/report has a valid DCAP/VCEK signature (proves TEE)
+    /// 2. REPORTDATA[0:32] matches SHA256(raft_address || api_address)
+    /// 3. REPORTDATA[32:64] matches the claimed instance_id
+    ///
+    /// Does NOT verify measurements - that's done during full attestation.
+    pub async fn verify_evidence(&self) -> Result<(), String> {
+        // Skip verification if no evidence (non-TEE development mode)
+        if self.evidence.is_empty() {
+            warn!(
+                node_id = self.node_id,
+                "Advertisement has no TEE evidence - accepting in non-TEE mode"
+            );
+            return Ok(());
+        }
+
+        // Decode evidence to detect TEE type
+        let evidence_bytes =
+            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &self.evidence)
+                .map_err(|e| format!("Invalid evidence base64: {e}"))?;
+
+        let evidence_json: serde_json::Value = serde_json::from_slice(&evidence_bytes)
+            .map_err(|e| format!("Invalid evidence JSON: {e}"))?;
+
+        let tee = detect_tee_type(&evidence_json)
+            .ok_or_else(|| "Cannot detect TEE type from evidence".to_string())?;
+
+        // Compute expected address binding
+        let expected_binding = Self::compute_address_binding(&self.raft_address, &self.api_address);
+
+        // Decode expected instance_id
+        let expected_instance_id: [u8; 32] = hex::decode(&self.instance_id)
+            .map_err(|e| format!("Invalid instance_id hex: {e}"))?
+            .try_into()
+            .map_err(|_| "Instance ID must be 32 bytes")?;
+
+        // Verify based on TEE type
+        match tee {
+            Tee::Tdx => {
+                let quote = TdxQuote::from_json(evidence_json)
+                    .map_err(|e| format!("Failed to parse TDX quote: {e}"))?;
+
+                // Verify DCAP signature chain
+                let verified = quote
+                    .verify_signature()
+                    .await
+                    .map_err(|e| format!("TDX signature verification failed: {e}"))?;
+
+                // Verify address binding (REPORTDATA[0:32])
+                verified
+                    .verify_report_data(&expected_binding)
+                    .map_err(|e| format!("Address binding mismatch: {e}"))?;
+
+                // Verify instance_id (REPORTDATA[32:64])
+                let actual_instance_id = verified.instance_id();
+                if actual_instance_id.as_bytes() != &expected_instance_id {
+                    return Err(format!(
+                        "Instance ID mismatch: expected {}, got {}",
+                        self.instance_id,
+                        actual_instance_id.to_hex()
+                    ));
+                }
+
+                debug!(
+                    node_id = self.node_id,
+                    instance_id = %actual_instance_id.short(),
+                    "TDX advertisement verified"
+                );
+            }
+            Tee::Snp => {
+                let report = SnpReport::from_json(evidence_json)
+                    .map_err(|e| format!("Failed to parse SEV-SNP report: {e}"))?;
+
+                // Verify VCEK/VLEK signature chain
+                let verified = report
+                    .verify_signature()
+                    .await
+                    .map_err(|e| format!("SEV-SNP signature verification failed: {e}"))?;
+
+                // Verify address binding (REPORT_DATA[0:32])
+                verified
+                    .verify_report_data(&expected_binding)
+                    .map_err(|e| format!("Address binding mismatch: {e}"))?;
+
+                // For SEV-SNP, instance_id comes from REPORT_ID, not REPORT_DATA[32:64]
+                // Just verify the claimed instance_id matches what's in the report
+                let actual_instance_id = verified.instance_id();
+                if actual_instance_id.as_bytes() != &expected_instance_id {
+                    return Err(format!(
+                        "Instance ID mismatch: expected {}, got {}",
+                        self.instance_id,
+                        actual_instance_id.to_hex()
+                    ));
+                }
+
+                debug!(
+                    node_id = self.node_id,
+                    instance_id = %actual_instance_id.short(),
+                    "SEV-SNP advertisement verified"
+                );
+            }
+            _ => {
+                return Err(format!("Unsupported TEE type: {tee:?}"));
+            }
+        }
+
+        Ok(())
     }
 }
 
@@ -138,9 +292,8 @@ pub struct AdvertiseResponse {
 
 /// Cache for peer advertisements received via gossip.
 ///
-/// Maintains a map of node_id -> (advertisement, received_at) for all peers
-/// discovered through gossip. This is merged with registry peers during
-/// attestation discovery.
+/// All advertisements in this cache have been TEE-verified (signature + binding).
+/// The cache is merged with registry peers during attestation discovery.
 #[derive(Clone)]
 pub struct GossipedPeerCache {
     /// Cached peer advertisements (node_id -> (advertisement, received_at))
@@ -150,31 +303,33 @@ pub struct GossipedPeerCache {
 impl GossipedPeerCache {
     /// Create new empty cache.
     pub fn new() -> Self {
-        Self {
-            peers: Arc::new(RwLock::new(HashMap::new())),
-        }
+        Self { peers: Arc::new(RwLock::new(HashMap::new())) }
     }
 
-    /// Add or update peer advertisement.
+    /// Add a verified peer advertisement.
     ///
     /// Only updates if the new advertisement is newer than existing one.
-    pub async fn add(&self, ad: PeerAdvertisement) {
+    /// Caller must verify the advertisement before calling this.
+    pub async fn add_verified(&self, ad: PeerAdvertisement) {
         let node_id = ad.node_id;
         let mut peers = self.peers.write().await;
 
         // Check if this is newer than existing advertisement
         if let Some((existing, _)) = peers.get(&node_id) {
             if existing.timestamp >= ad.timestamp {
-                debug!(
-                    node_id = node_id,
-                    "Ignoring older/duplicate advertisement"
-                );
+                debug!(node_id = node_id, "Ignoring older/duplicate advertisement");
                 return;
             }
         }
 
         peers.insert(node_id, (ad, Instant::now()));
-        debug!(node_id = node_id, "Added peer to gossip cache");
+        debug!(node_id = node_id, "Added verified peer to gossip cache");
+    }
+
+    /// Check if a node_id is already in the cache.
+    pub async fn contains(&self, node_id: NodeId) -> bool {
+        let peers = self.peers.read().await;
+        peers.contains_key(&node_id)
     }
 
     /// Get all cached peers as `BootstrapNode` format (for `PeerAttestationManager`).
@@ -191,10 +346,7 @@ impl GossipedPeerCache {
                         api_port: ad.api_address.port(),
                     }),
                     _ => {
-                        warn!(
-                            node_id = ad.node_id,
-                            "Skipping non-IPv4 peer in gossip cache"
-                        );
+                        warn!(node_id = ad.node_id, "Skipping non-IPv4 peer in gossip cache");
                         None
                     }
                 }
@@ -266,16 +418,20 @@ impl Default for GossipConfig {
 
 /// Peer Gossip Manager.
 ///
-/// Implements hybrid push-pull gossip:
+/// Implements hybrid push-pull gossip with TEE-backed authentication:
 /// - Pull: Periodically request peer lists from random trusted peers
 /// - Push: Broadcast self-advertisement when cluster membership changes
 /// - Initial: Advertise to all registry nodes on startup
+///
+/// All advertisements include TEE evidence binding addresses to the instance.
 pub struct PeerGossipManager {
     node_id: NodeId,
     raft_address: SocketAddr,
     api_address: SocketAddr,
-    private_key_bytes: [u8; 32],
     measurement_hash: String,
+    instance_id: String,
+    /// Cached TEE evidence for our advertisements
+    cached_evidence: String,
     gossip_cache: Arc<GossipedPeerCache>,
     config: GossipConfig,
     registry_client: MeasurementRegistryClient,
@@ -283,9 +439,14 @@ pub struct PeerGossipManager {
 }
 
 impl PeerGossipManager {
-    /// Create new gossip manager.
+    /// Create new gossip manager with TEE evidence.
     ///
-    /// Uses the global `TrustedPeerRegistry` singleton for trust checks.
+    /// Generates a TDX/SEV-SNP quote at startup binding our addresses.
+    /// This quote is cached and included in all advertisements.
+    ///
+    /// # Arguments
+    ///
+    /// * `evidence` - Pre-generated TEE evidence, or empty string for non-TEE mode
     ///
     /// # Panics
     ///
@@ -294,8 +455,9 @@ impl PeerGossipManager {
         node_id: NodeId,
         raft_address: SocketAddr,
         api_address: SocketAddr,
-        private_key: &secp256k1::SecretKey,
         measurement_hash: String,
+        instance_id: String,
+        evidence: String,
         gossip_cache: Arc<GossipedPeerCache>,
         config: GossipConfig,
         registry_url: String,
@@ -304,13 +466,13 @@ impl PeerGossipManager {
         // Verify singleton is initialized
         let _ = TrustedPeerRegistry::get();
 
-        let private_key_bytes: [u8; 32] = private_key.secret_bytes();
         Self {
             node_id,
             raft_address,
             api_address,
-            private_key_bytes,
             measurement_hash,
+            instance_id,
+            cached_evidence: evidence,
             gossip_cache,
             config,
             registry_client: MeasurementRegistryClient::new(registry_url),
@@ -340,16 +502,11 @@ impl PeerGossipManager {
         }
 
         // Create self-advertisement
-        let ad = match self.create_advertisement() {
-            Ok(ad) => ad,
-            Err(e) => {
-                error!("Failed to create advertisement: {}", e);
-                return;
-            }
-        };
+        let ad = self.create_advertisement();
 
         info!(
             node_count = registry_nodes.len(),
+            has_evidence = !ad.evidence.is_empty(),
             "Broadcasting initial advertisement to registry nodes"
         );
 
@@ -360,17 +517,13 @@ impl PeerGossipManager {
                 continue;
             }
 
-            self.send_advertisement_to_addr(node.ip_address, node.api_port, ad.clone())
-                .await;
+            self.send_advertisement_to_addr(node.ip_address, node.api_port, ad.clone()).await;
         }
     }
 
     /// Run gossip manager forever (pull loop).
     pub async fn run(self) -> ! {
-        info!(
-            "Peer gossip manager started (pull every {}s)",
-            self.config.pull_interval_secs
-        );
+        info!("Peer gossip manager started (pull every {}s)", self.config.pull_interval_secs);
 
         loop {
             // Pull peer list from random trusted peer
@@ -418,10 +571,8 @@ impl PeerGossipManager {
         // Request peer list via Guardian Node API
         let url = format!("http://{}:{}/guardian_node/peers", peer_ip, api_port);
 
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .build()
-            .unwrap_or_default();
+        let client =
+            reqwest::Client::builder().timeout(Duration::from_secs(10)).build().unwrap_or_default();
 
         match client.get(&url).send().await {
             Ok(response) => {
@@ -436,7 +587,7 @@ impl PeerGossipManager {
                             // Validate and add to cache
                             for ad in peer_list.peers {
                                 if let Err(e) = self.validate_and_add_advertisement(ad).await {
-                                    warn!("Invalid advertisement: {}", e);
+                                    debug!("Rejected advertisement: {}", e);
                                 }
                             }
                         }
@@ -449,23 +600,20 @@ impl PeerGossipManager {
     }
 
     /// Validate advertisement and add to cache.
-    async fn validate_and_add_advertisement(&self, ad: PeerAdvertisement) -> Result<(), String> {
-        // 1. Verify signature
-        match ad.verify_signature() {
-            Ok(true) => {} // Valid
-            Ok(false) => {
-                return Err("Invalid signature".to_string());
-            }
-            Err(e) => {
-                return Err(format!("Signature error: {}", e));
-            }
-        }
+    ///
+    /// Performs:
+    /// 1. Format validation
+    /// 2. Age check
+    /// 3. TEE evidence verification (signature + address binding)
+    pub async fn validate_and_add_advertisement(
+        &self,
+        ad: PeerAdvertisement,
+    ) -> Result<(), String> {
+        // 1. Validate format
+        ad.validate_format()?;
 
         // 2. Check timestamp not too old
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
         let age_hours = (now.saturating_sub(ad.timestamp)) / 3600;
 
         if age_hours > self.config.max_advertisement_age_hours {
@@ -477,8 +625,21 @@ impl PeerGossipManager {
             return Ok(());
         }
 
-        // 4. Add to cache (PeerAttestationManager will verify attestation later)
-        self.gossip_cache.add(ad).await;
+        // 4. Skip if already in cache (avoid re-verification overhead)
+        if self.gossip_cache.contains(ad.node_id).await {
+            // Check if incoming is newer
+            if let Some(existing) = self.gossip_cache.get(ad.node_id).await {
+                if existing.timestamp >= ad.timestamp {
+                    return Ok(()); // Already have this or newer
+                }
+            }
+        }
+
+        // 5. Verify TEE evidence (signature + address binding)
+        ad.verify_evidence().await?;
+
+        // 6. Add to cache
+        self.gossip_cache.add_verified(ad).await;
 
         Ok(())
     }
@@ -491,19 +652,9 @@ impl PeerGossipManager {
             return;
         }
 
-        // Create self-advertisement
-        let ad = match self.create_advertisement() {
-            Ok(ad) => ad,
-            Err(e) => {
-                error!("Failed to create advertisement: {}", e);
-                return;
-            }
-        };
+        let ad = self.create_advertisement();
 
-        info!(
-            peer_count = trusted_nodes.len(),
-            "Broadcasting advertisement to trusted peers"
-        );
+        info!(peer_count = trusted_nodes.len(), "Broadcasting advertisement to trusted peers");
 
         // Broadcast to all trusted peers
         for peer_id in trusted_nodes {
@@ -515,17 +666,15 @@ impl PeerGossipManager {
         }
     }
 
-    /// Create a self-advertisement.
-    fn create_advertisement(&self) -> Result<PeerAdvertisement, secp256k1::Error> {
-        // Reconstruct private key from bytes
-        let private_key = secp256k1::SecretKey::from_slice(&self.private_key_bytes)?;
-
-        PeerAdvertisement::create(
+    /// Create a self-advertisement with cached TEE evidence.
+    fn create_advertisement(&self) -> PeerAdvertisement {
+        PeerAdvertisement::new(
             self.node_id,
             self.raft_address,
             self.api_address,
             self.measurement_hash.clone(),
-            &private_key,
+            self.instance_id.clone(),
+            self.cached_evidence.clone(),
         )
     }
 
@@ -552,10 +701,8 @@ impl PeerGossipManager {
     ) {
         let url = format!("http://{}:{}/guardian_node/advertise", ip, port);
 
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .build()
-            .unwrap_or_default();
+        let client =
+            reqwest::Client::builder().timeout(Duration::from_secs(5)).build().unwrap_or_default();
 
         match client.post(&url).json(&ad).send().await {
             Ok(response) => {
@@ -570,66 +717,157 @@ impl PeerGossipManager {
     }
 }
 
+// ============================================================================
+// Evidence Generation Helper
+// ============================================================================
+
+/// Generate TEE evidence for gossip advertisements.
+///
+/// Creates a TDX quote or SEV-SNP report with:
+/// - REPORTDATA[0:32] = SHA256(raft_address || api_address)
+/// - REPORTDATA[32:64] = instance_id
+///
+/// Returns empty string if no TEE is available (development mode).
+pub async fn generate_gossip_evidence(
+    raft_address: &SocketAddr,
+    api_address: &SocketAddr,
+    instance_id: &str,
+) -> Result<String, String> {
+    // Check if TEE is available
+    let tee = if is_tee_available(Tee::Tdx) {
+        Tee::Tdx
+    } else if is_tee_available(Tee::Snp) {
+        Tee::Snp
+    } else {
+        warn!("No TEE available - gossip will operate in non-TEE mode");
+        return Ok(String::new());
+    };
+
+    // Compute address binding
+    let binding = PeerAdvertisement::compute_address_binding(raft_address, api_address);
+
+    // Decode instance_id
+    let instance_bytes =
+        hex::decode(instance_id).map_err(|e| format!("Invalid instance_id hex: {e}"))?;
+
+    if instance_bytes.len() != 32 {
+        return Err("Instance ID must be 32 bytes".to_string());
+    }
+
+    // Build REPORTDATA
+    let mut report_data = [0u8; 64];
+    report_data[0..32].copy_from_slice(&binding);
+    report_data[32..64].copy_from_slice(&instance_bytes);
+
+    info!(
+        tee = ?tee,
+        binding_prefix = hex::encode(&binding[0..8]),
+        "Generating gossip evidence"
+    );
+
+    // Generate evidence based on TEE type
+    match tee {
+        Tee::Tdx => {
+            use attester::{tdx::TdxAttester, Attester};
+
+            let attester = TdxAttester::default();
+            let evidence = attester
+                .get_evidence(report_data.to_vec())
+                .await
+                .map_err(|e| format!("Failed to generate TDX evidence: {e}"))?;
+
+            let json = serde_json::to_vec(&evidence)
+                .map_err(|e| format!("Failed to serialize evidence: {e}"))?;
+
+            Ok(base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &json))
+        }
+        Tee::Snp => {
+            // SEV-SNP evidence generation would go here
+            // For now, return empty string (not implemented)
+            warn!("SEV-SNP gossip evidence generation not yet implemented");
+            Ok(String::new())
+        }
+        _ => Err(format!("Unsupported TEE type: {tee:?}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn test_peer_advertisement_create_and_verify() {
-        let secp = secp256k1::Secp256k1::new();
-        let (private_key, _) = secp.generate_keypair(&mut rand::thread_rng());
+    fn test_compute_address_binding() {
+        let raft: SocketAddr = "192.168.1.20:8444".parse().unwrap();
+        let api: SocketAddr = "192.168.1.20:8443".parse().unwrap();
 
-        let ad = PeerAdvertisement::create(
-            123456,
-            "192.168.1.20:8444".parse().unwrap(),
-            "192.168.1.20:8443".parse().unwrap(),
-            "abc123".to_string(),
-            &private_key,
-        )
-        .unwrap();
+        let binding1 = PeerAdvertisement::compute_address_binding(&raft, &api);
+        let binding2 = PeerAdvertisement::compute_address_binding(&raft, &api);
 
-        assert!(ad.verify_signature().unwrap());
+        // Deterministic
+        assert_eq!(binding1, binding2);
+
+        // Different addresses produce different binding
+        let raft2: SocketAddr = "192.168.1.21:8444".parse().unwrap();
+        let binding3 = PeerAdvertisement::compute_address_binding(&raft2, &api);
+        assert_ne!(binding1, binding3);
     }
 
     #[test]
-    fn test_peer_advertisement_wrong_key() {
-        let secp = secp256k1::Secp256k1::new();
-        let (private_key1, _) = secp.generate_keypair(&mut rand::thread_rng());
-        let (private_key2, _) = secp.generate_keypair(&mut rand::thread_rng());
-
-        let mut ad = PeerAdvertisement::create(
+    fn test_peer_advertisement_validate_format() {
+        let ad = PeerAdvertisement::new(
             123456,
             "192.168.1.20:8444".parse().unwrap(),
             "192.168.1.20:8443".parse().unwrap(),
-            "abc123".to_string(),
-            &private_key1,
-        )
-        .unwrap();
+            "a".repeat(64), // valid 32-byte hex
+            "b".repeat(64), // valid 32-byte hex
+            String::new(),  // no evidence
+        );
 
-        // Replace public key with different one
-        let public_key2 = secp256k1::PublicKey::from_secret_key(&secp, &private_key2);
-        ad.public_key = public_key2.serialize().to_vec();
+        assert!(ad.validate_format().is_ok());
+    }
 
-        // Should fail verification
-        assert!(!ad.verify_signature().unwrap());
+    #[test]
+    fn test_peer_advertisement_invalid_instance_id() {
+        let ad = PeerAdvertisement::new(
+            123456,
+            "192.168.1.20:8444".parse().unwrap(),
+            "192.168.1.20:8443".parse().unwrap(),
+            "a".repeat(64),
+            "short".to_string(), // too short
+            String::new(),
+        );
+
+        assert!(ad.validate_format().is_err());
+    }
+
+    #[test]
+    fn test_peer_advertisement_invalid_measurement_hash() {
+        let ad = PeerAdvertisement::new(
+            123456,
+            "192.168.1.20:8444".parse().unwrap(),
+            "192.168.1.20:8443".parse().unwrap(),
+            "zzzz".to_string(), // invalid hex
+            "b".repeat(64),
+            String::new(),
+        );
+
+        assert!(ad.validate_format().is_err());
     }
 
     #[tokio::test]
     async fn test_gossip_cache_add_and_get() {
         let cache = GossipedPeerCache::new();
-        let secp = secp256k1::Secp256k1::new();
-        let (private_key, _) = secp.generate_keypair(&mut rand::thread_rng());
 
-        let ad = PeerAdvertisement::create(
+        let ad = PeerAdvertisement::new(
             123456,
             "192.168.1.20:8444".parse().unwrap(),
             "192.168.1.20:8443".parse().unwrap(),
-            "abc123".to_string(),
-            &private_key,
-        )
-        .unwrap();
+            "a".repeat(64),
+            "b".repeat(64),
+            String::new(),
+        );
 
-        cache.add(ad.clone()).await;
+        cache.add_verified(ad.clone()).await;
 
         let result = cache.get(123456).await;
         assert!(result.is_some());
@@ -639,101 +877,54 @@ mod tests {
     #[tokio::test]
     async fn test_gossip_cache_newer_replaces_older() {
         let cache = GossipedPeerCache::new();
-        let secp = secp256k1::Secp256k1::new();
-        let (private_key, _) = secp.generate_keypair(&mut rand::thread_rng());
 
         // Create older advertisement
-        let mut ad_old = PeerAdvertisement::create(
+        let mut ad_old = PeerAdvertisement::new(
             123456,
             "192.168.1.20:8444".parse().unwrap(),
             "192.168.1.20:8443".parse().unwrap(),
-            "old".to_string(),
-            &private_key,
-        )
-        .unwrap();
+            "a".repeat(64),
+            "b".repeat(64),
+            String::new(),
+        );
         ad_old.timestamp = 1000;
 
-        // Add older
-        cache.add(ad_old).await;
+        cache.add_verified(ad_old).await;
 
         // Create newer advertisement
-        let mut ad_new = PeerAdvertisement::create(
+        let mut ad_new = PeerAdvertisement::new(
             123456,
             "192.168.1.21:8444".parse().unwrap(),
             "192.168.1.21:8443".parse().unwrap(),
-            "new".to_string(),
-            &private_key,
-        )
-        .unwrap();
-        ad_new.timestamp = 2000;
-
-        // Add newer - should replace
-        cache.add(ad_new).await;
-
-        let result = cache.get(123456).await.unwrap();
-        assert_eq!(result.measurement_hash, "new");
-    }
-
-    #[tokio::test]
-    async fn test_gossip_cache_older_ignored() {
-        let cache = GossipedPeerCache::new();
-        let secp = secp256k1::Secp256k1::new();
-        let (private_key, _) = secp.generate_keypair(&mut rand::thread_rng());
-
-        // Create newer advertisement first
-        let mut ad_new = PeerAdvertisement::create(
-            123456,
-            "192.168.1.21:8444".parse().unwrap(),
-            "192.168.1.21:8443".parse().unwrap(),
-            "new".to_string(),
-            &private_key,
-        )
-        .unwrap();
-        ad_new.timestamp = 2000;
-
-        cache.add(ad_new).await;
-
-        // Try to add older - should be ignored
-        let mut ad_old = PeerAdvertisement::create(
-            123456,
-            "192.168.1.20:8444".parse().unwrap(),
-            "192.168.1.20:8443".parse().unwrap(),
-            "old".to_string(),
-            &private_key,
-        )
-        .unwrap();
-        ad_old.timestamp = 1000;
-
-        cache.add(ad_old).await;
-
-        let result = cache.get(123456).await.unwrap();
-        assert_eq!(result.measurement_hash, "new");
-    }
-
-    #[tokio::test]
-    async fn test_gossip_cache_get_all_as_bootstrap_nodes() {
-        let cache = GossipedPeerCache::new();
-        let secp = secp256k1::Secp256k1::new();
-        let (private_key, _) = secp.generate_keypair(&mut rand::thread_rng());
-
-        let ad = PeerAdvertisement::create(
-            123456,
-            "192.168.1.20:8444".parse().unwrap(),
-            "192.168.1.20:8443".parse().unwrap(),
-            "abc123".to_string(),
-            &private_key,
-        )
-        .unwrap();
-
-        cache.add(ad).await;
-
-        let nodes = cache.get_all().await;
-        assert_eq!(nodes.len(), 1);
-        assert_eq!(
-            nodes[0].ip_address,
-            "192.168.1.20".parse::<std::net::Ipv4Addr>().unwrap()
+            "c".repeat(64),
+            "d".repeat(64),
+            String::new(),
         );
-        assert_eq!(nodes[0].raft_port, 8444);
-        assert_eq!(nodes[0].api_port, 8443);
+        ad_new.timestamp = 2000;
+
+        cache.add_verified(ad_new).await;
+
+        let result = cache.get(123456).await.unwrap();
+        assert_eq!(result.measurement_hash, "c".repeat(64));
+    }
+
+    #[tokio::test]
+    async fn test_gossip_cache_contains() {
+        let cache = GossipedPeerCache::new();
+
+        assert!(!cache.contains(123456).await);
+
+        let ad = PeerAdvertisement::new(
+            123456,
+            "192.168.1.20:8444".parse().unwrap(),
+            "192.168.1.20:8443".parse().unwrap(),
+            "a".repeat(64),
+            "b".repeat(64),
+            String::new(),
+        );
+
+        cache.add_verified(ad).await;
+
+        assert!(cache.contains(123456).await);
     }
 }

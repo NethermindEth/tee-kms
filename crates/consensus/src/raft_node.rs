@@ -112,9 +112,9 @@ impl RaftNode {
     pub async fn new(config: ClusterConfig, storage_path: PathBuf) -> ConsensusResult<Self> {
         info!("Initializing RAFT node {}", config.node_id);
 
-        let storage = crate::storage::new_store(&storage_path)
-            .await
-            .map_err(|e| ConsensusError::Storage(format!("Failed to open storage at {:?}: {}", storage_path, e)))?;
+        let storage = crate::storage::new_store(&storage_path).await.map_err(|e| {
+            ConsensusError::Storage(format!("Failed to open storage at {:?}: {}", storage_path, e))
+        })?;
         let router = Router::new();
 
         let raft_config = Arc::new(
@@ -140,13 +140,7 @@ impl RaftNode {
 
         info!("RAFT node {} initialized", config.node_id);
 
-        Ok(Self {
-            node_id: config.node_id,
-            config,
-            raft,
-            router,
-            storage,
-        })
+        Ok(Self { node_id: config.node_id, config, raft, router, storage })
     }
 
     /// Bootstrap a new cluster with mutually-attested peers.
@@ -176,20 +170,13 @@ impl RaftNode {
 
         for (peer_id, peer_addr) in trusted_peer_addresses {
             self.router.add_node(peer_id, peer_addr).await;
-            members.insert(
-                peer_id,
-                openraft::BasicNode {
-                    addr: peer_addr.to_string(),
-                },
-            );
+            members.insert(peer_id, openraft::BasicNode { addr: peer_addr.to_string() });
         }
 
         // Add self
         members.insert(
             self.node_id,
-            openraft::BasicNode {
-                addr: self.config.raft_address.to_string(),
-            },
+            openraft::BasicNode { addr: self.config.raft_address.to_string() },
         );
 
         info!(
@@ -203,10 +190,7 @@ impl RaftNode {
             .await
             .map_err(|e| ConsensusError::Other(format!("Failed to initialize cluster: {}", e)))?;
 
-        info!(
-            node_id = self.node_id,
-            "RAFT cluster initialized, awaiting leader election"
-        );
+        info!(node_id = self.node_id, "RAFT cluster initialized, awaiting leader election");
 
         Ok(())
     }
@@ -228,9 +212,7 @@ impl RaftNode {
         // Add to router so RAFT can communicate
         self.router.add_node(peer_id, peer_addr).await;
 
-        let node = openraft::BasicNode {
-            addr: peer_addr.to_string(),
-        };
+        let node = openraft::BasicNode { addr: peer_addr.to_string() };
 
         // Add as learner first (non-voting, receives log replication)
         self.raft
@@ -266,10 +248,8 @@ impl RaftNode {
         // Remove from voter set
         let metrics = self.raft.metrics().borrow().clone();
         let current_membership = metrics.membership_config.membership();
-        let new_voters: Vec<NodeId> = current_membership
-            .voter_ids()
-            .filter(|&id| id != peer_id)
-            .collect();
+        let new_voters: Vec<NodeId> =
+            current_membership.voter_ids().filter(|&id| id != peer_id).collect();
 
         if new_voters.len() < current_membership.voter_ids().count() {
             self.raft
@@ -322,10 +302,7 @@ impl RaftNode {
             "CANDIDATE"
         };
 
-        Ok(crate::types::NodeState {
-            status: status.to_string(),
-            term: metrics.current_term,
-        })
+        Ok(crate::types::NodeState { status: status.to_string(), term: metrics.current_term })
     }
 
     /// Get RAFT instance (for external RPC handling)

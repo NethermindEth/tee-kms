@@ -1,439 +1,303 @@
-//! Background peer attestation with RAFT membership integration.
+//! TEE attestation API and event handling.
 //!
-//! # Overview
+//! This module provides the attestation endpoints for the two-phase authentication
+//! protocol, plus background tasks for event handling and cleanup.
 //!
-//! The [`PeerAttestationManager`] is the bridge between peer discovery/attestation
-//! and RAFT cluster membership. It:
-//!
-//! 1. Discovers peers via measurement registry and gossip
-//! 2. Performs TDX attestation verification
-//! 3. Updates [`TrustedPeerRegistry`] on success
-//! 4. Responds to wake-up signals for immediate attestation of specific peers
-//!
-//! # Security Model
+//! # Protocol
 //!
 //! ```text
-//! ┌─────────────────────────────────────────────────────────────────┐
-//! │                    PeerAttestationManager                        │
-//! │                                                                  │
-//! │  1. Discovery: Query registry + gossip cache                    │
-//! │  2. Wake-up: Receive signals from GuardianNodeApi               │
-//! │  3. Attestation: peer_registry::verify_peer()                   │
-//! │  4. Trust: TrustedPeerRegistry.mark_trusted()                   │
-//! │                                                                  │
-//! └─────────────────────────────────────────────────────────────────┘
-//!                               │
-//!                               ▼
-//! ┌─────────────────────────────────────────────────────────────────┐
-//! │                    TrustedPeerRegistry                           │
-//! │  - Router checks this before each RPC                           │
-//! │  - Untrusted peers appear as "unreachable" to OpenRaft          │
-//! └─────────────────────────────────────────────────────────────────┘
+//! Candidate                                    Cluster
+//!    │                                            │
+//!    │  POST /attestation/{ns}/register           │
+//!    │  { evidence: <quote with instance_id> }    │
+//!    │ ──────────────────────────────────────────>│
+//!    │                                            │
+//!    │<────────────────────────────────────────── │
+//!    │  { instance_id, challenge, expires_at }    │
+//!    │                                            │
+//!    │  POST /attestation/{ns}/verify             │
+//!    │  { instance_id, evidence: <challenge_quote>}│
+//!    │ ──────────────────────────────────────────>│
+//!    │                                            │
+//!    │<────────────────────────────────────────── │
+//!    │  { verified: true, ... }                   │
 //! ```
+//!
+//! # Event Handling
+//!
+//! The `AttestationEventHandler` subscribes to `PeerRegistry` events and updates
+//! `TrustedPeerRegistry` when TEEs are verified in the guardian namespace.
 
-use crate::gossip::GossipedPeerCache;
-use crate::guardian_node_api::GuardianNodeApiState;
 use crate::trusted_peers::TrustedPeerRegistry;
-use peer_registry::types::{ip_to_node_id, BootstrapNode, NodeId};
-use peer_registry::{IPBlacklist, MeasurementRegistryClient};
-use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr};
+use peer_registry::{
+    ip_to_node_id, register_tee, verify_tee, MeasurementRegistryClient, PeerRegistry,
+    PeerRegistryEvent, RegistrationResponse, VerificationResponse,
+};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use std::time::Duration;
+use tokio::sync::broadcast;
 use tracing::{debug, error, info, warn};
 
-/// Default interval for attestation cycles when no retries pending.
-const DEFAULT_ATTESTATION_INTERVAL_SECS: u64 = 10;
+/// Interval for cleaning up expired pending challenges.
+const CLEANUP_INTERVAL_SECS: u64 = 30;
 
-/// Interval for clearing the recent wake-ups dedup set.
-const WAKE_UP_DEDUP_CLEAR_INTERVAL_SECS: u64 = 5;
-
-/// Retry state for peer attestation attempts
-struct PeerRetryState {
-    last_attempt: Option<Instant>,
-    retry_count: u32,
-    next_retry: Instant,
+/// Shared state for attestation API.
+#[derive(Clone)]
+pub struct AttestationApiState {
+    /// PeerRegistry for tracking TEE state.
+    pub peer_registry: PeerRegistry,
+    /// Client for querying measurement whitelist.
+    pub measurement_client: Arc<MeasurementRegistryClient>,
 }
 
-impl PeerRetryState {
-    fn new() -> Self {
+impl AttestationApiState {
+    /// Create new attestation API state.
+    pub fn new(registry_url: String) -> Self {
         Self {
-            last_attempt: None,
-            retry_count: 0,
-            next_retry: Instant::now(),
+            peer_registry: PeerRegistry::new(),
+            measurement_client: Arc::new(MeasurementRegistryClient::new(registry_url)),
         }
     }
 
-    fn record_success(&mut self) {
-        self.last_attempt = Some(Instant::now());
-        self.retry_count = 0;
+    /// Get a reference to the peer registry.
+    pub fn registry(&self) -> &PeerRegistry {
+        &self.peer_registry
     }
 
-    fn record_failure(&mut self) {
-        self.last_attempt = Some(Instant::now());
-        self.retry_count += 1;
-        self.next_retry = Instant::now() + calculate_backoff(self.retry_count);
-    }
-
-    fn should_retry(&self) -> bool {
-        Instant::now() >= self.next_retry
+    /// Subscribe to peer registry events.
+    pub fn subscribe(&self) -> broadcast::Receiver<PeerRegistryEvent> {
+        self.peer_registry.subscribe()
     }
 }
 
-fn calculate_backoff(retry_count: u32) -> Duration {
-    match retry_count {
-        0 => Duration::from_secs(1),
-        1 => Duration::from_secs(2),
-        2 => Duration::from_secs(5),
-        3 => Duration::from_secs(10),
-        4 => Duration::from_secs(15),
-        5 => Duration::from_secs(30),
-        6 => Duration::from_secs(60),
-        _ => Duration::from_secs(300), // Cap at 5 minutes
-    }
+/// Request body for Phase 1 registration.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RegisterRequest {
+    /// Base64-encoded TDX evidence (initial quote).
+    pub evidence: String,
 }
 
-/// Result of successful peer attestation verification.
-pub struct AttestationResult {
-    /// SHA256 hash of concatenated RTMRs (hex-encoded)
-    pub measurement_hash: String,
-    /// The RTMR values from the attestation
-    pub rtmr_state: attestation::RtmrState,
+/// Request body for Phase 2 verification.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct VerifyRequest {
+    /// Base64-encoded TDX evidence (challenge-bound quote).
+    /// Instance ID is extracted from the quote's REPORTDATA[32:64].
+    pub evidence: String,
 }
 
-/// Background peer attestation manager.
+/// Phase 1: Register TEE and issue challenge.
 ///
-/// Runs as a background task, continuously:
-/// 1. Discovering peers from registry and gossip
-/// 2. Receiving wake-up signals from GuardianNodeApi for immediate attestation
-/// 3. Attempting attestation with exponential backoff
-/// 4. Updating trusted peer registry on success
+/// Called by candidate TEE to initiate authentication.
+pub async fn handle_register(
+    state: &AttestationApiState,
+    namespace: &str,
+    request: RegisterRequest,
+) -> Result<RegistrationResponse, AttestationError> {
+    register_tee(&state.peer_registry, &state.measurement_client, namespace, &request.evidence)
+        .await
+        .map_err(AttestationError::Verification)
+}
+
+/// Phase 2: Verify challenge-bound attestation.
 ///
-/// Uses the global `TrustedPeerRegistry` singleton (must be initialized before creating).
-pub struct PeerAttestationManager {
-    node_id: NodeId,
-    registry_client: MeasurementRegistryClient,
+/// Called by candidate TEE to complete authentication.
+pub async fn handle_verify(
+    state: &AttestationApiState,
+    namespace: &str,
+    request: VerifyRequest,
+) -> Result<VerificationResponse, AttestationError> {
+    verify_tee(&state.peer_registry, namespace, &request.evidence)
+        .await
+        .map_err(AttestationError::Verification)
+}
+
+/// Error type for attestation API.
+#[derive(Debug)]
+pub enum AttestationError {
+    /// Verification error from peer_registry.
+    Verification(peer_registry::VerificationError),
+}
+
+impl std::fmt::Display for AttestationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Verification(e) => write!(f, "{}", e),
+        }
+    }
+}
+
+impl std::error::Error for AttestationError {}
+
+/// Background task that handles PeerRegistry events for a specific namespace.
+///
+/// When a TEE is verified in the target namespace, it's added to `TrustedPeerRegistry`.
+/// When a TEE is revoked, it's removed.
+pub struct AttestationEventHandler {
     namespace: String,
-    retry_states: HashMap<NodeId, PeerRetryState>,
-    gossip_cache: Option<Arc<GossipedPeerCache>>,
-    ip_blacklist: Option<Arc<IPBlacklist>>,
-    wake_up_rx: Option<mpsc::Receiver<Ipv4Addr>>,
-    api_state: Option<GuardianNodeApiState>,
-    /// IPs that have been processed via wake-up in this cycle (dedup).
-    pending_wake_ups: HashSet<Ipv4Addr>,
+    events: broadcast::Receiver<PeerRegistryEvent>,
 }
 
-impl PeerAttestationManager {
-    /// Create a basic manager without gossip integration.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `TrustedPeerRegistry::init()` was not called first.
-    pub fn new(node_id: NodeId, registry_url: String, namespace: String) -> Self {
-        // Verify singleton is initialized
-        let _ = TrustedPeerRegistry::get();
-
-        Self {
-            node_id,
-            registry_client: MeasurementRegistryClient::new(registry_url),
-            namespace,
-            retry_states: HashMap::new(),
-            gossip_cache: None,
-            ip_blacklist: None,
-            wake_up_rx: None,
-            api_state: None,
-            pending_wake_ups: HashSet::new(),
-        }
+impl AttestationEventHandler {
+    /// Create a new event handler for the given namespace.
+    pub fn new(namespace: String, events: broadcast::Receiver<PeerRegistryEvent>) -> Self {
+        Self { namespace, events }
     }
 
-    /// Create manager with gossip and wake-up support.
+    /// Run the event handler forever.
     ///
-    /// # Panics
-    ///
-    /// Panics if `TrustedPeerRegistry::init()` was not called first.
-    pub fn with_gossip(
-        node_id: NodeId,
-        registry_url: String,
-        namespace: String,
-        gossip_cache: Arc<GossipedPeerCache>,
-        ip_blacklist: Arc<IPBlacklist>,
-        wake_up_rx: mpsc::Receiver<Ipv4Addr>,
-        api_state: GuardianNodeApiState,
-    ) -> Self {
-        // Verify singleton is initialized
-        let _ = TrustedPeerRegistry::get();
-
-        Self {
-            node_id,
-            registry_client: MeasurementRegistryClient::new(registry_url),
-            namespace,
-            retry_states: HashMap::new(),
-            gossip_cache: Some(gossip_cache),
-            ip_blacklist: Some(ip_blacklist),
-            wake_up_rx: Some(wake_up_rx),
-            api_state: Some(api_state),
-            pending_wake_ups: HashSet::new(),
-        }
-    }
-
-    /// Run the attestation manager forever.
-    ///
-    /// Uses `select!` to handle both:
-    /// - Wake-up signals from GuardianNodeApi (immediate attestation)
-    /// - Periodic attestation cycles (registry + gossip discovery)
+    /// Listens for PeerRegistry events and updates TrustedPeerRegistry accordingly.
     pub async fn run(mut self) -> ! {
-        info!("Peer attestation manager started");
-
-        let mut last_dedup_clear = Instant::now();
+        info!(namespace = %self.namespace, "Attestation event handler started");
 
         loop {
-            // Calculate next wakeup time for periodic cycle
-            let next_cycle = self
-                .retry_states
-                .values()
-                .map(|s| s.next_retry)
-                .min()
-                .unwrap_or_else(|| {
-                    Instant::now() + Duration::from_secs(DEFAULT_ATTESTATION_INTERVAL_SECS)
-                });
-
-            let sleep_duration = next_cycle
-                .saturating_duration_since(Instant::now())
-                .max(Duration::from_secs(1));
-
-            // Handle wake-ups or periodic cycle
-            if let Some(ref mut wake_up_rx) = self.wake_up_rx {
-                tokio::select! {
-                    // Wake-up signal received - immediate attestation for specific peer
-                    Some(ip) = wake_up_rx.recv() => {
-                        self.handle_wake_up(ip).await;
+            match self.events.recv().await {
+                Ok(event) => {
+                    // Filter to our namespace
+                    if event.namespace() != self.namespace {
+                        continue;
                     }
-                    // Periodic attestation cycle
-                    _ = tokio::time::sleep(sleep_duration) => {
-                        self.attestation_cycle().await;
+
+                    self.handle_event(event).await;
+                }
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    warn!(
+                        namespace = %self.namespace,
+                        missed = n,
+                        "Event handler lagged, missed events"
+                    );
+                }
+                Err(broadcast::error::RecvError::Closed) => {
+                    error!(namespace = %self.namespace, "Event channel closed");
+                    // Sleep and continue - the sender might be recreated
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+        }
+    }
+
+    async fn handle_event(&self, event: PeerRegistryEvent) {
+        match event {
+            PeerRegistryEvent::Verified { instance_id, record, .. } => {
+                // Extract network info from record (if available)
+                let (raft_addr, api_addr, node_id) = match (record.ip_address, record.api_port) {
+                    (Some(ip), Some(port)) => {
+                        // Use standard ports - can be made configurable
+                        let raft_port = common::config::CONSENSUS_API_PORT;
+                        // Use IP address to generate deterministic node_id
+                        let node_id = ip_to_node_id(&ip);
+                        (
+                            SocketAddr::new(IpAddr::V4(ip), raft_port),
+                            SocketAddr::new(IpAddr::V4(ip), port),
+                            node_id,
+                        )
                     }
-                }
-            } else {
-                // No wake-up channel, just do periodic cycles
-                tokio::time::sleep(sleep_duration).await;
-                self.attestation_cycle().await;
-            }
+                    _ => {
+                        // No network info available - skip for now
+                        // In production, this should be included in the registration
+                        debug!(
+                            instance_id = %instance_id,
+                            "TEE verified but no network info"
+                        );
+                        return;
+                    }
+                };
 
-            // Periodically clear dedup sets
-            if last_dedup_clear.elapsed()
-                >= Duration::from_secs(WAKE_UP_DEDUP_CLEAR_INTERVAL_SECS)
-            {
-                self.pending_wake_ups.clear();
-                if let Some(ref api_state) = self.api_state {
-                    api_state.clear_recent_wake_ups().await;
-                }
-                last_dedup_clear = Instant::now();
-            }
-        }
-    }
-
-    /// Handle a wake-up signal for immediate attestation of a specific peer.
-    async fn handle_wake_up(&mut self, ip: Ipv4Addr) {
-        // Dedup - skip if we already processed this IP recently
-        if self.pending_wake_ups.contains(&ip) {
-            debug!(peer_ip = %ip, "Already processed wake-up for this IP, skipping");
-            return;
-        }
-        self.pending_wake_ups.insert(ip);
-
-        let node_id = ip_to_node_id(&ip);
-
-        // Skip if already trusted
-        if TrustedPeerRegistry::get().is_trusted(node_id).await {
-            debug!(peer_ip = %ip, node_id = node_id, "Peer already trusted, skipping wake-up");
-            return;
-        }
-
-        info!(peer_ip = %ip, node_id = node_id, "Wake-up received, attempting immediate attestation");
-
-        // Create a BootstrapNode for this IP with default ports
-        let peer = BootstrapNode {
-            ip_address: ip,
-            raft_port: common::config::CONSENSUS_API_PORT,
-            api_port: common::config::ATTESTATION_SERVICE_PORT,
-        };
-
-        self.try_attest_peer(&peer).await;
-    }
-
-    /// Run a single attestation cycle - discover and attest peers.
-    pub async fn attestation_cycle(&mut self) {
-        // Query registry for bootstrap nodes
-        let registry_nodes = match self.registry_client.get_nodes(&self.namespace).await {
-            Ok(nodes) => nodes,
-            Err(e) => {
-                error!("Failed to query measurement registry: {}", e);
-                vec![]
-            }
-        };
-
-        // Merge with gossip cache if available
-        let mut all_nodes = registry_nodes;
-        if let Some(ref gossip_cache) = self.gossip_cache {
-            let gossip_nodes = gossip_cache.get_all().await;
-            all_nodes.extend(gossip_nodes);
-        }
-
-        // Deduplicate by node_id
-        let mut seen = HashSet::new();
-        let peers_to_check: Vec<BootstrapNode> = all_nodes
-            .into_iter()
-            .filter(|node| {
-                let peer_node_id = ip_to_node_id(&node.ip_address);
-                peer_node_id != self.node_id && seen.insert(peer_node_id)
-            })
-            .collect();
-
-        // Attempt attestation for each peer
-        for peer in peers_to_check {
-            self.try_attest_peer(&peer).await;
-        }
-    }
-
-    /// Attempt to attest a single peer.
-    async fn try_attest_peer(&mut self, peer: &BootstrapNode) {
-        let peer_node_id = ip_to_node_id(&peer.ip_address);
-        let peer_ip = IpAddr::V4(peer.ip_address);
-
-        // Check IP blacklist
-        if let Some(ref blacklist) = self.ip_blacklist {
-            if blacklist.is_blacklisted(peer_ip) {
-                debug!(peer_ip = %peer_ip, "Skipping blacklisted IP");
-                return;
-            }
-        }
-
-        // Skip if already trusted
-        if TrustedPeerRegistry::get().is_trusted(peer_node_id).await {
-            return;
-        }
-
-        // Check backoff timer
-        let retry_state = self
-            .retry_states
-            .entry(peer_node_id)
-            .or_insert_with(PeerRetryState::new);
-
-        if !retry_state.should_retry() {
-            return;
-        }
-
-        debug!(
-            peer_node_id = peer_node_id,
-            retry_count = retry_state.retry_count,
-            "Attempting peer attestation"
-        );
-
-        // Attempt attestation using peer_registry crate
-        match peer_registry::verify_peer(
-            &self.registry_client,
-            &self.namespace,
-            peer_node_id,
-            &peer.ip_address,
-            peer.api_port,
-        )
-        .await
-        {
-            Ok(result) => {
-                retry_state.record_success();
-
-                // Build socket addresses
-                let raft_addr = std::net::SocketAddr::new(peer_ip, peer.raft_port);
-                let api_addr = std::net::SocketAddr::new(peer_ip, peer.api_port);
-
-                // Mark peer as trusted with its addresses
-                TrustedPeerRegistry::get()
-                    .mark_trusted(peer_node_id, raft_addr, api_addr)
-                    .await;
+                TrustedPeerRegistry::get().mark_trusted(node_id, raft_addr, api_addr).await;
 
                 info!(
-                    peer_ip = %peer.ip_address,
-                    peer_node_id = peer_node_id,
-                    measurement_hash = %result.measurement_hash,
-                    "Peer attestation successful"
+                    instance_id = %instance_id,
+                    node_id = node_id,
+                    "TEE added to TrustedPeerRegistry"
                 );
             }
-            Err(e) => {
-                if e.should_blacklist() {
-                    warn!(
-                        peer_ip = %peer.ip_address,
-                        "Peer attestation failed (blacklisting): {}", e
-                    );
-                    if let Some(ref blacklist) = self.ip_blacklist {
-                        blacklist.add(peer_ip, format!("Attestation failed: {}", e));
-                    }
-                } else {
-                    debug!(
-                        peer_ip = %peer.ip_address,
-                        "Peer attestation failed (will retry): {}", e
-                    );
-                }
 
-                retry_state.record_failure();
+            PeerRegistryEvent::Revoked { instance_id, reason, .. } => {
+                // For revocation, we need the IP address to compute node_id
+                // This is a limitation - in practice, we'd need to store a mapping
+                // For now, log the event but note we can't remove without IP info
+                warn!(
+                    instance_id = %instance_id,
+                    reason = %reason,
+                    "TEE trust revoked (note: need IP mapping to remove from TrustedPeerRegistry)"
+                );
+            }
+
+            PeerRegistryEvent::Registered { instance_id, .. } => {
+                debug!(
+                    instance_id = %instance_id,
+                    "TEE registered, awaiting verification"
+                );
+            }
+
+            PeerRegistryEvent::Rejected { instance_id, reason, .. } => {
+                debug!(
+                    instance_id = %instance_id,
+                    reason = %reason,
+                    "TEE rejected"
+                );
             }
         }
     }
+}
 
-    /// Get the number of trusted peers.
-    pub async fn trusted_count(&self) -> usize {
-        TrustedPeerRegistry::get().trusted_count().await
+/// Background task that periodically cleans up expired pending challenges.
+pub async fn cleanup_task(registry: PeerRegistry) -> ! {
+    let mut interval = tokio::time::interval(Duration::from_secs(CLEANUP_INTERVAL_SECS));
+
+    loop {
+        interval.tick().await;
+
+        let expired = registry.cleanup_expired().await;
+        if expired > 0 {
+            debug!(count = expired, "Cleaned up expired pending challenges");
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::Ipv4Addr;
 
     #[test]
-    fn test_calculate_backoff_sequence() {
-        assert_eq!(calculate_backoff(0), Duration::from_secs(1));
-        assert_eq!(calculate_backoff(1), Duration::from_secs(2));
-        assert_eq!(calculate_backoff(2), Duration::from_secs(5));
-        assert_eq!(calculate_backoff(3), Duration::from_secs(10));
-        assert_eq!(calculate_backoff(4), Duration::from_secs(15));
-        assert_eq!(calculate_backoff(5), Duration::from_secs(30));
-        assert_eq!(calculate_backoff(6), Duration::from_secs(60));
-        assert_eq!(calculate_backoff(7), Duration::from_secs(300));
-        assert_eq!(calculate_backoff(100), Duration::from_secs(300)); // Capped
+    fn test_ip_to_node_id_deterministic() {
+        let ip = Ipv4Addr::new(192, 168, 1, 100);
+
+        let id1 = ip_to_node_id(&ip);
+        let id2 = ip_to_node_id(&ip);
+
+        assert_eq!(id1, id2);
     }
 
     #[test]
-    fn test_peer_retry_state_new() {
-        let state = PeerRetryState::new();
-        assert!(state.last_attempt.is_none());
-        assert_eq!(state.retry_count, 0);
-        assert!(state.should_retry()); // Should be ready immediately
+    fn test_ip_to_node_id_different() {
+        let ip1 = Ipv4Addr::new(192, 168, 1, 100);
+        let ip2 = Ipv4Addr::new(192, 168, 1, 101);
+
+        let id1 = ip_to_node_id(&ip1);
+        let id2 = ip_to_node_id(&ip2);
+
+        assert_ne!(id1, id2);
     }
 
     #[test]
-    fn test_peer_retry_state_record_failure() {
-        let mut state = PeerRetryState::new();
-        state.record_failure();
+    fn test_register_request_serialization() {
+        let request = RegisterRequest { evidence: "base64data".to_string() };
 
-        assert!(state.last_attempt.is_some());
-        assert_eq!(state.retry_count, 1);
-        // Should not be ready to retry immediately (backoff applied)
-        assert!(!state.should_retry());
+        let json = serde_json::to_string(&request).unwrap();
+        let parsed: RegisterRequest = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(parsed.evidence, "base64data");
     }
 
     #[test]
-    fn test_peer_retry_state_record_success() {
-        let mut state = PeerRetryState::new();
-        state.record_failure();
-        state.record_failure();
-        assert_eq!(state.retry_count, 2);
+    fn test_verify_request_serialization() {
+        let request = VerifyRequest { evidence: "base64data".to_string() };
 
-        state.record_success();
-        assert_eq!(state.retry_count, 0);
-        assert!(state.last_attempt.is_some());
+        let json = serde_json::to_string(&request).unwrap();
+        let parsed: VerifyRequest = serde_json::from_str(&json).unwrap();
+
+        assert_eq!(parsed.evidence, "base64data");
     }
-
-    // Note: PeerAttestationManager tests require the global TrustedPeerRegistry
-    // singleton to be initialized, so they are in integration tests.
 }

@@ -5,8 +5,7 @@
 
 use lazy_static::lazy_static;
 use prometheus::{
-    HistogramOpts, HistogramVec, IntCounter,
-    IntCounterVec, IntGauge, IntGaugeVec, Opts,
+    HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Opts,
 };
 use std::sync::Once;
 
@@ -15,7 +14,7 @@ static INIT: Once = Once::new();
 lazy_static! {
 
     // ========== RAFT Consensus Metrics ==========
-    
+
     /// Total number of leader elections
     pub static ref RAFT_LEADER_ELECTIONS: IntCounter = IntCounter::new(
         "raft_leader_elections_total",
@@ -60,7 +59,7 @@ lazy_static! {
     ).unwrap();
 
     // ========== Security & Attestation Metrics ==========
-    
+
     /// Total join requests received
     pub static ref JOIN_REQUESTS_TOTAL: IntCounterVec = IntCounterVec::new(
         Opts::new(
@@ -86,7 +85,7 @@ lazy_static! {
     ).unwrap();
 
     // ========== Performance Metrics ==========
-    
+
     /// Storage operation durations
     pub static ref STORAGE_OPERATION_DURATION: HistogramVec = HistogramVec::new(
         HistogramOpts::new(
@@ -182,53 +181,73 @@ lazy_static! {
 pub fn init_raft_metrics() -> Result<(), Box<dyn std::error::Error>> {
     INIT.call_once(|| {
         // Register RAFT metrics - panic on failure since this is critical setup
-        common::metrics::METRICS_REGISTRY.register(Box::new(RAFT_LEADER_ELECTIONS.clone()))
+        common::metrics::METRICS_REGISTRY
+            .register(Box::new(RAFT_LEADER_ELECTIONS.clone()))
             .expect("Failed to register raft_leader_elections_total metric");
-        common::metrics::METRICS_REGISTRY.register(Box::new(RAFT_TERM.clone()))
+        common::metrics::METRICS_REGISTRY
+            .register(Box::new(RAFT_TERM.clone()))
             .expect("Failed to register raft_term metric");
-        common::metrics::METRICS_REGISTRY.register(Box::new(RAFT_CLUSTER_SIZE.clone()))
+        common::metrics::METRICS_REGISTRY
+            .register(Box::new(RAFT_CLUSTER_SIZE.clone()))
             .expect("Failed to register raft_cluster_size metric");
-        common::metrics::METRICS_REGISTRY.register(Box::new(RAFT_IS_LEADER.clone()))
+        common::metrics::METRICS_REGISTRY
+            .register(Box::new(RAFT_IS_LEADER.clone()))
             .expect("Failed to register raft_is_leader metric");
-        common::metrics::METRICS_REGISTRY.register(Box::new(RAFT_LOG_REPLICATION_LAG.clone()))
+        common::metrics::METRICS_REGISTRY
+            .register(Box::new(RAFT_LOG_REPLICATION_LAG.clone()))
             .expect("Failed to register raft_log_replication_lag_entries metric");
-        common::metrics::METRICS_REGISTRY.register(Box::new(RAFT_HEARTBEAT_LATENCY.clone()))
+        common::metrics::METRICS_REGISTRY
+            .register(Box::new(RAFT_HEARTBEAT_LATENCY.clone()))
             .expect("Failed to register raft_heartbeat_latency_ms metric");
 
         // Register security metrics
-        common::metrics::METRICS_REGISTRY.register(Box::new(JOIN_REQUESTS_TOTAL.clone()))
+        common::metrics::METRICS_REGISTRY
+            .register(Box::new(JOIN_REQUESTS_TOTAL.clone()))
             .expect("Failed to register consensus_join_requests_total metric");
-        common::metrics::METRICS_REGISTRY.register(Box::new(MEASUREMENT_REGISTRY_QUERIES.clone()))
+        common::metrics::METRICS_REGISTRY
+            .register(Box::new(MEASUREMENT_REGISTRY_QUERIES.clone()))
             .expect("Failed to register measurement_registry_queries_total metric");
-        common::metrics::METRICS_REGISTRY.register(Box::new(PENDING_JOIN_REQUESTS.clone()))
+        common::metrics::METRICS_REGISTRY
+            .register(Box::new(PENDING_JOIN_REQUESTS.clone()))
             .expect("Failed to register pending_join_requests metric");
 
         // Register performance metrics
-        common::metrics::METRICS_REGISTRY.register(Box::new(STORAGE_OPERATION_DURATION.clone()))
+        common::metrics::METRICS_REGISTRY
+            .register(Box::new(STORAGE_OPERATION_DURATION.clone()))
             .expect("Failed to register storage_operation_duration_ms metric");
-        common::metrics::METRICS_REGISTRY.register(Box::new(STORAGE_OPERATIONS_TOTAL.clone()))
+        common::metrics::METRICS_REGISTRY
+            .register(Box::new(STORAGE_OPERATIONS_TOTAL.clone()))
             .expect("Failed to register storage_operations_total metric");
-        common::metrics::METRICS_REGISTRY.register(Box::new(NETWORK_OPERATIONS_TOTAL.clone()))
+        common::metrics::METRICS_REGISTRY
+            .register(Box::new(NETWORK_OPERATIONS_TOTAL.clone()))
             .expect("Failed to register network_operations_total metric");
-        common::metrics::METRICS_REGISTRY.register(Box::new(NETWORK_ACTIVE_CONNECTIONS.clone()))
+        common::metrics::METRICS_REGISTRY
+            .register(Box::new(NETWORK_ACTIVE_CONNECTIONS.clone()))
             .expect("Failed to register network_active_connections metric");
 
         // Register gossip metrics
-        common::metrics::METRICS_REGISTRY.register(Box::new(GOSSIP_PEERS_CACHED.clone()))
+        common::metrics::METRICS_REGISTRY
+            .register(Box::new(GOSSIP_PEERS_CACHED.clone()))
             .expect("Failed to register gossip_peers_cached metric");
-        common::metrics::METRICS_REGISTRY.register(Box::new(GOSSIP_ADVERTISEMENTS_RECEIVED.clone()))
+        common::metrics::METRICS_REGISTRY
+            .register(Box::new(GOSSIP_ADVERTISEMENTS_RECEIVED.clone()))
             .expect("Failed to register gossip_advertisements_received_total metric");
-        common::metrics::METRICS_REGISTRY.register(Box::new(GOSSIP_ADVERTISEMENTS_REJECTED.clone()))
+        common::metrics::METRICS_REGISTRY
+            .register(Box::new(GOSSIP_ADVERTISEMENTS_REJECTED.clone()))
             .expect("Failed to register gossip_advertisements_rejected_total metric");
-        common::metrics::METRICS_REGISTRY.register(Box::new(GOSSIP_ADVERTISEMENTS_SENT.clone()))
+        common::metrics::METRICS_REGISTRY
+            .register(Box::new(GOSSIP_ADVERTISEMENTS_SENT.clone()))
             .expect("Failed to register gossip_advertisements_sent_total metric");
-        common::metrics::METRICS_REGISTRY.register(Box::new(GOSSIP_PEER_LIST_REQUESTS.clone()))
+        common::metrics::METRICS_REGISTRY
+            .register(Box::new(GOSSIP_PEER_LIST_REQUESTS.clone()))
             .expect("Failed to register gossip_peer_list_requests_total metric");
 
         // Register IP blacklist metrics
-        common::metrics::METRICS_REGISTRY.register(Box::new(IP_BLACKLIST_SIZE.clone()))
+        common::metrics::METRICS_REGISTRY
+            .register(Box::new(IP_BLACKLIST_SIZE.clone()))
             .expect("Failed to register ip_blacklist_size metric");
-        common::metrics::METRICS_REGISTRY.register(Box::new(IP_BLACKLIST_ADDITIONS.clone()))
+        common::metrics::METRICS_REGISTRY
+            .register(Box::new(IP_BLACKLIST_ADDITIONS.clone()))
             .expect("Failed to register ip_blacklist_additions_total metric");
     });
     Ok(())
@@ -243,7 +262,7 @@ mod tests {
         // First call should succeed (or already initialized)
         let result = init_raft_metrics();
         assert!(result.is_ok());
-        
+
         // Second call should also succeed (idempotent)
         let result2 = init_raft_metrics();
         assert!(result2.is_ok());
@@ -255,7 +274,7 @@ mod tests {
         let _ = init_raft_metrics();
         JOIN_REQUESTS_TOTAL.with_label_values(&["success"]).inc();
         MEASUREMENT_REGISTRY_QUERIES.with_label_values(&["trusted"]).inc();
-        
+
         let output = common::metrics::gather_metrics();
         assert!(output.contains("consensus_join_requests_total"));
         assert!(output.contains("measurement_registry_queries_total"));
@@ -267,7 +286,7 @@ mod tests {
         RAFT_TERM.set(42);
         RAFT_CLUSTER_SIZE.set(5);
         RAFT_IS_LEADER.set(1);
-        
+
         let output = common::metrics::gather_metrics();
         assert!(output.contains("raft_term"));
         assert!(output.contains("raft_cluster_size"));
@@ -277,10 +296,8 @@ mod tests {
     #[test]
     fn test_histogram_observe() {
         let _ = init_raft_metrics();
-        RAFT_HEARTBEAT_LATENCY
-            .with_label_values(&["test"])
-            .observe(123.45);
-        
+        RAFT_HEARTBEAT_LATENCY.with_label_values(&["test"]).observe(123.45);
+
         let output = common::metrics::gather_metrics();
         assert!(output.contains("raft_heartbeat_latency_ms"));
     }

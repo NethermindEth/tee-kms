@@ -182,11 +182,9 @@ impl From<&IssuedCertificate> for Certificate {
         let (status, revoked_at, revocation_reason) = match &cert.status {
             CertificateStatus::Active => ("active".to_string(), None, None),
             CertificateStatus::Expired => ("expired".to_string(), None, None),
-            CertificateStatus::Revoked { revoked_at, reason } => (
-                "revoked".to_string(),
-                Some(*revoked_at),
-                Some(format!("{:?}", reason)),
-            ),
+            CertificateStatus::Revoked { revoked_at, reason } => {
+                ("revoked".to_string(), Some(*revoked_at), Some(format!("{:?}", reason)))
+            }
         };
 
         Self {

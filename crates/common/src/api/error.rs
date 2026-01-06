@@ -41,10 +41,8 @@ impl ApiError {
     pub fn generate_error_id() -> String {
         use std::time::{SystemTime, UNIX_EPOCH};
 
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
+        let timestamp =
+            SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
 
         // Use lower bits of nanosecond timestamp for reasonable uniqueness
         format!("{:08x}", (timestamp & 0xFFFF_FFFF) as u32)
@@ -102,8 +100,6 @@ pub struct ErrorResponse {
 impl ErrorResponse {
     /// Create a new error response.
     pub fn new(message: impl Into<String>) -> Self {
-        Self {
-            error: message.into(),
-        }
+        Self { error: message.into() }
     }
 }

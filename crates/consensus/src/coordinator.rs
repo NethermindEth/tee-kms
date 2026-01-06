@@ -251,9 +251,7 @@ impl RaftCoordinator {
             Some((leader_id, leader_addr)) => {
                 info!(leader_id, %leader_addr, "Found existing cluster");
                 self.raft_node.router().add_node(leader_id, leader_addr).await;
-                CoordinatorState::Joining {
-                    deadline: Instant::now() + MEMBERSHIP_WAIT_TIMEOUT,
-                }
+                CoordinatorState::Joining { deadline: Instant::now() + MEMBERSHIP_WAIT_TIMEOUT }
             }
             None => {
                 info!("No existing cluster, coordinating bootstrap");
@@ -310,15 +308,10 @@ impl RaftCoordinator {
 
         // Get addresses for ready peers
         let peer_addresses = TrustedPeerRegistry::get().get_raft_addresses().await;
-        let bootstrap_peers: std::collections::BTreeMap<NodeId, SocketAddr> = peer_addresses
-            .into_iter()
-            .filter(|(id, _)| ready_set.contains(id))
-            .collect();
+        let bootstrap_peers: std::collections::BTreeMap<NodeId, SocketAddr> =
+            peer_addresses.into_iter().filter(|(id, _)| ready_set.contains(id)).collect();
 
-        info!(
-            cluster_size = bootstrap_peers.len() + 1,
-            "Bootstrapping cluster"
-        );
+        info!(cluster_size = bootstrap_peers.len() + 1, "Bootstrapping cluster");
 
         match self.raft_node.initialize_cluster(bootstrap_peers).await {
             Ok(()) => {
@@ -492,37 +485,16 @@ mod tests {
 
     #[test]
     fn test_coordinator_state_display() {
-        assert_eq!(
-            CoordinatorState::WaitingForPeers.to_string(),
-            "WAITING_FOR_PEERS"
-        );
-        assert_eq!(
-            CoordinatorState::CheckingCluster.to_string(),
-            "CHECKING_CLUSTER"
-        );
-        assert_eq!(
-            CoordinatorState::CoordinatingBootstrap.to_string(),
-            "COORDINATING_BOOTSTRAP"
-        );
+        assert_eq!(CoordinatorState::WaitingForPeers.to_string(), "WAITING_FOR_PEERS");
+        assert_eq!(CoordinatorState::CheckingCluster.to_string(), "CHECKING_CLUSTER");
+        assert_eq!(CoordinatorState::CoordinatingBootstrap.to_string(), "COORDINATING_BOOTSTRAP");
         assert_eq!(CoordinatorState::Bootstrapping.to_string(), "BOOTSTRAPPING");
         assert_eq!(
-            CoordinatorState::WaitingForBootstrap {
-                deadline: Instant::now()
-            }
-            .to_string(),
+            CoordinatorState::WaitingForBootstrap { deadline: Instant::now() }.to_string(),
             "WAITING_FOR_BOOTSTRAP"
         );
-        assert_eq!(
-            CoordinatorState::Joining {
-                deadline: Instant::now()
-            }
-            .to_string(),
-            "JOINING"
-        );
-        assert_eq!(
-            CoordinatorState::ClusterActive.to_string(),
-            "CLUSTER_ACTIVE"
-        );
+        assert_eq!(CoordinatorState::Joining { deadline: Instant::now() }.to_string(), "JOINING");
+        assert_eq!(CoordinatorState::ClusterActive.to_string(), "CLUSTER_ACTIVE");
     }
 
     #[test]

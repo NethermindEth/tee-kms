@@ -77,7 +77,11 @@ Public read-only HTTP endpoints for monitoring peer state and cluster health. Ru
 
 ## Peer Metadata Cache
 
-The peer cache tracks all peers discovered through attestation. Each peer is uniquely identified by its `measurement_id` (SHA-256 hash of TDX measurements).
+The peer cache tracks all peers discovered through attestation. Peers are identified by:
+- `mr_td` (MRTD): 48-byte SHA-384 of initial TD contents, unique per TD build
+- `measurement_id`: `SHA256(RTMR0 || RTMR1 || RTMR2 || RTMR3)`, identifies software stack
+
+**Note**: `measurement_id` is NOT unique per instance. Two TDX VMs with identical images have the same `measurement_id`. Per-instance uniqueness requires REPORTDATA binding with an ephemeral keypair. See `docs/tee-platform-identification.md`.
 
 ### Discovery Sources
 
@@ -96,11 +100,13 @@ The peer cache tracks all peers discovered through attestation. Each peer is uni
 
 ### IP Mismatch Detection
 
-If the same measurement ID appears from different IPs, this indicates a potential attack (cloned TEE or measurement spoofing). The cache:
+If the same `mr_td` (MRTD) appears from different IPs, this may indicate a replay attack. The cache:
 
 1. Logs a warning
 2. Blacklists the new IP
 3. Revokes trust for the peer
+
+**Note**: Same `measurement_id` from different IPs is expected and legitimate when running multiple instances of the same software. MRTD provides stronger uniqueness but is still deterministic for identical TD builds. True per-instance identity requires REPORTDATA binding.
 
 ### Persistence
 

@@ -15,8 +15,8 @@ use axum::{
     Router,
 };
 use openraft::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest,
-    InstallSnapshotResponse, VoteRequest, VoteResponse,
+    AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
+    VoteRequest, VoteResponse,
 };
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -37,9 +37,7 @@ pub struct RaftApiState {
 impl RaftApiState {
     /// Create a new state with no RAFT node.
     pub fn new() -> Self {
-        Self {
-            raft_node: Arc::new(tokio::sync::RwLock::new(None)),
-        }
+        Self { raft_node: Arc::new(tokio::sync::RwLock::new(None)) }
     }
 
     /// Set the RAFT node after bootstrap.
@@ -97,7 +95,7 @@ async fn append_entries_handler(
     Json(req): Json<AppendEntriesRequest<TypeConfig>>,
 ) -> Result<Json<AppendEntriesResponse<crate::NodeId>>, RaftApiError> {
     let raft_node = require_raft!(state);
-    
+
     let resp = raft_node
         .raft()
         .append_entries(req)
@@ -112,7 +110,7 @@ async fn vote_handler(
     Json(req): Json<VoteRequest<crate::NodeId>>,
 ) -> Result<Json<VoteResponse<crate::NodeId>>, RaftApiError> {
     let raft_node = require_raft!(state);
-    
+
     let resp = raft_node
         .raft()
         .vote(req)
@@ -127,7 +125,7 @@ async fn install_snapshot_handler(
     Json(req): Json<InstallSnapshotRequest<TypeConfig>>,
 ) -> Result<Json<InstallSnapshotResponse<crate::NodeId>>, RaftApiError> {
     let raft_node = require_raft!(state);
-    
+
     let resp = raft_node
         .raft()
         .install_snapshot(req)

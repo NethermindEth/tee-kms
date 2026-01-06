@@ -4,462 +4,220 @@
 
 The Measurement Registry provides two critical functions for Guardian cluster operation:
 
-1. **Measurement Verification**: Validate that a node's TDX measurements are trusted
+1. **Measurement Verification**: Validate that a node's TEE measurements are trusted
 2. **Node Discovery**: Provide initial bootstrap IP addresses for cluster formation
 
-The registry is read-only from the perspective of Guardian nodes. Measurement approval and node registration are
-administrative operations handled out-of-band.
+The registry is read-only from Guardian nodes. Measurement approval and node registration are administrative operations.
 
-## Core Concepts
+For the production deployment, the registry will be a public Ethereum contract with multi-sig for adding/revoking measurements.
+There will be separate backends for reading trusted measurements from Ethereum contract over RPC, and the HTTP registry used for development/testing.
 
-### RTMR Measurements
+## Data Model
 
-TDX provides four Runtime Measurement Registers (RTMRs), each 48 bytes:
+### Measurement Response Schema
 
-- **RTMR0**: Firmware (BIOS, bootloader, td-shim)
-- **RTMR1**: OS kernel (kernel image, initramfs)
-- **RTMR2**: Application (Guardian binary, configuration)
-- **RTMR3**: Reserved
-
-### Measurement Hash
-
-A measurement hash uniquely identifies a software configuration:
-
-```
-measurement_hash = SHA-256(RTMR0 || RTMR1 || RTMR2 || RTMR3)
-                 = 32 bytes
-```
-
-### Namespace
-
-Each namespace has its own set of measurements.  The measurements for this guardian service are stored
-in the `guardian` namespace.  External applications and services using the managed guardian identity/KMS will
-each have their own namespace.  For example, the `nethermind-k8s-prod` namespace would be used for the
-Nethermind confidential k8s cluster, and this namespace would have the trusted measurements for the Kata-Containers
-VM with the k8s drivers.
-
-```rust
-struct TrustedMeasurement {
-    namespace: String,
-    rtmr0: [u8; 48],
-    rtmr1: [u8; 48],
-    rtmr2: [u8; 48],
-    rtmr3: [u8; 48],
-    revoked: bool,
+```json
+{
+  "namespace": "string",
+  "platform": "tdx | sev_snp",
+  "data": { /* platform-specific, see below */ },
+  "revoked_at": null | 1234567890 // UNIX timestamp
 }
 ```
 
-### Ethereum-Backed Registry
+The `measurement_hash` (used as the lookup key) is computed as:
+- **TDX**: `SHA-256(RTMR0 || RTMR1 || RTMR2 || RTMR3)` - identifies software stack
+- **SEV-SNP**: `SHA-256(measurement || host_data)` or `SHA-256(measurement)` if no host_data
 
-**Contract Interface**:
+**Note on TDX identity**: RTMRs are deterministic for identical boot sequences. Two TDX VMs with the same firmware/kernel/config have identical RTMRs. Per-instance uniqueness requires binding an ephemeral key in REPORTDATA. See `docs/tee-platform-identification.md` for details.
 
-```solidity
-contract GuardianRegistry {
-    struct Measurement {
-        string namespace;
-        bytes rtmr0;
-        bytes rtmr1;
-        bytes rtmr2;
-        bytes rtmr3;
-        bool revoked;
+### TDX Measurement
+
+```json
+{
+  "namespace": "guardian",
+  "platform": "tdx",
+  "data": {
+    "rtmr0": "hex_96_chars",
+    "rtmr1": "hex_96_chars",
+    "rtmr2": "hex_96_chars",
+    "rtmr3": "hex_96_chars",
+    "debug_allowed": false,
+    "minimum_tcb": {
+      "seam_svn": 3,
+      "tee_tcb_svn": "hex_32_chars"
+    },
+    "platform_constraints": {
+      "allowed_vendor_ids": ["hex_32_chars"],
+      "mr_seam": "hex_96_chars",
+      "mrsigner_seam": "hex_96_chars",
+      "allowed_cpu_models": [
+        {"family": 6, "model": 143, "stepping": null}
+      ]
     }
-
-    mapping(string => mapping(bytes32 => Measurement)) public measurements;
-
-    function getMeasurement(
-        string memory namespace,
-        bytes32 measurementHash
-    ) external view returns (Measurement memory);
+  }
 }
 ```
 
-**Rust Client**:
+| Field | Description |
+|-------|-------------|
+| `rtmr0-3` | 48-byte Runtime Measurement Registers extended via `SHA384(RTMR[i] \|\| data)` |
+| `debug_allowed` | Allow debug TDs (default: `false`) |
+| `minimum_tcb.seam_svn` | **[Optional]** Minimum TDX module SVN |
+| `minimum_tcb.tee_tcb_svn` | **[Optional]** Minimum 16-byte TEE TCB SVN array |
+| `platform_constraints.allowed_vendor_ids` | **[Optional]** Restrict to specific vendor GUIDs |
+| `platform_constraints.mr_seam` | **[Optional]** Require specific TDX module measurement |
+| `platform_constraints.mrsigner_seam` | **[Optional]** Require specific TDX module signer (Intel) |
+| `platform_constraints.allowed_cpu_models` | **[Optional]** Restrict to specific CPU family/model/stepping |
 
-```rust
-let contract_addr = "0x1234...5678";
-let namespace = keccak256("guardian");
-let measurement_hash = sha256(&[rtmr0, rtmr1, rtmr2, rtmr3].concat());
+### SEV-SNP Measurement
 
-let measurement: TrustedMeasurement = ethereumRPC
-    .provider
-    .execute(contract_addr.getMeasurement("guardian", measurement_hash))
-    .await?
-    .into();
-
-if measurement.revoked {
-    return Err("Measurement revoked");
+```json
+{
+  "sev_snp": {
+    "measurement": "hex_96_chars",
+    "host_data": "hex_64_chars",
+    "debug_allowed": false,
+    "minimum_tcb": {
+      "bootloader_svn": 3,
+      "tee_svn": 0,
+      "snp_svn": 11,
+      "microcode_svn": 209
+    },
+    "platform_constraints": {
+      "allowed_chip_ids": ["hex_128_chars"],
+      "allowed_cpu_models": [
+        {"family": 25, "model": 1, "stepping": null}
+      ],
+      "require_smt_disabled": true,
+      "required_vmpl": 0,
+      "id_key_digest": "hex_96_chars",
+      "author_key_digest": "hex_96_chars"
+    }
+  }
 }
 ```
 
-### HTTP Measurement Registry
+| Field | Description |
+|-------|-------------|
+| `measurement` | 48-byte SHA-384 launch digest computed during SNP_LAUNCH_UPDATE |
+| `host_data` | 32-byte hypervisor-provided data (e.g., container image digest, policy hash) |
+| `debug_allowed` | **[Optional]** Allow debug guests (default: `false`) |
+| `minimum_tcb.*_svn` | **[Optional]** Minimum SVN for bootloader, TEE, SNP firmware, microcode |
+| `platform_constraints.allowed_chip_ids` | **[Optional]** Restrict to specific physical CPUs (64-byte fused IDs) |
+| `platform_constraints.allowed_cpu_models` | **[Optional]** Restrict to specific AMD CPU family/model/stepping |
+| `platform_constraints.require_smt_disabled` | **[Optional]** Require hyperthreading off (side-channel mitigation) |
+| `platform_constraints.required_vmpl` | **[Optional]** Required VM privilege level (0=most privileged) |
+| `platform_constraints.id_key_digest` | **[Optional]** Required ID signing key digest (SHA-384) |
+| `platform_constraints.author_key_digest` | **[Optional]** Required author signing key digest (SHA-384) |
 
-**API**:
+**Note on SEV-SNP identity**: The attestation report includes `REPORT_ID` (32 bytes), a per-VM unique identifier generated by AMD PSP firmware at guest creation. This provides automatic per-instance uniqueness without application intervention. REPORT_ID **persists across warm reboots** (guest OS restart) but changes on cold boot (VM termination + relaunch). `CHIP_ID` (64 bytes) is fused per physical CPU and stable across all reboots. Hypervisors may mask CHIP_ID (set to zeros) for privacy. See `docs/tee-platform-identification.md` for field population details.
+
+### Common Types
+
+**CpuModel** - Used by both platforms:
+```json
+{"family": 6, "model": 143, "stepping": null}
+```
+- `stepping: null` matches any stepping
+
+**Optional fields**: All `minimum_tcb` and `platform_constraints` fields are optional. Omitted fields are not enforced.
+
+## HTTP API
+
+### Get Measurement
 
 ```
 GET /measurements/{namespace}/{measurement_hash}
 
-Response (200):
-{
-  "namespace": "guardian",
-  "rtmr0": "hex_96_chars",
-  "rtmr1": "hex_96_chars",
-  "rtmr2": "hex_96_chars",
-  "rtmr3": "hex_96_chars",
-  "revoked": false
-}
-
-Response (404):
-{
-  "error": "Measurement not found"
-}
+Response (200): Measurement object (see schema above)
+Response (404): {"error": "Measurement not found"}
 ```
 
-**Rust Client**:
-
-```rust
-let url = format!(
-    "{}/measurements/{}/{}",
-    registry_url,
-    namespace,
-    hex::encode(measurement_hash)
-);
-
-let measurement: TrustedMeasurement = reqwest::get(&url)
-    .await?
-    .json()
-    .await?
-    .into();
-
-if measurement.revoked {
-    return Err("Measurement revoked");
-}
-```
-
-
-## Node Discovery Protocol
-
-Provides initial bootstrap IPs for cluster formation. Nodes use these IPs to discover the cluster, then use peer exchange (PEX) for ongoing discovery.
-
-### Data Structure
-
-```rust
-struct BootstrapNode {
-    ip_address: IpAddr,
-    raft_port: u16,
-    api_port: u16,
-}
-```
-
-### Ethereum-Backed Registry
-
-**Contract Interface**:
-
-```solidity
-contract GuardianRegistry {
-    struct NodeEndpoint {
-        uint32 ipAddress;  // 4 bytes (IPv4)
-        uint16 raftPort;
-        uint16 apiPort;
-    }
-
-    NodeEndpoint[] public nodeEndpoints;
-
-    function getNodes() external view returns (NodeEndpoint[] memory);
-}
-```
-
-### HTTP Measurement Registry
-
-**API**:
+### Get Bootstrap Nodes
 
 ```
-GET /nodes
+GET /nodes?namespace={namespace}
 
 Response (200):
 {
   "nodes": [
-    {
-      "ip_address": "192.168.100.10",
-      "raft_port": 8444,
-      "api_port": 8443
-    },
-    {
-      "ip_address": "192.168.100.11",
-      "raft_port": 8444,
-      "api_port": 8443
-    }
+    {"ip_address": "192.168.100.10", "raft_port": 8444, "api_port": 8443}
   ]
 }
 ```
 
+## Verification Logic
 
-## Bootstrap Flow
+Verification checks are performed in order. All checks must pass.
 
-### 1. Node Startup
+### Common Checks (Both Platforms)
 
-```rust
-// Generate attestation
-let attestation = TdxAttestation::generate(&[0u8; 64])?;
+1. **Measurement match**: RTMRs (TDX) or launch measurement (SEV-SNP) must match exactly
+2. **Debug check**: If attestation has debug enabled and `debug_allowed: false`, reject
+3. **TCB check**: Each specified `minimum_tcb` component must be `<=` the attestation's value
+4. **CPU model check**: If `allowed_cpu_models` specified, attestation must match one entry
 
-// Compute measurement hash
-let measurement_hash = sha256(&[
-    attestation.rtmr_state.rtmr0,
-    attestation.rtmr_state.rtmr1,
-    attestation.rtmr_state.rtmr2,
-    attestation.rtmr_state.rtmr3,
-].concat());
-```
+### Platform-Specific Checks
 
-### 2. Verify Measurement
+**TDX only:**
+- `allowed_vendor_ids`: Attestation vendor_id must be in list
+- `mr_seam` / `mrsigner_seam`: Must match exactly if specified
 
-```rust
-// Query registry
-let measurement = registry.get_measurement(namespace, measurement_hash).await?;
+**SEV-SNP only:**
+- `allowed_chip_ids`: Attestation chip_id must be in list (skipped if chip_id is masked/zeros)
+- `require_smt_disabled`: Platform must have SMT off
+- `required_vmpl`: Attestation VMPL must match
+- `id_key_digest` / `author_key_digest`: Must match exactly if specified
+- `host_data`: Must match if specified in measurement
 
-if measurement.revoked {
-    panic!("Measurement revoked, cannot join cluster");
-}
+### Verification Errors
 
-// Measurement approved, proceed
-```
-
-### 3. Discover Bootstrap Nodes
-
-```rust
-// Get initial node list
-let bootstrap_nodes = registry.get_nodes(namespace).await?;
-
-if bootstrap_nodes.is_empty() {
-    // First node in cluster
-    raft.initialize({self}).await?;
-} else {
-    // Join existing cluster
-    for node in bootstrap_nodes {
-        router.add_node(node.ip_address, node.raft_port).await;
-    }
-
-    // Standard RAFT join with attestation
-    let leader = discover_leader(&router).await?;
-    raft.join_cluster(leader).await?;
-}
-```
-
-### 4. Ongoing Discovery
-
-After bootstrap, nodes use peer exchange (PEX) for discovery:
-
-```rust
-// Every 30 seconds, ask random peer for their peer list
-let peers = router.pex_request(random_peer).await?;
-
-// Add new peers discovered via PEX
-for peer in peers {
-    router.add_node(peer.id, peer.address).await;
-}
-```
-
-**Note**: Registry is only used for initial bootstrap. PEX handles ongoing peer discovery.
-
-## Configuration
-
-### Ethereum Registry
-
-```bash
-export MEASUREMENT_REGISTRY_TYPE=ethereum
-export MEASUREMENT_REGISTRY_CONTRACT=0x1234567890abcdef...
-export ETH_RPC_URL=https://mainnet.infura.io/v3/YOUR_KEY
-export MEASUREMENT_NAMESPACE=guardian-mainnet
-```
-
-### HTTP Registry
-
-```bash
-export MEASUREMENT_REGISTRY_TYPE=http
-export MEASUREMENT_REGISTRY_URL=http://registry.example.com:9000
-export MEASUREMENT_NAMESPACE=guardian-mainnet
-```
-
-## Security Model
-
-### Measurement Verification
-
-**Threat**: Unauthorized node joins cluster
-
-**Mitigation**: Node must have measurement hash in registry. Registry is controlled by admin multi-sig.
-
-**Attack Surface**:
-- Ethereum: Byzantine fault tolerant, requires admin key compromise
-- HTTP: Requires registry compromise or MITM
-
-### Node Discovery
-
-**Threat**: Malicious node in bootstrap list
-
-**Attack**: Attacker adds their IP to registry
-
-**Mitigation**: Bootstrap IPs are just initial contacts. Nodes must still pass attestation verification during RAFT join. Even if bootstrap node is malicious, it cannot join cluster without approved measurement.
-
-**Trust Model**:
-- Registry provides initial IPs (unverified)
-- Nodes verify each other via attestation during RAFT join
-- Malicious bootstrap node can only DoS discovery, not compromise cluster
+| Error | Cause |
+|-------|-------|
+| `MeasurementMismatch` | RTMRs or launch measurement don't match |
+| `DebugModeNotAllowed` | Debug enabled but `debug_allowed: false` |
+| `TcbTooOld` | TCB component below minimum (includes component name) |
+| `CpuModelNotAllowed` | CPU family/model/stepping not in allowed list |
+| `VendorNotAllowed` | Vendor ID not in allowed list (TDX) |
+| `SmtMustBeDisabled` | SMT enabled but `require_smt_disabled: true` (SEV-SNP) |
+| `VmplMismatch` | VMPL doesn't match required value (SEV-SNP) |
 
 ## Administrative Operations
 
-Node operators do not perform these operations. These are performed by cluster administrators out-of-band.
+### Register Measurement
 
-### Approve Measurement
-
-**Purpose**: Allow nodes with this measurement to join
-
-**Ethereum**:
-```solidity
-// Multi-sig transaction
-registry.approveMeasurement(
-    namespace,
-    rtmr0,
-    rtmr1,
-    rtmr2,
-    rtmr3
-);
-```
-
-**HTTP**:
 ```bash
-# Admin adds to registry database
-redis-cli HSET measurements:guardian-mainnet:0xabc123... \
-  rtmr0 "..." \
-  rtmr1 "..." \
-  rtmr2 "..." \
-  rtmr3 "..." \
-  approved_at "1705334400" \
-  revoked "false"
+curl -X POST https://registry/measurements/{namespace} \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{ "platform": "tdx", "data": { "tdx": { ... } } }'
 ```
 
 ### Revoke Measurement
 
-**Purpose**: Remove compromised measurement from cluster
-
-**Ethereum**:
-```solidity
-// Multi-sig transaction
-registry.revokeMeasurement(namespace, measurementHash);
-```
-
-**HTTP**:
 ```bash
-# Admin updates registry
-redis-cli HSET measurements:guardian-mainnet:0xabc123... revoked "true"
+curl -X DELETE https://registry/measurements/{namespace}/{measurement_hash} \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
 ```
 
-**Effect**: Nodes query registry every 5 minutes. Within 5 minutes, all nodes with revoked measurement are excluded from discovery.
+Nodes query the registry every 5 minutes. Revoked measurements are detected within 5 minutes.
 
 ### Add Bootstrap Node
 
-**Purpose**: Add IP to bootstrap list
-
-**Ethereum**:
-```solidity
-registry.addNode(namespace, ipAddress, raftPort, apiPort);
-```
-
-**HTTP**:
 ```bash
-redis-cli RPUSH nodes:guardian-mainnet \
-  '{"ip_address":"192.168.100.10","raft_port":8444,"api_port":8443}'
+curl -X POST https://registry/nodes \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -d '{"namespace": "guardian", "ip_address": "192.168.100.10", "raft_port": 8444, "api_port": 8443}'
 ```
 
-### Remove Bootstrap Node
+## Security Model
 
-**Ethereum**:
-```solidity
-registry.removeNode(namespace, index);
-```
+**Measurement Verification**: Nodes must have their measurement hash in the registry to join. Registry is controlled by admin multi-sig.
 
-**HTTP**:
-```bash
-redis-cli LREM nodes:guardian-mainnet 1 \
-  '{"ip_address":"192.168.100.10","raft_port":8444,"api_port":8443}'
-```
+**Node Discovery**: Bootstrap IPs are unverified initial contacts. Nodes verify each other via attestation during RAFT join. Malicious bootstrap nodes can only DoS discovery, not compromise the cluster.
 
-## Implementation Notes
+**Error Handling**:
+- Registry unavailable for measurement verification: Node cannot start (fail closed)
+- Registry unavailable for node discovery: Use cached IPs + PEX (degrade gracefully)
 
-### Measurement Hash Computation
-
-```rust
-use sha2::{Sha256, Digest};
-
-fn compute_measurement_hash(rtmr_state: &RtmrState) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(&rtmr_state.rtmr0);
-    hasher.update(&rtmr_state.rtmr1);
-    hasher.update(&rtmr_state.rtmr2);
-    hasher.update(&rtmr_state.rtmr3);
-    hasher.finalize().into()
-}
-```
-
-### Registry Query Interval
-
-Nodes query the registry every 5 minutes to detect revocations:
-
-```rust
-loop {
-    tokio::time::sleep(Duration::from_secs(300)).await;
-
-    // Re-verify our measurement
-    let measurement = registry.get_measurement(namespace, our_hash).await?;
-    if measurement.revoked {
-        panic!("Our measurement was revoked, exiting");
-    }
-
-    // Discover new bootstrap nodes
-    let nodes = registry.get_nodes(namespace).await?;
-    for node in nodes {
-        router.try_add_node(node).await;
-    }
-}
-```
-
-### Error Handling
-
-If registry is unavailable:
-- Measurement verification: Node cannot start (fail closed)
-- Node discovery: Node uses cached bootstrap IPs + PEX (degrade gracefully)
-
-```rust
-match registry.get_measurement(namespace, hash).await {
-    Ok(m) if !m.revoked => { /* proceed */ }
-    Ok(m) if m.revoked => panic!("Measurement revoked"),
-    Err(e) => panic!("Cannot verify measurement: {}", e),
-}
-
-match registry.get_nodes(namespace).await {
-    Ok(nodes) => bootstrap_from(nodes).await,
-    Err(e) => {
-        warn!("Registry unavailable: {}", e);
-        bootstrap_from_cache().await  // Use last known good state
-    }
-}
-```
-
-## FAQ
-
-**Q: What happens if registry goes offline?**
-
-A: New nodes cannot verify measurements and will not start. Existing nodes continue operating until the 24 hour
-attestation validity expires and nodes re-verify their peers
-
-**Q: How often do nodes query the registry?**
-
-A: Every 5 minutes for measurement verification and node discovery updates.  If a measurment is revoked,
-it can take a max of 5 minutes for the nodes to detect the revoked measurement and drop any peers
-with invalid attestations.
-
-**Q: How are measurements extracted from VMs?**
-
-A: Boot VM in TDX mode, SSH in, run `/bin/tdx-info` which reads RTMRs from `/dev/tdx_guest`.
-
-**Q: What if two nodes have the same measurement?**
-
-A: Normal. Measurement identifies software configuration, not node identity. Multiple nodes can run the same build.

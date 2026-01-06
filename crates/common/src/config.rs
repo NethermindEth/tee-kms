@@ -67,11 +67,6 @@ pub const GOSSIP_MAX_PEERS_PER_MESSAGE: usize = 50;
 /// Maximum age of advertisements to accept (hours)
 pub const GOSSIP_MAX_ADVERTISEMENT_AGE_HOURS: u64 = 24;
 
-// ========== IP Blacklist Configuration ==========
-
-/// Duration to blacklist IPs after attestation failure (seconds)
-pub const IP_BLACKLIST_DURATION_SECS: u64 = 86400; // 24 hours
-
 // ========== Node Keypair Configuration ==========
 
 /// Path to node keypair file for signing gossip advertisements

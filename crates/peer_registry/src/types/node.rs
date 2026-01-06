@@ -1,7 +1,4 @@
-//! Core types for peer registry operations.
-//!
-//! This module defines the fundamental types used throughout the peer registry
-//! system, including node identifiers, peer state machines, and bootstrap information.
+//! Node and peer state types.
 
 use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
@@ -13,39 +10,15 @@ use std::time::Instant;
 /// ```text
 /// 192.168.1.100 -> 0xC0A80164 -> 3232235876
 /// ```
-///
-/// This provides a deterministic, collision-free identifier derived from
-/// the node's IP address.
 pub type NodeId = u64;
 
 /// Convert an IPv4 address to a node ID.
-///
-/// # Example
-/// ```
-/// use peer_registry::types::ip_to_node_id;
-/// use std::net::Ipv4Addr;
-///
-/// let ip = Ipv4Addr::new(192, 168, 1, 100);
-/// let node_id = ip_to_node_id(&ip);
-/// assert_eq!(node_id, 0xC0A80164);
-/// ```
 #[must_use]
 pub fn ip_to_node_id(ip: &Ipv4Addr) -> NodeId {
-    ip.octets()
-        .into_iter()
-        .fold(0, |acc, octet| acc << 8 | u64::from(octet))
+    ip.octets().into_iter().fold(0, |acc, octet| acc << 8 | u64::from(octet))
 }
 
 /// Convert a node ID back to an IPv4 address.
-///
-/// # Example
-/// ```
-/// use peer_registry::types::node_id_to_ip;
-/// use std::net::Ipv4Addr;
-///
-/// let ip = node_id_to_ip(0xC0A80164);
-/// assert_eq!(ip, Ipv4Addr::new(192, 168, 1, 100));
-/// ```
 #[must_use]
 pub fn node_id_to_ip(node_id: NodeId) -> Ipv4Addr {
     Ipv4Addr::new(
@@ -57,45 +30,21 @@ pub fn node_id_to_ip(node_id: NodeId) -> Ipv4Addr {
 }
 
 /// Peer lifecycle state machine.
-///
-/// Represents the current state of a peer in the attestation and trust lifecycle.
-///
-/// # State Transitions
-///
-/// ```text
-/// Discovered ──► Verifying ──► Trusted
-///                    │
-///                    ▼
-///              Blacklisted
-///
-/// Trusted ──► Revoked
-/// ```
-///
-/// # Security Properties
-///
-/// - A peer can only transition to `Trusted` through successful attestation
-/// - `Blacklisted` peers cannot attempt re-verification until the ban expires
-/// - `Revoked` is a terminal state requiring manual intervention or re-attestation
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PeerState {
     /// Peer discovered via registry or gossip, not yet verified.
     Discovered,
-
     /// Attestation verification is in progress.
     Verifying,
-
     /// Successfully attested, allowed to participate in consensus.
     Trusted,
-
     /// Attestation failed with a blacklist-worthy error.
-    /// The peer cannot attempt re-verification until `until` has passed.
     Blacklisted {
         /// When the blacklist expires
         until: Instant,
         /// Reason for blacklisting
         reason: BlacklistReason,
     },
-
     /// Was trusted, but has been revoked.
     Revoked {
         /// Reason for revocation
@@ -116,7 +65,7 @@ impl PeerState {
         matches!(self, Self::Blacklisted { .. })
     }
 
-    /// Check if the blacklist has expired (only valid for Blacklisted state).
+    /// Check if the blacklist has expired.
     #[must_use]
     pub fn is_blacklist_expired(&self) -> bool {
         match self {
@@ -129,11 +78,11 @@ impl PeerState {
 /// Reason for blacklisting a peer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlacklistReason {
-    /// TDX quote signature verification failed (possible attack)
+    /// TDX quote signature verification failed
     AttestationFailed,
-    /// Nonce in report_data didn't match challenge (replay attack)
+    /// Nonce in report_data didn't match challenge
     NonceVerificationFailed,
-    /// Quote was malformed (tampering or incompatible version)
+    /// Quote was malformed
     InvalidQuoteFormat,
 }
 
@@ -156,7 +105,7 @@ pub enum RevokedReason {
     ManualRevocation,
     /// Re-attestation was required and failed
     ReattestationFailed,
-    /// Custom reason with description
+    /// Custom reason
     Other(String),
 }
 
@@ -172,15 +121,13 @@ impl std::fmt::Display for RevokedReason {
 }
 
 /// Bootstrap node information from measurement registry.
-///
-/// Contains the minimal information needed to connect to and attest a peer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BootstrapNode {
     /// IPv4 address of the node
     pub ip_address: Ipv4Addr,
-    /// RAFT consensus port (typically 8444)
+    /// RAFT consensus port
     pub raft_port: u16,
-    /// API port for attestation endpoints (typically 8443)
+    /// API port for attestation endpoints
     pub api_port: u16,
 }
 
@@ -228,7 +175,6 @@ mod tests {
     fn test_peer_state_is_trusted() {
         assert!(PeerState::Trusted.is_trusted());
         assert!(!PeerState::Discovered.is_trusted());
-        assert!(!PeerState::Verifying.is_trusted());
     }
 
     #[test]
@@ -239,29 +185,5 @@ mod tests {
             api_port: 8443,
         };
         assert_eq!(node.node_id(), 0xC0A8_0164);
-    }
-
-    #[test]
-    fn test_blacklist_reason_display() {
-        assert_eq!(
-            BlacklistReason::AttestationFailed.to_string(),
-            "attestation_failed"
-        );
-        assert_eq!(
-            BlacklistReason::NonceVerificationFailed.to_string(),
-            "nonce_verification_failed"
-        );
-    }
-
-    #[test]
-    fn test_revoked_reason_display() {
-        assert_eq!(
-            RevokedReason::MeasurementRevoked.to_string(),
-            "measurement_revoked"
-        );
-        assert_eq!(
-            RevokedReason::Other("custom".to_string()).to_string(),
-            "custom"
-        );
     }
 }

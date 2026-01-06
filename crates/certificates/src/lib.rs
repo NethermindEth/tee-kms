@@ -5,6 +5,7 @@
 //! - Certificate issuance for TEE nodes in external namespaces
 //! - Certificate revocation and tracking
 //! - Namespace-specific identity management
+//! - TDX quote certificate chain parsing and display
 //!
 //! ## Design Notes
 //!
@@ -36,9 +37,15 @@
 //! - OCSP responder for real-time revocation checks
 
 mod error;
+mod quote_certs;
+mod quote_certs_parse;
 mod types;
 
 pub use error::{CertificateError, CertificateResult};
+pub use quote_certs::{
+    CertChain, CertDataType, CertInfo, QuoteSignature, QuoteSignatureError, SgxExtension,
+};
+pub use quote_certs_parse::parse_quote_signature;
 pub use types::{
     Certificate, CertificateRequest, CertificateStatus, IssuedCertificate, Namespace,
     NamespaceConfig, RevocationReason,
@@ -49,6 +56,7 @@ pub use types::{
 pub const GUARDIAN_NAMESPACE: &str = "guardian";
 
 /// Check if a namespace name is reserved
+#[must_use]
 pub fn is_reserved_namespace(name: &str) -> bool {
     name == GUARDIAN_NAMESPACE
 }

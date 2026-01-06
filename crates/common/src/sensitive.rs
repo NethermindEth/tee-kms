@@ -105,17 +105,13 @@ mod tests {
 
     #[test]
     fn test_sensitive_new() {
-        let secret = Sensitive::new(TestSecret {
-            data: vec![1, 2, 3],
-        });
+        let secret = Sensitive::new(TestSecret { data: vec![1, 2, 3] });
         assert_eq!(secret.expose().data, vec![1, 2, 3]);
     }
 
     #[test]
     fn test_sensitive_debug_redacts() {
-        let secret = Sensitive::new(TestSecret {
-            data: vec![1, 2, 3],
-        });
+        let secret = Sensitive::new(TestSecret { data: vec![1, 2, 3] });
         let debug_str = format!("{:?}", secret);
         assert_eq!(debug_str, "Sensitive<REDACTED>");
         assert!(!debug_str.contains("1"));
@@ -125,28 +121,22 @@ mod tests {
 
     #[test]
     fn test_sensitive_expose_mut() {
-        let mut secret = Sensitive::new(TestSecret {
-            data: vec![1, 2, 3],
-        });
+        let mut secret = Sensitive::new(TestSecret { data: vec![1, 2, 3] });
         secret.expose_mut().data.push(4);
         assert_eq!(secret.expose().data, vec![1, 2, 3, 4]);
     }
 
     #[test]
     fn test_sensitive_into_inner() {
-        let secret = Sensitive::new(TestSecret {
-            data: vec![1, 2, 3],
-        });
+        let secret = Sensitive::new(TestSecret { data: vec![1, 2, 3] });
         let inner = secret.into_inner();
         assert_eq!(inner.data, vec![1, 2, 3]);
     }
 
     #[test]
     fn test_sensitive_prevents_logging() {
-        let secret = Sensitive::new(TestSecret {
-            data: vec![42, 43, 44],
-        });
-        
+        let secret = Sensitive::new(TestSecret { data: vec![42, 43, 44] });
+
         // This should compile and not expose the secret
         let log_output = format!("Got secret: {:?}", secret);
         assert!(!log_output.contains("42"));

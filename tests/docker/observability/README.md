@@ -22,5 +22,5 @@ The scrape configuration is managed dynamically based on which clusters are acti
 
 ## Log Shipping
 
-Guardian VMs are configured to ship logs to OpenObserve via the Loki-compatible
-HTTP endpoint at `http://172.20.0.2:5080/api/default/loki/api/v1/push`.
+Guardian VMs are configured to ship logs to OpenObserve via the 
+HTTP endpoint at `http://172.20.0.2:5080/api/default/guardian_logs/_json`.

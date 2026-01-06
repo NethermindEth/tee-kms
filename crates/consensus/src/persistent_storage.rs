@@ -239,7 +239,10 @@ impl PersistentGuardianStore {
         if vote_path.exists() {
             let data = read_file(&vote_path)?;
             let persisted: PersistedVote = bincode::deserialize(&data).map_err(|e| {
-                io::Error::new(io::ErrorKind::InvalidData, format!("Failed to deserialize vote: {}", e))
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Failed to deserialize vote: {}", e),
+                )
             })?;
             log_inner.vote = Some(persisted.vote);
             debug!("Loaded vote from disk");
@@ -271,12 +274,13 @@ impl PersistentGuardianStore {
 
                 if let Some(index) = parse_log_index(&filename_str) {
                     let data = read_file(&entry.path())?;
-                    let persisted: PersistedLogEntry = bincode::deserialize(&data).map_err(|e| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!("Failed to deserialize log entry {}: {}", index, e),
-                        )
-                    })?;
+                    let persisted: PersistedLogEntry =
+                        bincode::deserialize(&data).map_err(|e| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("Failed to deserialize log entry {}: {}", index, e),
+                            )
+                        })?;
 
                     if persisted.index != index {
                         return Err(io::Error::new(
@@ -336,10 +340,8 @@ impl PersistentGuardianStore {
                 })?;
             let snapshot_data = read_file(&snapshot_data_path)?;
 
-            *self.state_machine.current_snapshot.write().await = Some(StoredSnapshot {
-                meta: persisted_meta.meta,
-                data: snapshot_data,
-            });
+            *self.state_machine.current_snapshot.write().await =
+                Some(StoredSnapshot { meta: persisted_meta.meta, data: snapshot_data });
             debug!("Loaded snapshot from disk");
         }
 
@@ -375,10 +377,7 @@ impl PersistentGuardianStore {
     /// Persist a log entry to disk (without fsync - callback will handle durability)
     async fn persist_log_entry(&self, entry: &Entry<TypeConfig>) -> io::Result<()> {
         let index = entry.get_log_id().index;
-        let persisted = PersistedLogEntry {
-            index,
-            entry: entry.clone(),
-        };
+        let persisted = PersistedLogEntry { index, entry: entry.clone() };
         let data = bincode::serialize(&persisted)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
         atomic_write(&self.log_entry_path(index), &data, false)
@@ -432,11 +431,7 @@ impl RaftLogReader<TypeConfig> for PersistentGuardianStore {
         range: RB,
     ) -> Result<Vec<Entry<TypeConfig>>, StorageError<NodeId>> {
         let log_inner = self.log.lock().await;
-        Ok(log_inner
-            .log
-            .range(range)
-            .map(|(_, val)| val.clone())
-            .collect())
+        Ok(log_inner.log.range(range).map(|(_, val)| val.clone()).collect())
     }
 }
 
@@ -449,18 +444,11 @@ impl RaftLogStorage<TypeConfig> for PersistentGuardianStore {
 
     async fn get_log_state(&mut self) -> Result<LogState<TypeConfig>, StorageError<NodeId>> {
         let log_inner = self.log.lock().await;
-        let last = log_inner
-            .log
-            .iter()
-            .next_back()
-            .map(|(_, ent)| ent.get_log_id().clone());
+        let last = log_inner.log.iter().next_back().map(|(_, ent)| ent.get_log_id().clone());
         let last_purged = log_inner.last_purged_log_id.clone();
         let last = last.or(last_purged.clone());
 
-        Ok(LogState {
-            last_purged_log_id: last_purged,
-            last_log_id: last,
-        })
+        Ok(LogState { last_purged_log_id: last_purged, last_log_id: last })
     }
 
     async fn save_committed(
@@ -468,9 +456,7 @@ impl RaftLogStorage<TypeConfig> for PersistentGuardianStore {
         committed: Option<LogId<NodeId>>,
     ) -> Result<(), StorageError<NodeId>> {
         // Persist to disk first
-        self.persist_committed(committed.clone())
-            .await
-            .map_err(|e| StorageIOError::write(&e))?;
+        self.persist_committed(committed.clone()).await.map_err(|e| StorageIOError::write(&e))?;
 
         // Update in-memory cache
         self.log.lock().await.committed = committed;
@@ -483,9 +469,7 @@ impl RaftLogStorage<TypeConfig> for PersistentGuardianStore {
 
     async fn save_vote(&mut self, vote: &Vote<NodeId>) -> Result<(), StorageError<NodeId>> {
         // Persist to disk first (with fsync - RAFT correctness requirement)
-        self.persist_vote(vote)
-            .await
-            .map_err(|e| StorageIOError::write(&e))?;
+        self.persist_vote(vote).await.map_err(|e| StorageIOError::write(&e))?;
 
         // Update in-memory cache
         self.log.lock().await.vote = Some(vote.clone());
@@ -509,9 +493,7 @@ impl RaftLogStorage<TypeConfig> for PersistentGuardianStore {
         // Write entries to disk and memory
         for entry in entries {
             // Persist to disk (without fsync)
-            self.persist_log_entry(&entry)
-                .await
-                .map_err(|e| StorageIOError::write(&e))?;
+            self.persist_log_entry(&entry).await.map_err(|e| StorageIOError::write(&e))?;
 
             // Add to in-memory cache
             log_inner.log.insert(entry.get_log_id().index, entry);
@@ -521,9 +503,7 @@ impl RaftLogStorage<TypeConfig> for PersistentGuardianStore {
         drop(log_inner);
 
         // Fsync and notify callback
-        self.fsync_log_entries()
-            .await
-            .map_err(|e| StorageIOError::write(&e))?;
+        self.fsync_log_entries().await.map_err(|e| StorageIOError::write(&e))?;
         callback.log_io_completed(Ok(()));
 
         Ok(())
@@ -533,18 +513,12 @@ impl RaftLogStorage<TypeConfig> for PersistentGuardianStore {
         let mut log_inner = self.log.lock().await;
 
         // Collect keys to remove
-        let keys: Vec<u64> = log_inner
-            .log
-            .range(log_id.index..)
-            .map(|(k, _)| *k)
-            .collect();
+        let keys: Vec<u64> = log_inner.log.range(log_id.index..).map(|(k, _)| *k).collect();
 
         // Remove from memory and disk
         for key in keys {
             log_inner.log.remove(&key);
-            self.delete_log_entry(key)
-                .await
-                .map_err(|e| StorageIOError::write(&e))?;
+            self.delete_log_entry(key).await.map_err(|e| StorageIOError::write(&e))?;
         }
 
         Ok(())
@@ -557,18 +531,12 @@ impl RaftLogStorage<TypeConfig> for PersistentGuardianStore {
         log_inner.last_purged_log_id = Some(log_id.clone());
 
         // Collect keys to remove
-        let keys: Vec<u64> = log_inner
-            .log
-            .range(..=log_id.index)
-            .map(|(k, _)| *k)
-            .collect();
+        let keys: Vec<u64> = log_inner.log.range(..=log_id.index).map(|(k, _)| *k).collect();
 
         // Remove from memory and disk
         for key in keys {
             log_inner.log.remove(&key);
-            self.delete_log_entry(key)
-                .await
-                .map_err(|e| StorageIOError::write(&e))?;
+            self.delete_log_entry(key).await.map_err(|e| StorageIOError::write(&e))?;
         }
 
         Ok(())
@@ -600,16 +568,9 @@ impl RaftSnapshotBuilder<TypeConfig> for Arc<StateMachineStore> {
             format!("--{}", snapshot_idx)
         };
 
-        let meta = SnapshotMeta {
-            last_log_id: last_applied_log,
-            last_membership,
-            snapshot_id,
-        };
+        let meta = SnapshotMeta { last_log_id: last_applied_log, last_membership, snapshot_id };
 
-        let snapshot = StoredSnapshot {
-            meta: meta.clone(),
-            data: data.clone(),
-        };
+        let snapshot = StoredSnapshot { meta: meta.clone(), data: data.clone() };
 
         // Persist snapshot to disk
         let snapshot_dir = self.root.join(SNAPSHOT_DIR);
@@ -622,10 +583,7 @@ impl RaftSnapshotBuilder<TypeConfig> for Arc<StateMachineStore> {
 
         *self.current_snapshot.write().await = Some(snapshot);
 
-        Ok(Snapshot {
-            meta,
-            snapshot: Box::new(Cursor::new(data)),
-        })
+        Ok(Snapshot { meta, snapshot: Box::new(Cursor::new(data)) })
     }
 }
 
@@ -639,17 +597,11 @@ impl RaftStateMachine<TypeConfig> for Arc<StateMachineStore> {
     async fn applied_state(
         &mut self,
     ) -> Result<
-        (
-            Option<LogId<NodeId>>,
-            StoredMembership<NodeId, openraft::BasicNode>,
-        ),
+        (Option<LogId<NodeId>>, StoredMembership<NodeId, openraft::BasicNode>),
         StorageError<NodeId>,
     > {
         let state_machine = self.state_machine.read().await;
-        Ok((
-            state_machine.last_applied_log,
-            state_machine.last_membership.clone(),
-        ))
+        Ok((state_machine.last_applied_log, state_machine.last_membership.clone()))
     }
 
     async fn apply<I>(&mut self, entries: I) -> Result<Vec<ClusterResponse>, StorageError<NodeId>>
@@ -707,10 +659,7 @@ impl RaftStateMachine<TypeConfig> for Arc<StateMachineStore> {
 
         *self.state_machine.write().await = updated_state_machine;
 
-        let new_snapshot = StoredSnapshot {
-            meta: meta.clone(),
-            data: data.clone(),
-        };
+        let new_snapshot = StoredSnapshot { meta: meta.clone(), data: data.clone() };
 
         // Persist to disk
         let snapshot_dir = self.root.join(SNAPSHOT_DIR);
@@ -759,10 +708,7 @@ impl RaftStateMachine<TypeConfig> for PersistentGuardianStore {
     async fn applied_state(
         &mut self,
     ) -> Result<
-        (
-            Option<LogId<NodeId>>,
-            StoredMembership<NodeId, openraft::BasicNode>,
-        ),
+        (Option<LogId<NodeId>>, StoredMembership<NodeId, openraft::BasicNode>),
         StorageError<NodeId>,
     > {
         Arc::clone(&self.state_machine).applied_state().await
@@ -779,9 +725,7 @@ impl RaftStateMachine<TypeConfig> for PersistentGuardianStore {
     async fn begin_receiving_snapshot(
         &mut self,
     ) -> Result<Box<<TypeConfig as RaftTypeConfig>::SnapshotData>, StorageError<NodeId>> {
-        Arc::clone(&self.state_machine)
-            .begin_receiving_snapshot()
-            .await
+        Arc::clone(&self.state_machine).begin_receiving_snapshot().await
     }
 
     async fn install_snapshot(
@@ -789,9 +733,7 @@ impl RaftStateMachine<TypeConfig> for PersistentGuardianStore {
         meta: &SnapshotMeta<NodeId, openraft::BasicNode>,
         snapshot: Box<<TypeConfig as RaftTypeConfig>::SnapshotData>,
     ) -> Result<(), StorageError<NodeId>> {
-        Arc::clone(&self.state_machine)
-            .install_snapshot(meta, snapshot)
-            .await
+        Arc::clone(&self.state_machine).install_snapshot(meta, snapshot).await
     }
 
     async fn get_current_snapshot(
@@ -835,9 +777,7 @@ mod tests {
     #[tokio::test]
     async fn test_new_store() {
         let dir = tempdir().unwrap();
-        let store = PersistentGuardianStore::new(dir.path().to_path_buf())
-            .await
-            .unwrap();
+        let store = PersistentGuardianStore::new(dir.path().to_path_buf()).await.unwrap();
 
         // Verify directories were created
         assert!(dir.path().join(LOGS_DIR).exists());
@@ -850,18 +790,14 @@ mod tests {
     #[tokio::test]
     async fn test_vote_persistence() {
         let dir = tempdir().unwrap();
-        let mut store = PersistentGuardianStore::new(dir.path().to_path_buf())
-            .await
-            .unwrap();
+        let mut store = PersistentGuardianStore::new(dir.path().to_path_buf()).await.unwrap();
 
         // Save vote
         let vote = Vote::new_committed(5, 1);
         store.save_vote(&vote).await.unwrap();
 
         // Create new store and verify vote was loaded
-        let mut store2 = PersistentGuardianStore::new(dir.path().to_path_buf())
-            .await
-            .unwrap();
+        let mut store2 = PersistentGuardianStore::new(dir.path().to_path_buf()).await.unwrap();
         let loaded_vote = store2.read_vote().await.unwrap();
         assert!(loaded_vote.is_some());
     }
@@ -869,18 +805,14 @@ mod tests {
     #[tokio::test]
     async fn test_committed_persistence() {
         let dir = tempdir().unwrap();
-        let mut store = PersistentGuardianStore::new(dir.path().to_path_buf())
-            .await
-            .unwrap();
+        let mut store = PersistentGuardianStore::new(dir.path().to_path_buf()).await.unwrap();
 
         // Save committed
         let log_id = LogId::new(CommittedLeaderId::new(1, 1), 42);
         store.save_committed(Some(log_id.clone())).await.unwrap();
 
         // Create new store and verify committed was loaded
-        let mut store2 = PersistentGuardianStore::new(dir.path().to_path_buf())
-            .await
-            .unwrap();
+        let mut store2 = PersistentGuardianStore::new(dir.path().to_path_buf()).await.unwrap();
         let loaded = store2.read_committed().await.unwrap();
         assert_eq!(loaded, Some(log_id));
     }
@@ -888,18 +820,14 @@ mod tests {
     #[tokio::test]
     async fn test_log_entry_persistence() {
         let dir = tempdir().unwrap();
-        let mut store = PersistentGuardianStore::new(dir.path().to_path_buf())
-            .await
-            .unwrap();
+        let mut store = PersistentGuardianStore::new(dir.path().to_path_buf()).await.unwrap();
 
         // Append entries using test helper
         let entries = vec![blank_entry(1, 1), blank_entry(1, 2), blank_entry(1, 3)];
         store.append_entries_for_test(entries).await.unwrap();
 
         // Create new store and verify entries were loaded
-        let mut store2 = PersistentGuardianStore::new(dir.path().to_path_buf())
-            .await
-            .unwrap();
+        let mut store2 = PersistentGuardianStore::new(dir.path().to_path_buf()).await.unwrap();
         let loaded = store2.try_get_log_entries(1..=3).await.unwrap();
         assert_eq!(loaded.len(), 3);
         assert_eq!(loaded[0].get_log_id().index, 1);
@@ -910,19 +838,14 @@ mod tests {
     #[tokio::test]
     async fn test_truncate() {
         let dir = tempdir().unwrap();
-        let mut store = PersistentGuardianStore::new(dir.path().to_path_buf())
-            .await
-            .unwrap();
+        let mut store = PersistentGuardianStore::new(dir.path().to_path_buf()).await.unwrap();
 
         // Append entries using test helper
         let entries = vec![blank_entry(1, 1), blank_entry(1, 2), blank_entry(1, 3)];
         store.append_entries_for_test(entries).await.unwrap();
 
         // Truncate from index 2
-        store
-            .truncate(LogId::new(CommittedLeaderId::new(1, 1), 2))
-            .await
-            .unwrap();
+        store.truncate(LogId::new(CommittedLeaderId::new(1, 1), 2)).await.unwrap();
 
         // Verify only entry 1 remains
         let loaded = store.try_get_log_entries(1..=3).await.unwrap();
@@ -937,19 +860,14 @@ mod tests {
     #[tokio::test]
     async fn test_purge() {
         let dir = tempdir().unwrap();
-        let mut store = PersistentGuardianStore::new(dir.path().to_path_buf())
-            .await
-            .unwrap();
+        let mut store = PersistentGuardianStore::new(dir.path().to_path_buf()).await.unwrap();
 
         // Append entries using test helper
         let entries = vec![blank_entry(1, 1), blank_entry(1, 2), blank_entry(1, 3)];
         store.append_entries_for_test(entries).await.unwrap();
 
         // Purge up to index 2
-        store
-            .purge(LogId::new(CommittedLeaderId::new(1, 1), 2))
-            .await
-            .unwrap();
+        store.purge(LogId::new(CommittedLeaderId::new(1, 1), 2)).await.unwrap();
 
         // Verify only entry 3 remains
         let loaded = store.try_get_log_entries(1..=3).await.unwrap();
@@ -960,18 +878,14 @@ mod tests {
     #[tokio::test]
     async fn test_state_machine_persistence() {
         let dir = tempdir().unwrap();
-        let mut store = PersistentGuardianStore::new(dir.path().to_path_buf())
-            .await
-            .unwrap();
+        let mut store = PersistentGuardianStore::new(dir.path().to_path_buf()).await.unwrap();
 
         // Apply membership entry
         let entries = vec![membership_entry(1, 1, vec![1, 2, 3])];
         store.apply(entries).await.unwrap();
 
         // Create new store and verify state machine was loaded
-        let mut store2 = PersistentGuardianStore::new(dir.path().to_path_buf())
-            .await
-            .unwrap();
+        let mut store2 = PersistentGuardianStore::new(dir.path().to_path_buf()).await.unwrap();
         let (last_applied, membership) = store2.applied_state().await.unwrap();
         assert!(last_applied.is_some());
         assert_eq!(last_applied.unwrap().index, 1);
@@ -981,9 +895,7 @@ mod tests {
     #[tokio::test]
     async fn test_snapshot_persistence() {
         let dir = tempdir().unwrap();
-        let mut store = PersistentGuardianStore::new(dir.path().to_path_buf())
-            .await
-            .unwrap();
+        let mut store = PersistentGuardianStore::new(dir.path().to_path_buf()).await.unwrap();
 
         // Apply some entries
         let entries = vec![blank_entry(1, 1)];
@@ -995,9 +907,7 @@ mod tests {
         assert!(snapshot.meta.last_log_id.is_some());
 
         // Create new store and verify snapshot was loaded
-        let mut store2 = PersistentGuardianStore::new(dir.path().to_path_buf())
-            .await
-            .unwrap();
+        let mut store2 = PersistentGuardianStore::new(dir.path().to_path_buf()).await.unwrap();
         let loaded_snapshot = store2.get_current_snapshot().await.unwrap();
         assert!(loaded_snapshot.is_some());
     }

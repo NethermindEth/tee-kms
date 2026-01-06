@@ -14,7 +14,7 @@ lazy_static! {
     pub static ref METRICS_REGISTRY: Registry = Registry::new();
 
     // ========== System Health Metrics ==========
-    
+
     /// Node uptime in seconds
     pub static ref NODE_UPTIME_SECONDS: IntGauge = IntGauge::new(
         "node_uptime_seconds",
@@ -33,9 +33,11 @@ lazy_static! {
 pub fn init_metrics() -> Result<(), Box<dyn std::error::Error>> {
     INIT.call_once(|| {
         // Panic on registration failure since this is a critical setup step
-        METRICS_REGISTRY.register(Box::new(NODE_UPTIME_SECONDS.clone()))
+        METRICS_REGISTRY
+            .register(Box::new(NODE_UPTIME_SECONDS.clone()))
             .expect("Failed to register node_uptime_seconds metric");
-        METRICS_REGISTRY.register(Box::new(LAST_HEALTH_CHECK.clone()))
+        METRICS_REGISTRY
+            .register(Box::new(LAST_HEALTH_CHECK.clone()))
             .expect("Failed to register last_health_check_timestamp metric");
     });
     Ok(())
@@ -60,7 +62,7 @@ mod tests {
         // First call should succeed (or already initialized)
         let result = init_metrics();
         assert!(result.is_ok());
-        
+
         // Second call should also succeed (idempotent)
         let result2 = init_metrics();
         assert!(result2.is_ok());
@@ -78,7 +80,7 @@ mod tests {
         let _ = init_metrics();
         NODE_UPTIME_SECONDS.set(42);
         LAST_HEALTH_CHECK.set(1234567890);
-        
+
         let output = gather_metrics();
         assert!(output.contains("node_uptime_seconds"));
         assert!(output.contains("last_health_check_timestamp"));

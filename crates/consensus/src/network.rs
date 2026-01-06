@@ -176,17 +176,11 @@ impl Router {
     }
 }
 
-
-
 impl RaftNetworkFactory<TypeConfig> for Router {
     type Network = Connection;
 
     async fn new_client(&mut self, target: NodeId, node: &BasicNode) -> Self::Network {
-        Connection {
-            owner: self.clone(),
-            target,
-            target_node: node.clone(),
-        }
+        Connection { owner: self.clone(), target, target_node: node.clone() }
     }
 }
 
@@ -206,9 +200,7 @@ impl RaftNetwork<TypeConfig> for Connection {
         req: AppendEntriesRequest<TypeConfig>,
         _option: RPCOption,
     ) -> Result<AppendEntriesResponse<NodeId>, typ::RPCError> {
-        self.owner
-            .send_rpc(self.target, &self.target_node, "raft-append", req)
-            .await
+        self.owner.send_rpc(self.target, &self.target_node, "raft-append", req).await
     }
 
     async fn install_snapshot(
@@ -216,9 +208,7 @@ impl RaftNetwork<TypeConfig> for Connection {
         req: InstallSnapshotRequest<TypeConfig>,
         _option: RPCOption,
     ) -> Result<InstallSnapshotResponse<NodeId>, typ::RPCError<InstallSnapshotError>> {
-        self.owner
-            .send_rpc(self.target, &self.target_node, "raft-snapshot", req)
-            .await
+        self.owner.send_rpc(self.target, &self.target_node, "raft-snapshot", req).await
     }
 
     async fn vote(
@@ -226,9 +216,7 @@ impl RaftNetwork<TypeConfig> for Connection {
         req: VoteRequest<NodeId>,
         _option: RPCOption,
     ) -> Result<VoteResponse<NodeId>, typ::RPCError> {
-        self.owner
-            .send_rpc(self.target, &self.target_node, "raft-vote", req)
-            .await
+        self.owner.send_rpc(self.target, &self.target_node, "raft-vote", req).await
     }
 }
 
@@ -379,9 +367,7 @@ mod tests {
         let registry = TrustedPeerRegistry::get();
 
         // Mark node 123 as trusted
-        registry
-            .mark_trusted(123, test_addr(123), test_addr(123))
-            .await;
+        registry.mark_trusted(123, test_addr(123), test_addr(123)).await;
 
         // Verify trust check passes
         assert!(registry.is_trusted(123).await);
@@ -394,9 +380,7 @@ mod tests {
         let registry = TrustedPeerRegistry::get();
 
         // Initially trust node 123
-        registry
-            .mark_trusted(123, test_addr(123), test_addr(123))
-            .await;
+        registry.mark_trusted(123, test_addr(123), test_addr(123)).await;
         assert!(registry.is_trusted(123).await);
 
         // Revoke trust
@@ -411,9 +395,7 @@ mod tests {
         let registry = TrustedPeerRegistry::get();
 
         // Add peer via registry
-        registry
-            .mark_trusted(456, test_addr(100), test_addr(100))
-            .await;
+        registry.mark_trusted(456, test_addr(100), test_addr(100)).await;
 
         // Router should see the trusted peer (uses same global singleton)
         assert!(registry.is_trusted(456).await);
@@ -424,9 +406,7 @@ mod tests {
         assert!(TrustedPeerRegistry::get().is_trusted(456).await);
 
         // Verify both routers have independent node maps but shared trust registry
-        router
-            .add_node(1, "192.168.1.1:8444".parse().unwrap())
-            .await;
+        router.add_node(1, "192.168.1.1:8444".parse().unwrap()).await;
         assert_eq!(router.nodes.read().await.len(), 1);
         assert_eq!(router2.nodes.read().await.len(), 0); // Independent node maps
     }

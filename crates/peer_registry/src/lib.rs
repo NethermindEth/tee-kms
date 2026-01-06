@@ -1,88 +1,89 @@
-//! Peer registry utilities for TEE-based distributed systems.
+//! Peer registry for TEE-based distributed systems.
 //!
-//! This crate provides generic, reusable components for managing peer
-//! trust and attestation in TDX-based clusters:
+//! This crate provides platform-agnostic components for managing TEE attestation
+//! and peer trust across TDX and SEV-SNP platforms.
 //!
-//! - **Types**: Core types like `NodeId`, `PeerState`, `BootstrapNode`
-//! - **Blacklist**: IP-based blacklisting for failed attestations
-//! - **Measurement**: Client for querying measurement registry
-//! - **Verifier**: TDX attestation verification logic
+//! # Core Abstractions
 //!
-//! # Architecture
+//! - **[`InstanceId`]**: Unique per-instance identity (from REPORTDATA or REPORT_ID)
+//! - **[`TeeState`]**: Attestation lifecycle (PendingChallenge → Verified | Rejected)
+//! - **[`TeeRecord`]**: Complete attestation metadata including state and network info
+//! - **[`PeerRegistry`]**: Central registry with event broadcasting
+//! - **[`PeerRegistryEvent`]**: State change notifications for subscribers
 //!
-//! This crate is intentionally generic and does NOT manage the actual
-//! trusted peer set. The `TrustedPeerRegistry` (which determines cluster
-//! membership) lives in the service-specific crate (e.g., `guardian`).
+//! # Backend Architecture
+//!
+//! Platform-specific verification is handled by the [`backend`] module:
+//! - [`backend::TdxQuote`] / [`backend::VerifiedTdxQuote`] - Intel TDX (DCAP)
+//! - [`backend::SnpReport`] / [`backend::VerifiedSnpReport`] - AMD SEV-SNP (VCEK/VLEK)
+//!
+//! # Two-Phase Authentication Protocol
 //!
 //! ```text
-//! peer_registry (this crate)
-//! ├── Types & state machine
-//! ├── IP blacklist
-//! ├── Measurement registry client
-//! └── Verification logic
-//!
-//! guardian/consensus (service crates)
-//! └── TrustedPeerRegistry (uses peer_registry)
-//! ```
-//!
-//! # Usage
-//!
-//! ```ignore
-//! use peer_registry::{
-//!     IPBlacklist, MeasurementRegistryClient, verify_peer,
-//!     NodeId, PeerState, BootstrapNode,
-//! };
-//! use std::time::Duration;
-//!
-//! // Create components
-//! let blacklist = IPBlacklist::new(Duration::from_secs(86400));
-//! let registry = MeasurementRegistryClient::new("http://registry:9000".to_string());
-//!
-//! // Verify a peer
-//! let result = verify_peer(
-//!     &registry,
-//!     "guardian",
-//!     node_id,
-//!     &peer_ip,
-//!     8443,
-//! ).await;
-//!
-//! match result {
-//!     Ok(verification) => {
-//!         // Peer verified - add to trusted set
-//!     }
-//!     Err(e) if e.should_blacklist() => {
-//!         blacklist.add(peer_ip.into(), e.to_string());
-//!     }
-//!     Err(e) if e.is_transient() => {
-//!         // Retry later
-//!     }
-//!     Err(e) => {
-//!         // Log and skip
-//!     }
-//! }
+//! Candidate                                    Cluster
+//!    │                                            │
+//!    │ POST /attestation/{ns}/register            │
+//!    │ { evidence }                               │
+//!    │ ──────────────────────────────────────────>│
+//!    │                                            │ Verify DCAP signature
+//!    │                                            │ Extract instance_id from quote
+//!    │                                            │ Verify measurement in whitelist
+//!    │                                            │ Generate challenge
+//!    │<────────────────────────────────────────── │
+//!    │ { challenge, expires_at }                  │
+//!    │                                            │
+//!    │ POST /attestation/{ns}/verify              │
+//!    │ { evidence }                               │
+//!    │ ──────────────────────────────────────────>│
+//!    │                                            │ Extract instance_id from quote
+//!    │                                            │ Look up pending challenge
+//!    │                                            │ Verify challenge in REPORTDATA[0:32]
+//!    │                                            │ Emit Verified event
+//!    │<────────────────────────────────────────── │
+//!    │ { verified: true, ... }                    │
 //! ```
 
 #![warn(missing_docs)]
 #![forbid(unsafe_code)]
 
-pub mod blacklist;
-pub mod cache;
+pub mod backend;
 pub mod error;
+pub mod identity;
 pub mod measurement;
+pub mod registry;
+pub mod tee;
 pub mod types;
 pub mod verifier;
 
-// Re-export main types for convenience
-pub use blacklist::IPBlacklist;
-pub use cache::{
-    compute_measurement_id, compute_platform_id, CacheStats, DiscoverySource, MeasurementId,
-    NodeKey, PeerMetadata, PeerMetadataCache, PlatformId, RecordResult, TdxInfo,
+// Re-export identity types
+pub use identity::InstanceId;
+
+// Re-export TEE types
+pub use tee::{PeerRegistryEvent, TeeRecord, TeeState};
+
+// Re-export kbs_types::Tee for platform identification
+pub use kbs_types::Tee;
+
+// Re-export registry
+pub use registry::PeerRegistry;
+
+// Re-export backend types
+pub use backend::{
+    detect_available_tee, detect_tee_type, is_tee_available, SnpReport, TdxQuote,
+    VerifiedSnpReport, VerifiedTdxQuote,
 };
+
+// Re-export error types
 pub use error::{MeasurementRegistryError, PeerRegistryError, Result, VerificationError};
+
+// Re-export measurement registry client
 pub use measurement::MeasurementRegistryClient;
+
+// Re-export types
 pub use types::{
-    ip_to_node_id, node_id_to_ip, BlacklistReason, BootstrapNode, NodeDiscoveryResponse, NodeId,
-    PeerState, RevokedReason,
+    ip_to_node_id, node_id_to_ip, BootstrapNode, NodeDiscoveryResponse, NodeId, ParsedAttestation,
+    RegistrationResponse, TrustedMeasurement, TrustedMeasurementData, VerificationResponse,
 };
-pub use verifier::{verify_peer, AttestationResponse, RtmrStateResponse, VerificationResult};
+
+// Re-export verifier protocol functions
+pub use verifier::{register_tee, verify_tee};

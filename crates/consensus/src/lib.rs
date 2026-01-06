@@ -25,7 +25,6 @@
 pub mod coordinator;
 pub mod error;
 pub mod guardian_state;
-pub mod keypair;
 pub mod metrics;
 pub mod network;
 pub mod persistent_storage;
@@ -37,7 +36,6 @@ pub mod types;
 // Re-exports
 pub use coordinator::RaftCoordinator;
 pub use error::{ConsensusError, ConsensusResult};
-pub use keypair::NodeKeypair;
 pub use network::Router;
 pub use persistent_storage::PersistentGuardianStore;
 pub use raft_api_server::{start_raft_api_server, RaftApiState};

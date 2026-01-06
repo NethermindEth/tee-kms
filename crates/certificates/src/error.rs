@@ -38,10 +38,7 @@ pub enum CertificateError {
 
     /// Measurement not in registry whitelist
     #[error("Measurement not trusted for namespace '{namespace}': {measurement_hash}")]
-    MeasurementNotTrusted {
-        namespace: String,
-        measurement_hash: String,
-    },
+    MeasurementNotTrusted { namespace: String, measurement_hash: String },
 
     /// Storage error
     #[error("Storage error: {0}")]

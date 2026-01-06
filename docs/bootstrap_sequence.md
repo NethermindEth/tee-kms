@@ -79,15 +79,17 @@ Bootstrap triggers when `ready_set.len() >= 3` and `self.node_id == min(ready_se
 1. Init logging, metrics
 2. Detect public IP (DHCP option 224)
 3. Compute `node_id` from IP
-4. Load/generate keypair
-5. Compute measurement hash (SHA256 of RTMRs)
+4. Load instance_id from tmpfs (generated at boot)
+5. Compute measurement hash: `SHA256(RTMR0 || RTMR1 || RTMR2 || RTMR3)`
 6. Init `TrustedPeerRegistry` and `GossipedPeerCache`
 7. Start combined API server (`/health`, `/metrics`, `/guardian_node/*`)
-8. **Initial advertise**: POST self-advertisement to all registry nodes
-9. Start `PeerAttestationManager` with wake-up channel
-10. Start `PeerGossipManager`
-11. Create `RaftNode`
-12. Start `RaftCoordinator`
+8. **Generate gossip evidence**: TDX quote binding addresses to TEE instance
+9. **Initial advertise**: POST self-advertisement (with evidence) to all registry nodes
+10. Start `PeerAttestationManager` with wake-up channel
+11. Start `PeerGossipManager`
+12. Create `RaftNode`
+13. Start `RaftCoordinator`
+
 
 ### Phase 2: Peer Discovery & Attestation
 
@@ -105,7 +107,8 @@ Two discovery sources, unified attestation path:
 New Node (E)                          Existing Node (A)
     |                                       |
     |-- POST /guardian_node/advertise ----->|
-    |                                       | validate signature
+    |   {evidence, addresses, instance_id}  | verify DCAP signature (~10ms)
+    |                                       | verify address binding
     |                                       | add to gossip cache
     |                                       | wake_up_tx(E's IP)
     |                                       |
@@ -115,14 +118,14 @@ New Node (E)                          Existing Node (A)
     | generate TDX quote                    |
     | wake_up_tx(A's IP)                    |
     |--- attestation response ------------->|
-    |                                       | verify quote
+    |                                       | verify quote + measurements
     |                                       | mark_trusted(E)
     |                                       |
     | PeerAttestationManager wakes          |
     |-- GET /guardian_node/attestation ---->|
     |                                       |
     |<-- attestation response --------------|
-    | verify quote                          |
+    | verify quote + measurements           |
     | mark_trusted(A)                       |
 ```
 
@@ -141,11 +144,11 @@ select! {
 For each attestation attempt:
 1. Check blacklist and backoff timer
 2. `GET /guardian_node/attestation/{nonce}` with random 32-byte nonce
-3. Verify TDX quote (Intel DCAP signature chain)
-4. Verify nonce binding in `report_data[0..32]`
-5. Verify measurement hash against registry whitelist
-6. Success: `mark_trusted(node_id)`
-7. Failure: exponential backoff (1s, 2s, 5s, 10s, 15s, 30s, 60s, 300s cap)
+3. Verify TDX quote or SEV-SNP Report signature chain
+4. Verify nonce binding in TdxQuote/SevReport Report-Data
+6. Verify measurement hash against registry whitelist
+7. Success: `mark_trusted(node_id)` with verified public key
+8. Failure: exponential backoff (1s, 2s, 5s, 10s, 15s, 30s, 60s, 300s cap)
 
 ### Phase 3: Cluster Formation
 
@@ -196,7 +199,7 @@ All peer-to-peer endpoints on port 8443:
 |----------|--------|---------|
 | `/guardian_node/attestation/:nonce` | GET | Generate TDX quote with nonce in report_data. Triggers wake-up if caller is unknown. |
 | `/guardian_node/peers` | GET | Return known peer advertisements from gossip cache (max 50). |
-| `/guardian_node/advertise` | POST | Receive signed peer advertisement. Validates signature, adds to cache, triggers wake-up if unknown. |
+| `/guardian_node/advertise` | POST | Receive TEE-authenticated peer advertisement. Verifies evidence, adds to cache, triggers wake-up. |
 
 **Advertisement structure**:
 ```json
@@ -205,13 +208,36 @@ All peer-to-peer endpoints on port 8443:
   "raft_address": "192.168.122.20:8444",
   "api_address": "192.168.122.20:8443",
   "measurement_hash": "abc123...",
+  "instance_id": "deadbeef...",
   "timestamp": 1704067200,
-  "signature": "<base64 ECDSA>",
-  "public_key": "<base64 compressed secp256k1>"
+  "evidence": "<base64 TDX quote or SEV-SNP report>"
 }
 ```
 
-Advertisements are self-signed (ECDSA secp256k1). Signature covers: `node_id || raft_address || api_address || measurement_hash || timestamp`. Max age: 24 hours.
+Each advertisement contains a TDX quote or SEV-SNP report that binds the advertised addresses to the TEE instance:
+
+```
+REPORTDATA (64 bytes):
+┌────────────────────────────────────┬────────────────────────────────────┐
+│ [0:32] Address Binding             │ [32:64] Instance ID | Zeroes       │
+│ SHA256(raft_addr || api_addr)      │ Unique per-instance identifier     │
+└────────────────────────────────────┴────────────────────────────────────┘
+```
+
+### Evidence Generation
+
+At startup, each node generates gossip evidence once:
+
+```rust
+// In main.rs
+let gossip_evidence = generate_gossip_evidence(&raft_address, &api_address, &instance_id).await?;
+
+// Evidence contains:
+// - REPORTDATA[0:32] = SHA256("192.168.1.10:8444" || "192.168.1.10:8443")
+// - REPORTDATA[32:64] = instance_id if TDX 32 bytes of zeroes if SEV-SNP
+```
+
+
 
 ## Security
 
@@ -229,9 +255,16 @@ Untrusted peers cannot participate in RAFT (no heartbeats, elections, replicatio
 ### Attestation Requirements
 
 Peer added to `TrustedPeerRegistry` only after:
-1. Valid TDX quote (Intel DCAP signature)
-2. Nonce binding (prevents replay)
-3. Measurement in whitelist
+1. Valid TDX quote signature chain (Intel DCAP: AK certified by PCK, PCK certified by Intel Root CA)
+2. Nonce binding in REPORTDATA (prevents replay)
+3. Measurement hash (RTMRs) in registry whitelist
+4. Public key hash in REPORTDATA (binds identity to attestation)
+
+**Note**: TDX attestation fields (MRTD, RTMRs) are deterministic for identical software. Two TDX VMs with the same image have identical measurements. Per-instance uniqueness requires:
+- **MR_CONFIG_ID**: VMM injects unique UUID at TD creation (recommended)
+- **REPORTDATA**: Guest embeds ephemeral keypair hash at quote time
+
+For SEV-SNP, firmware-generated REPORT_ID provides native instance uniqueness without VMM or guest intervention.
 
 ### Split-Brain Prevention
 
@@ -255,16 +288,6 @@ Invalid TDX signature, nonce mismatch, or malformed data triggers 24h blacklist.
 | Asymmetric trust | Node waits in ready_set check until mutual trust established |
 | Wake-up channel full | Falls back to periodic attestation cycle (10s) |
 
-## Configuration
-
-Key constants in `common/src/config.rs`:
-
-| Constant | Default | Description |
-|----------|---------|-------------|
-| `GOSSIP_PULL_INTERVAL_SECS` | 300 | Peer list pull frequency |
-| `GOSSIP_MAX_PEERS_PER_MESSAGE` | 50 | Max peers in `/guardian_node/peers` response |
-| `GOSSIP_MAX_ADVERTISEMENT_AGE_HOURS` | 24 | Reject advertisements older than this |
-| `IP_BLACKLIST_DURATION_SECS` | 86400 | Blacklist duration after attestation failure |
 
 ## Health Endpoint
 

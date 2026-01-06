@@ -93,25 +93,15 @@ pub struct SetLogContextResponse {
 }
 
 /// Start the Guardian API server.
-pub async fn start_api_server(
-    state: ApiState,
-    bind_addr: &str,
-    port: u16,
-) -> anyhow::Result<()> {
+pub async fn start_api_server(state: ApiState, bind_addr: &str, port: u16) -> anyhow::Result<()> {
     let addr: SocketAddr = format!("{}:{}", bind_addr, port).parse()?;
 
     // Initialize base metrics
     if let Err(e) = common::metrics::init_metrics() {
-        tracing::warn!(
-            "Failed to initialize base metrics (may already be initialized): {}",
-            e
-        );
+        tracing::warn!("Failed to initialize base metrics (may already be initialized): {}", e);
     }
     if let Err(e) = consensus::metrics::init_raft_metrics() {
-        tracing::warn!(
-            "Failed to initialize RAFT metrics (may already be initialized): {}",
-            e
-        );
+        tracing::warn!("Failed to initialize RAFT metrics (may already be initialized): {}", e);
     }
 
     let app = create_router(state);
@@ -138,21 +128,16 @@ fn create_router(state: ApiState) -> Router {
 async fn metrics_handler() -> Response {
     let metrics_text = common::metrics::gather_metrics();
 
-    (
-        StatusCode::OK,
-        [("content-type", "text/plain; version=0.0.4")],
-        metrics_text,
-    )
-        .into_response()
+    (StatusCode::OK, [("content-type", "text/plain; version=0.0.4")], metrics_text).into_response()
 }
 
 /// Health check endpoint handler.
 ///
 /// Returns minimal node state - clients compute derived fields like `ready_for_bootstrap`.
-async fn health_handler(State(state): State<ApiState>) -> Result<Json<common::HealthResponse>, ApiError> {
-    let trusted_peers = bootstrap::TrustedPeerRegistry::get()
-        .get_trusted_nodes()
-        .await;
+async fn health_handler(
+    State(state): State<ApiState>,
+) -> Result<Json<common::HealthResponse>, ApiError> {
+    let trusted_peers = bootstrap::TrustedPeerRegistry::get().get_trusted_nodes().await;
 
     let raft_node_guard = state.raft_node.read().await;
 
@@ -197,10 +182,7 @@ async fn set_log_context_handler(
     // Get updated context
     let context = common::logging::get_log_context();
 
-    let response = SetLogContextResponse {
-        status: "ok".to_string(),
-        context,
-    };
+    let response = SetLogContextResponse { status: "ok".to_string(), context };
 
     Ok(Json(response))
 }

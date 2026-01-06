@@ -98,9 +98,7 @@ impl TrustedPeerRegistry {
     /// Panics if called more than once. This is intentional - creating multiple
     /// registries would be a critical security bug.
     pub fn init() {
-        let created = INSTANCE.set(Self {
-            trusted_nodes: RwLock::new(BTreeMap::new()),
-        });
+        let created = INSTANCE.set(Self { trusted_nodes: RwLock::new(BTreeMap::new()) });
 
         if created.is_err() {
             panic!(
@@ -131,21 +129,14 @@ impl TrustedPeerRegistry {
     /// the singleton.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn init_or_get() -> &'static Self {
-        INSTANCE.get_or_init(|| Self {
-            trusted_nodes: RwLock::new(BTreeMap::new()),
-        })
+        INSTANCE.get_or_init(|| Self { trusted_nodes: RwLock::new(BTreeMap::new()) })
     }
 
     /// Mark a node as trusted with its addresses.
     ///
     /// Called after successful TDX attestation verification.
     /// Idempotent - calling multiple times for same node_id updates the addresses.
-    pub async fn mark_trusted(
-        &self,
-        node_id: NodeId,
-        raft_addr: SocketAddr,
-        api_addr: SocketAddr,
-    ) {
+    pub async fn mark_trusted(&self, node_id: NodeId, raft_addr: SocketAddr, api_addr: SocketAddr) {
         let mut trusted = self.trusted_nodes.write().await;
         let is_new = !trusted.contains_key(&node_id);
         trusted.insert(node_id, PeerInfo { raft_addr, api_addr });
@@ -174,32 +165,19 @@ impl TrustedPeerRegistry {
     ///
     /// Used by RaftCoordinator for cluster formation.
     pub async fn get_raft_addresses(&self) -> BTreeMap<NodeId, SocketAddr> {
-        self.trusted_nodes
-            .read()
-            .await
-            .iter()
-            .map(|(&id, info)| (id, info.raft_addr))
-            .collect()
+        self.trusted_nodes.read().await.iter().map(|(&id, info)| (id, info.raft_addr)).collect()
     }
 
     /// Get API address for a specific peer.
     ///
     /// Used for health endpoint queries during bootstrap coordination.
     pub async fn get_api_addr(&self, node_id: NodeId) -> Option<SocketAddr> {
-        self.trusted_nodes
-            .read()
-            .await
-            .get(&node_id)
-            .map(|info| info.api_addr)
+        self.trusted_nodes.read().await.get(&node_id).map(|info| info.api_addr)
     }
 
     /// Get RAFT address for a specific peer.
     pub async fn get_raft_addr(&self, node_id: NodeId) -> Option<SocketAddr> {
-        self.trusted_nodes
-            .read()
-            .await
-            .get(&node_id)
-            .map(|info| info.raft_addr)
+        self.trusted_nodes.read().await.get(&node_id).map(|info| info.raft_addr)
     }
 
     /// Get full peer info.
@@ -259,9 +237,7 @@ mod tests {
     #[serial]
     async fn test_mark_trusted() {
         let registry = get_clean_registry().await;
-        registry
-            .mark_trusted(1, test_addr(8444), test_addr(8443))
-            .await;
+        registry.mark_trusted(1, test_addr(8444), test_addr(8443)).await;
         assert!(registry.is_trusted(1).await);
         assert_eq!(registry.trusted_count().await, 1);
     }
@@ -277,9 +253,7 @@ mod tests {
     #[serial]
     async fn test_revoke_trust() {
         let registry = get_clean_registry().await;
-        registry
-            .mark_trusted(1, test_addr(8444), test_addr(8443))
-            .await;
+        registry.mark_trusted(1, test_addr(8444), test_addr(8443)).await;
         assert!(registry.is_trusted(1).await);
 
         registry.revoke_trust(1).await;
@@ -290,15 +264,9 @@ mod tests {
     #[serial]
     async fn test_get_trusted_nodes() {
         let registry = get_clean_registry().await;
-        registry
-            .mark_trusted(1, test_addr(8444), test_addr(8443))
-            .await;
-        registry
-            .mark_trusted(2, test_addr(8444), test_addr(8443))
-            .await;
-        registry
-            .mark_trusted(3, test_addr(8444), test_addr(8443))
-            .await;
+        registry.mark_trusted(1, test_addr(8444), test_addr(8443)).await;
+        registry.mark_trusted(2, test_addr(8444), test_addr(8443)).await;
+        registry.mark_trusted(3, test_addr(8444), test_addr(8443)).await;
 
         let trusted = registry.get_trusted_nodes().await;
         assert_eq!(trusted.len(), 3);
@@ -346,12 +314,8 @@ mod tests {
     #[serial]
     async fn test_clear_registry() {
         let registry = get_clean_registry().await;
-        registry
-            .mark_trusted(1, test_addr(8444), test_addr(8443))
-            .await;
-        registry
-            .mark_trusted(2, test_addr(8444), test_addr(8443))
-            .await;
+        registry.mark_trusted(1, test_addr(8444), test_addr(8443)).await;
+        registry.mark_trusted(2, test_addr(8444), test_addr(8443)).await;
         assert_eq!(registry.trusted_count().await, 2);
 
         registry.clear().await;
