@@ -3,7 +3,7 @@
 {
   imports = [
     ./common.nix
-    ./modules/tdx-host-attestation.nix
+    ./modules/tdx-host.nix
   ];
 
   config.disko.devices = {
@@ -383,7 +383,7 @@
   '';
 
   # TDX attestation with QGS + MPA registration + PCCS
-  config.services.tdx-host-attestation = {
+  config.services.tdx-host = {
     enable = true;
     vsockPort = 4050;
     useSecureCert = false;

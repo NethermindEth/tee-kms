@@ -13,10 +13,20 @@ let
     pname = "tee-guardian";
     version = "0.1.0";
 
-    src = pkgs.lib.cleanSource ../.;
+    src = pkgs.lib.cleanSource ../../.;
 
     cargoLock = {
-      lockFile = ../Cargo.lock;
+      lockFile = ../../Cargo.lock;
+      outputHashes = {
+        # From guest-components repo (https://github.com/confidential-containers/guest-components v0.16.0)
+        "attester-0.1.0" = "sha256-LpI/u6NJiBxMPB3hLNrgloSZzb4Q3DLmiY08LAM2n4g=";
+        "crypto-0.1.0" = "sha256-LpI/u6NJiBxMPB3hLNrgloSZzb4Q3DLmiY08LAM2n4g=";
+        # From trustee repo (https://github.com/confidential-containers/trustee v0.16.0)
+        "eventlog-0.1.0" = "sha256-jiW4+t7LIA1csTViFOGHnCoEwWdVl9+CyNUmaYzHGCg=";
+        "verifier-0.1.0" = "sha256-jiW4+t7LIA1csTViFOGHnCoEwWdVl9+CyNUmaYzHGCg=";
+        # From SGXDataCenterAttestationPrimitives repo
+        "intel-tee-quote-verification-rs-0.3.0" = "sha256-OmSm2ojfanJOekLqygxPDlVRovqF7dqiL8mQtOdbfFM=";
+      };
     };
 
     # Build entire workspace as monolithic binary

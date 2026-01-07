@@ -9,16 +9,23 @@ let
   inherit (pkgs) lib stdenv buildPackages fetchFromGitHub applyPatches fetchpatch;
   inherit (pkgs.linuxKernel) buildLinux;
 
-  rustWorkspace = pkgs.pkgsStatic.rustPlatform.buildRustPackage {
+  # Intel DCAP development package (headers + stub library for bindgen)
+  intel-dcap = import ../packages/intel-dcap.nix {
+    inherit lib stdenv fetchFromGitHub;
+  };
+
+  # Build with standard glibc toolchain - Nix provides reproducibility
+  # The DCAP library is dynamically loaded at runtime on TDX hardware
+  rustWorkspace = pkgs.rustPlatform.buildRustPackage {
     pname = "tee-kms-workspace";
     version = "1.0.0-preview";
 
     src = lib.cleanSourceWith {
-      src = ../.;
+      src = ../../.;
       filter = path: type:
         let
           baseName = baseNameOf path;
-          relativePath = lib.removePrefix (toString ../. + "/") (toString path);
+          relativePath = lib.removePrefix (toString ../../. + "/") (toString path);
         in
           # Include workspace files
           (baseName == "Cargo.toml") ||
@@ -30,11 +37,24 @@ let
           (baseName == "crates" && type == "directory");
     };
 
-    cargoLock.lockFile = ../Cargo.lock;
+    cargoLock = {
+      lockFile = ../../Cargo.lock;
+      outputHashes = {
+        # From guest-components repo (https://github.com/confidential-containers/guest-components v0.16.0)
+        "attester-0.1.0" = "sha256-LpI/u6NJiBxMPB3hLNrgloSZzb4Q3DLmiY08LAM2n4g=";
+        "crypto-0.1.0" = "sha256-LpI/u6NJiBxMPB3hLNrgloSZzb4Q3DLmiY08LAM2n4g=";
+        # From trustee repo (https://github.com/confidential-containers/trustee v0.16.0)
+        "eventlog-0.1.0" = "sha256-jiW4+t7LIA1csTViFOGHnCoEwWdVl9+CyNUmaYzHGCg=";
+        "verifier-0.1.0" = "sha256-jiW4+t7LIA1csTViFOGHnCoEwWdVl9+CyNUmaYzHGCg=";
+        # From SGXDataCenterAttestationPrimitives repo (https://github.com/intel/SGXDataCenterAttestationPrimitives DCAP_1.23)
+        "intel-tee-quote-verification-rs-0.3.0" = "sha256-OmSm2ojfanJOekLqygxPDlVRovqF7dqiL8mQtOdbfFM=";
+      };
+    };
 
-    nativeBuildInputs = with pkgs.buildPackages; [ pkg-config];
+    nativeBuildInputs = with pkgs; [ pkg-config perl llvmPackages.libclang ];
 
-    buildInputs = with pkgs.pkgsStatic; [openssl];
+    # OpenSSL for TLS, intel-dcap for DCAP headers and stub library
+    buildInputs = with pkgs; [ openssl intel-dcap.dev ];
 
     cargoBuildFlags = [ "--workspace" "--bins" ];
 
@@ -42,16 +62,12 @@ let
 
     enableParallelBuilding = true;
 
-    # Static linking configuration
-    CARGO_BUILD_TARGET = "x86_64-unknown-linux-musl";
-    CARGO_BUILD_RUSTFLAGS = "-C target-feature=+crt-static";
+    # Bindgen needs libclang
+    LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
 
-    # OpenSSL configuration for musl static linking
-    OPENSSL_STATIC = "1";
-    OPENSSL_LIB_DIR = "${pkgs.pkgsStatic.openssl.out}/lib";
-    OPENSSL_INCLUDE_DIR = "${pkgs.pkgsStatic.openssl.dev}/include";
-    OPENSSL_DIR = "${pkgs.pkgsStatic.openssl.dev}";
-    PKG_CONFIG_ALL_STATIC = "1";
+    # Intel DCAP headers for bindgen (used by intel-tee-quote-verification-sys)
+    # Also include glibc headers for standard library types (time.h, etc.)
+    BINDGEN_EXTRA_CLANG_ARGS = "-I${intel-dcap.dev}/include -I${pkgs.glibc.dev}/include";
 
     meta = {
       description = "TEE KMS workspace binaries";
@@ -85,9 +101,6 @@ let
       "--disable-wtmpx"
     ];
   });
-
-  # Static hl log viewer for colorizing logfmt output
-  staticHl = pkgs.pkgsStatic.hl-log-viewer;
 
   # Default hl configuration for clean log viewing
   hlConfig = pkgs.writeText "hl-config.yaml" ''
@@ -139,6 +152,25 @@ let
       #include <unistd.h>
       #include <stdlib.h>
       #include <stdio.h>
+      #include <fcntl.h>
+      #include <sys/stat.h>
+
+      // Generate instance_id: 32 random bytes -> 64 hex chars
+      static int generate_instance_id(void) {
+          unsigned char buf[32];
+          char hex[65];
+          int fd = open("/dev/urandom", O_RDONLY);
+          if (fd < 0 || read(fd, buf, 32) != 32) { close(fd); return -1; }
+          close(fd);
+          for (int i = 0; i < 32; i++) sprintf(hex + i*2, "%02x", buf[i]);
+          hex[64] = 0;
+          mkdir("/run/guardian", 0755);
+          fd = open("/run/guardian/instance_id", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+          if (fd < 0 || write(fd, hex, 64) != 64) { close(fd); return -1; }
+          close(fd);
+          printf("Instance ID: %.16s...\n", hex);
+          return 0;
+      }
 
       int main() {
           printf("TDX Static Userspace\n");
@@ -151,6 +183,11 @@ let
           mount("tmpfs", "/var", "tmpfs", 0, NULL);
           mount("configfs", "/sys/kernel/config", "configfs", 0, NULL);
 
+          // Generate instance_id before networking (needed for attestation)
+          if (generate_instance_id() != 0) {
+              printf("WARNING: Failed to generate instance_id\n");
+          }
+
           printf("Network (DHCP)...\n");
           system("ip link set lo up");
           system("ip link set eth0 up");
@@ -161,21 +198,6 @@ let
           printf("SSH setup...\n");
           system("/usr/bin/ssh-keygen -t ed25519 -f /etc/ssh/ssh_host_ed25519_key -N \"\" >/dev/null 2>&1");
           system("/usr/bin/sshd -f /etc/ssh/sshd_config");
-
-          printf("\\n=== DEBUG START ===\\n");
-          printf("Checking option-224 file:\\n");
-          system("ls -la /var/lib/dhcp/option-224 2>&1 || echo 'FILE NOT FOUND'");
-          system("cat /var/lib/dhcp/option-224 2>&1 || echo 'CANNOT READ FILE'");
-          printf("\\nChecking udhcpc script:\\n");
-          system("ls -la /etc/udhcpc/default.script 2>&1 || echo 'SCRIPT NOT FOUND'");
-          printf("\\nChecking SSH:\\n");
-          system("ls -la /usr/bin/sshd 2>&1 || echo 'SSHD NOT FOUND'");
-          system("ps | grep sshd | grep -v grep || echo 'SSHD NOT RUNNING'");
-          system("netstat -tlnp 2>/dev/null | grep :22 || echo 'PORT 22 NOT LISTENING'");
-          printf("\\nNetwork config:\\n");
-          system("ip addr show eth0");
-          system("ip route");
-          printf("=== DEBUG END ===\\n\\n");
 
           printf("Starting Guardian service (foreground with auto-restart)...\n");
           while(1) {
@@ -200,7 +222,7 @@ let
       { object = "${rustWorkspace}/bin/tdx-info"; symlink = "/bin/tdx-info"; }
       { object = "${rustWorkspace}/bin/guardian"; symlink = "/bin/guardian"; }
       # Add hl log viewer
-      { object = "${staticHl}/bin/hl"; symlink = "/bin/hl"; }
+      { object = "${pkgs.hl-log-viewer}/bin/hl"; symlink = "/bin/hl"; }
     ];
     prepend = [
       (pkgs.runCommand "initrd-config" {
@@ -573,42 +595,6 @@ let
     '';
   };
 
-  tools-image = stdenv.mkDerivation {
-    name = "tools-image";
-    src = ./vm-tools;
-    dontUnpack = true;
-    nativeBuildInputs = [ pkgs.e2fsprogs ];
-
-    buildPhase = ''
-      mkdir -p tools/bin
-
-      for tool in $src/*; do
-        if [ -f "$tool" ] && [[ ! "$tool" =~ \.(md|txt|rst)$ ]]; then
-          cp "$tool" tools/bin/$(basename "$tool")
-          chmod +x tools/bin/$(basename "$tool")
-        fi
-      done
-
-      dd if=/dev/zero of=tools.img bs=1M count=2048
-      mkfs.ext4 -L TOOLS -d tools tools.img
-    '';
-
-    installPhase = ''
-      mkdir -p $out
-      mv tools.img $out/tools.img
-    '';
-  };
-
-  # Script to extract TDX measurements from boot image and cache them
-  #
-  # Usage: extract-tdx-measurements [--ip-octet N]
-  #
-  # Cache: /tmp/guardian-rtmr-cache/{sha256_of_boot.img}/measurements.txt
-  #
-  # On cache hit:  Prints hash and exits immediately
-  # On cache miss: Boots VM, extracts via tdx-info, caches result
-  #
-  # Use `guardian vm read-measurements` to read cached measurements.
   extract-measurements = pkgs.writeScriptBin "extract-tdx-measurements" ''
     #!${pkgs.bash}/bin/bash
     set -euo pipefail
@@ -626,19 +612,6 @@ let
         --ip-octet)
           IP_OCTET="$2"
           shift 2
-          ;;
-        -h|--help)
-          echo "Usage: extract-tdx-measurements [--ip-octet N]"
-          echo ""
-          echo "Extracts TDX measurements from boot.img and caches them."
-          echo ""
-          echo "Options:"
-          echo "  --ip-octet N    Last octet of IP to use for extraction VM (default: 19)"
-          echo ""
-          echo "Cache: /tmp/guardian-rtmr-cache/{boot_img_hash}/measurements.txt"
-          echo ""
-          echo "Use 'guardian vm read-measurements' to read cached measurements."
-          exit 0
           ;;
         *)
           echo "Unknown option: $1" >&2
@@ -665,7 +638,6 @@ let
 
     echo "Cache miss: ''${BOOT_HASH:0:16}... - booting extraction VM" >&2
 
-    # Derive network identity from IP octet
     MAC="52:54:00:12:34:$(printf '%02x' "$IP_OCTET")"
     CID="$IP_OCTET"
     IP="192.168.122.$IP_OCTET"
@@ -744,7 +716,7 @@ let
 
 in {
   # Expose individual components for reproducibility testing
-  inherit kernel initfs firmware boot-image tools-image extract-measurements rustWorkspace all;
+  inherit kernel initfs firmware boot-image extract-measurements rustWorkspace all;
 
   # Convenience: default output points to combined artifacts
   default = all;
