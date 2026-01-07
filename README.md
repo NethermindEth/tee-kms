@@ -1,27 +1,31 @@
 # TEE Guardian - Distributed Key Management System
 
-A Byzantine fault-tolerant key management system running on Trusted Execution Environments, designed for high-availability cryptographic operations with hierarchical key derivation.
+A Byzantine fault-tolerant key management system running on Trusted Execution Environments, designed for high-availability TEE operations.
+This service provides key-management and a certificate authority (TEE Identities) with attestation verification and
+software measurment policies (Verify that kernel, userspace, and hypervisor are trusted)
 
 ## Architecture Overview
 
-This system implements distributed threshold cryptography across multiple TDX guest VMs. Root keys are protected using Shamir Secret Sharing (3-of-5 threshold) with hierarchical key derivation for application secrets.
+This system implements distributed threshold cryptography across multiple confidential VMs to improve
+uptime and prevent a compromized TEE or physical hardware attack from accessing permanant root keys.
+This service is implementation-agnostic, and allows operators to run multiple TEE implementations across multiple processor generations
+to improve supply-chain/implementation vulnerability resiliency.
 
-**Minimal TCB Design**:
-- No busybox or shell dependencies
-- Single static binary distribution
+Root keys are protected using Shamir Secret Sharing (3-of-5 threshold) with hierarchical key derivation for application secrets.
 
 ## Service Functionality
-1. **Bootstrap Service** - Allows untrusted TEEs to Attest & Verify each other & bootstrap the cluster.
-2. **Key Management** - Threshold cryptography and hierarchical derivation
-3. **Certificate Authority** - Verifies TEE attestation reports & Measurements, and issues certificates to TEE nodes
+1. **Bootstrap Service** - Allows untrusted TEEs to Attest & Mutually Verify to bootstrap the Service
+2. **Measurement & Version Management** - Utilize centralized measurement policies & revocations
+3. **Certificate Authority** -  Issues certificates to TEE nodes that meet measurement policies
+4. **Key Management** - Controls access to keys and secrets for TEE applications
 
 
 ### Key Management
 
 Key Management is a key architecture descision for TEE applications that need to persist data.  For cache style data, the CPU hardware
 keys can be used, but if that CPU dies, there is no way to recover that data.  A managed/cloud HSM service
-is a common solution to this problem.  This bundles the key-management and attestation/verification into one highly
-available service
+is a common solution to this problem.  This service bundles the key-management and attestation/verification into one highly
+available service that can be deployed in a multi-cloud or a bare-metal onsite configuration
 
 The Root Key is used for deriving all other keys and certificates.  As long as this Root Keys is reconstuctable, all
 other keys in the cluster can be reconstructed.  This Root Key is sharded amongst the guardians, so a compromized TEE
@@ -30,7 +34,7 @@ instance only has access to intermediate keys that can be rotated
 Keys are broken into namespaces.  Each namespace has its own MesurementWhitelist where trusted Software & Hardware Measurements
 are registered, revoked, and updated.  For a CoCo Kubernetes cluster, the MeasurementWhitelist would have the Kata-Container
 measurements and the list of CPUs that are deployed in that cluster.  Any TEE must authenticate to this namespace
-before reciving a key to encrypt a volume, sign a transaction, etc...
+before reciving a key to encrypt a volume, sign an Ethereum transaction, etc...
 
 
 ### Certificate Authority
@@ -40,11 +44,11 @@ Each Application-Namespace has a distinct certificate, so TEEs only need to veri
 where both signed by the trusted namespace certificate to guarantee that they are both using supported TEEs and
 the correct Software Stack.
 
-This replaces attestation and measurement infrastructure for TEE applications with an `openssl verify` command, and populating
-the trusted certificate store with the Root & Namespace Certificate
+This replaces complex attestation and measurement infrastructure for a confidential computing app with an `openssl verify`
+command and setting the correct trusted root certs into the application config
 
-These certificates can be reused in multiple places, including attested TLS, nebula networking, and authenticating to the secret management
-service without requiring a new attestation report.
+These certificates are used for authenticating to the key-management service, and can be reused for node-identity, attested TLS,
+or nebula networking with configurable expiration/re-attestation windows
 
 
 **Key Derivation Strategy**:
@@ -120,13 +124,10 @@ sequenceDiagram
     participant B as TEE Guardian B
     participant C as TEE Guardian C
 
-    A->>B: Attestation Report
-    Note over B: Verify Attestation Report
-    B->>A: Attestation Report
-    Note over A: Verify Attestation report
+    A<<->>B: Attestation Reports
+    Note over A,B: Verify Attestation Reports
 
-    A->>B: Bootstrap Request w/ Pubkey
-    B->>A: Bootstrap Response w/ Pubkey
+
     B->>A: Elect as Leader
     Note over A: Node A is Leader
     Note over A: Generate Root Key
@@ -135,7 +136,7 @@ sequenceDiagram
 
     Note over C: Node C Online & Initiates Cluster Join
 
-    C->>A: Join Request w/ Attestation Report & Pubkey
+    C->>A: Join Request w/ Attestation Report
     A->>B: Forward Join Request & Attestation report
     Note over A,B: Verify Attestation Report
     A->>B: Root Key Share
@@ -154,10 +155,12 @@ All builds use versioned Nix files for complete reproducibility. Each version fi
 ### Building Complete Guest Image
 
 ```bash
-nix-build nix/v0.1.0-tdx.nix
+nix build -f nix/releases/v0.1.0-tdx.nix
+# result/
+#   boot.img
+#   OVMF.fd
 
 # Verify build reproducibility
-nix-build nix/v0.1.0-tdx.nix --check
+nix build -f nix/releases/v0.1.0-tdx.nix --rebuild --keep-failed
 ```
 
-**Attestation Chain**: Boot measurements flow through TDX RTMR registers and are combined with TDX attestation reports for complete platform verification.

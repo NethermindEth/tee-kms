@@ -4,31 +4,84 @@ Cluster formation protocol for Guardian nodes. Ensures secure, deterministic for
 
 **Design rationale**: RAFT has no attestation logic. Attestation is isolated in `PeerAttestationManager`, network security in `Router`, cluster formation in `RaftCoordinator`. This keeps RAFT auditable.
 
-## Cluster Formation State Machine
+## Bootstrap Phases
+
+### Phase 1: Initialization (~1-2s)
+1. Init logging, metrics
+2. Detect public IP (DHCP option 224)
+3. Compute `node_id` from IP
+4. [Skip for SEV-SNP] Load instance_id from tmpfs
+6. Init `TrustedPeerRegistry` and `GossipedPeerCache`
+7. Start API server (`/health`, `/metrics`, `/guardian_node/*`)
+8. Generate gossip evidence: TDX quote binding addresses to TEE instance
+9. Initial advertise: POST self-advertisement (with evidence) to all registry nodes
+10. Start `PeerAttestationManager` with wake-up channel
+11. Start `PeerGossipManager`
+12. Create `RaftNode`
+13. Start `RaftCoordinator`
+
+
+### Phase 2: Peer Discovery & Mutual Attestation
+
+Two discovery sources, unified attestation path:
+
+| Source | Mechanism | Latency |
+|--------|-----------|---------|
+| Measurement Registry | Periodic query (10s default) | 1-10s |
+| Gossip Advertisement | Wake-up signal on `/guardian_node/advertise` | <1s |
+| Attestation Request | Wake-up signal on `/guardian_node/attestation/:nonce` | <1s |
+
+**Wake-up flow** (fast path for new nodes):
+
+```mermaid
+sequenceDiagram
+    participant New as New Node
+    participant Existing as Existing Node
+    participant Registry
+
+    New->>Registry: Query bootstrap nodes
+    Registry-->>New: [Node IPs]
+
+    # Loop over all node ips
+    loop Loop over all ips
+        New->>Existing: POST /guardian_node/advertise
+        Note over Existing: Wake-up signal sent
+        Existing->>New: GET /guardian_node/attestation/{nonce}
+        New-->>Existing: TDX quote
+        Note over Existing: mark_trusted(New)
+        Note over New: Wake-up signal sent
+        New->>Existing: GET /guardian_node/attestation/{nonce}
+        Existing-->>New: TDX quote
+        Note over New: mark_trusted(Existing)
+    end
+
+
+    New->>Existing: GET /health
+    Existing-->>New: cluster exists, size=N
+    Note over New: Enter WAIT_FOR_MEMBERSHIP
+    Note over Existing: Leader's RaftCoordinator detects new trusted peer
+    Existing->>New: add_peer()
+    Note over New: Become FOLLOWER
+
+```
+Wake-up signals are deduplicated per-IP. If the same peer appears in both registry and gossip cache, only one attestation attempt occurs.
+
+
+### Phase 3: Cluster Formation
 
 ```mermaid
 stateDiagram-v2
-    [*] --> WaitForQuorum
+    [*] --> InitializeNode
+    InitializeNode --> CheckMutualReadiness: startup attestation API<br>startup gossip
 
-    WaitForQuorum --> DiscoverCluster: trusted_peers >= 2
+    CheckMutualReadiness --> WaitForMembership: ready_set >= 3<br>has peer w/ status=LEADER
+    CheckMutualReadiness --> InitializeCluster: ready_set >= 3<br>lowest node_id
 
-    DiscoverCluster --> WaitForMembership: cluster exists
-    DiscoverCluster --> CheckMutualReadiness: no cluster
+    WaitForMembership --> [*]: added by leader
+    WaitForMembership --> CheckMutualReadiness: Raft timeout
 
-    CheckMutualReadiness --> CheckMutualReadiness: ready_set < 3
-    CheckMutualReadiness --> Bootstrap: ready_set >= 3 AND lowest node_id
-    CheckMutualReadiness --> WaitForBootstrap: ready_set >= 3 AND NOT lowest
+    InitializeCluster --> ClusterActive: initialized
 
-    WaitForBootstrap --> WaitForMembership: cluster formed
-    WaitForBootstrap --> CheckMutualReadiness: timeout (failover)
-    WaitForBootstrap --> Bootstrap: became lowest ready node
-
-    Bootstrap --> ClusterActive: initialized
-
-    WaitForMembership --> ClusterActive: added by leader
-    WaitForMembership --> [*]: timeout (error)
-
-    ClusterActive --> ClusterActive: monitor + add new peers
 ```
 
 ### States
@@ -45,15 +98,11 @@ stateDiagram-v2
 
 ## Mutual Readiness Protocol
 
-Simple "lowest node_id bootstraps" fails when:
-- Node with lowest ID is unreachable (deadlock)
-- Node bootstraps before others are ready (premature 1-node cluster)
-
 A node is "ready" when:
 1. Has attested enough peers (`>= MIN_PEERS`)
 2. Not in a cluster (`cluster_size == 0`)
 3. Responds to health checks
-4. **Trusts us** (mutual verification)
+4. mutually verified
 
 ```mermaid
 flowchart LR
@@ -63,96 +112,6 @@ flowchart LR
     C -->|no| X
     C -->|yes| D[Add to ready_set]
 ```
-
-Bootstrap triggers when `ready_set.len() >= 3` and `self.node_id == min(ready_set)`.
-
-| Scenario | Outcome |
-|----------|---------|
-| Lowest ID node offline | Excluded from ready_set; next lowest bootstraps |
-| Lowest ID starts late | ready_set forms without it; joins later |
-| Asymmetric trust | Node excluded until mutual trust established |
-| Network partition | Only partition with quorum (3+) can bootstrap |
-
-## Bootstrap Phases
-
-### Phase 1: Initialization (~1-2s)
-1. Init logging, metrics
-2. Detect public IP (DHCP option 224)
-3. Compute `node_id` from IP
-4. Load instance_id from tmpfs (generated at boot)
-5. Compute measurement hash: `SHA256(RTMR0 || RTMR1 || RTMR2 || RTMR3)`
-6. Init `TrustedPeerRegistry` and `GossipedPeerCache`
-7. Start combined API server (`/health`, `/metrics`, `/guardian_node/*`)
-8. **Generate gossip evidence**: TDX quote binding addresses to TEE instance
-9. **Initial advertise**: POST self-advertisement (with evidence) to all registry nodes
-10. Start `PeerAttestationManager` with wake-up channel
-11. Start `PeerGossipManager`
-12. Create `RaftNode`
-13. Start `RaftCoordinator`
-
-
-### Phase 2: Peer Discovery & Attestation
-
-Two discovery sources, unified attestation path:
-
-| Source | Mechanism | Latency |
-|--------|-----------|---------|
-| Measurement Registry | Periodic query (10s default) | 1-10s |
-| Gossip Advertisement | Wake-up signal on `/guardian_node/advertise` | <1s |
-| Attestation Request | Wake-up signal on `/guardian_node/attestation/:nonce` | <1s |
-
-**Wake-up flow** (fast path for new nodes):
-
-```
-New Node (E)                          Existing Node (A)
-    |                                       |
-    |-- POST /guardian_node/advertise ----->|
-    |   {evidence, addresses, instance_id}  | verify DCAP signature (~10ms)
-    |                                       | verify address binding
-    |                                       | add to gossip cache
-    |                                       | wake_up_tx(E's IP)
-    |                                       |
-    |                       PeerAttestationManager wakes
-    |<-- GET /guardian_node/attestation ----|
-    |                                       |
-    | generate TDX quote                    |
-    | wake_up_tx(A's IP)                    |
-    |--- attestation response ------------->|
-    |                                       | verify quote + measurements
-    |                                       | mark_trusted(E)
-    |                                       |
-    | PeerAttestationManager wakes          |
-    |-- GET /guardian_node/attestation ---->|
-    |                                       |
-    |<-- attestation response --------------|
-    | verify quote + measurements           |
-    | mark_trusted(A)                       |
-```
-
-Result: mutual attestation in ~2 RTTs (<1 second typical).
-
-**Deduplication**: Wake-up signals are deduplicated per-IP. If the same peer appears in both registry and gossip cache, only one attestation attempt occurs.
-
-**`PeerAttestationManager` loop**:
-```
-select! {
-    ip = wake_up_rx.recv() => try_attest_peer(ip)  // immediate
-    _ = sleep(interval)    => attestation_cycle()  // periodic fallback
-}
-```
-
-For each attestation attempt:
-1. Check blacklist and backoff timer
-2. `GET /guardian_node/attestation/{nonce}` with random 32-byte nonce
-3. Verify TDX quote or SEV-SNP Report signature chain
-4. Verify nonce binding in TdxQuote/SevReport Report-Data
-6. Verify measurement hash against registry whitelist
-7. Success: `mark_trusted(node_id)` with verified public key
-8. Failure: exponential backoff (1s, 2s, 5s, 10s, 15s, 30s, 60s, 300s cap)
-
-### Phase 3: Cluster Formation
-
-See state machine above. `RaftCoordinator` handles discovery, mutual readiness checks, and bootstrap coordination.
 
 ### Phase 4: Steady State
 
@@ -164,30 +123,9 @@ See state machine above. `RaftCoordinator` handles discovery, mutual readiness c
 
 ## Adding a Node to Existing Cluster
 
-```mermaid
-sequenceDiagram
-    participant New as New Node
-    participant Existing as Existing Node
-    participant Registry
-
-    New->>Registry: Query bootstrap nodes
-    Registry-->>New: [Node IPs]
-    New->>Existing: POST /guardian_node/advertise
-    Note over Existing: Wake-up signal sent
-    Existing->>New: GET /guardian_node/attestation/{nonce}
-    New-->>Existing: TDX quote
-    Note over Existing: mark_trusted(New)
-    Note over New: Wake-up signal sent
-    New->>Existing: GET /guardian_node/attestation/{nonce}
-    Existing-->>New: TDX quote
-    Note over New: mark_trusted(Existing)
-    New->>Existing: GET /health
-    Existing-->>New: cluster exists, size=N
-    Note over New: Enter WAIT_FOR_MEMBERSHIP
-    Note over Existing: Leader's RaftCoordinator detects new trusted peer
-    Existing->>New: add_peer()
-    Note over New: Become FOLLOWER
-```
+This part is fairly straightforward.  Re-using all of the bootstrap logic, the peer-manager
+will detect peers, initialize a mutual attestation, and then if it passes, network traffic
+will be allowed and the Raft network-unreachable erros will stop
 
 New node doesn't "request to join". Once mutually attested, the leader's `RaftCoordinator` adds it automatically.
 
@@ -237,8 +175,6 @@ let gossip_evidence = generate_gossip_evidence(&raft_address, &api_address, &ins
 // - REPORTDATA[32:64] = instance_id if TDX 32 bytes of zeroes if SEV-SNP
 ```
 
-
-
 ## Security
 
 ### Trust Gate
@@ -251,6 +187,7 @@ if !TrustedPeerRegistry::get().is_trusted(target).await {
 ```
 
 Untrusted peers cannot participate in RAFT (no heartbeats, elections, replication, or messages).
+All RAFT network traffic is blocked unless the ipv4 target address is in our TrustedPeerRegistry
 
 ### Attestation Requirements
 
@@ -258,13 +195,6 @@ Peer added to `TrustedPeerRegistry` only after:
 1. Valid TDX quote signature chain (Intel DCAP: AK certified by PCK, PCK certified by Intel Root CA)
 2. Nonce binding in REPORTDATA (prevents replay)
 3. Measurement hash (RTMRs) in registry whitelist
-4. Public key hash in REPORTDATA (binds identity to attestation)
-
-**Note**: TDX attestation fields (MRTD, RTMRs) are deterministic for identical software. Two TDX VMs with the same image have identical measurements. Per-instance uniqueness requires:
-- **MR_CONFIG_ID**: VMM injects unique UUID at TD creation (recommended)
-- **REPORTDATA**: Guest embeds ephemeral keypair hash at quote time
-
-For SEV-SNP, firmware-generated REPORT_ID provides native instance uniqueness without VMM or guest intervention.
 
 ### Split-Brain Prevention
 
@@ -273,9 +203,6 @@ For SEV-SNP, firmware-generated REPORT_ID provides native instance uniqueness wi
 - Deterministic: lowest `node_id` in ready set bootstraps
 - Race prevention: jitter + re-verification
 
-### Blacklisting
-
-Invalid TDX signature, nonce mismatch, or malformed data triggers 24h blacklist.
 
 ## Failure Scenarios
 
