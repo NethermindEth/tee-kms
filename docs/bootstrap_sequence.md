@@ -123,9 +123,9 @@ flowchart LR
 
 ## Adding a Node to Existing Cluster
 
-This part is fairly straightforward.  Re-using all of the bootstrap logic, the peer-manager
+This part is fairly straightforward. Re-using all of the bootstrap logic, the peer-manager
 will detect peers, initialize a mutual attestation, and then if it passes, network traffic
-will be allowed and the Raft network-unreachable erros will stop
+will be allowed and the Raft network-unreachable errors will stop.
 
 New node doesn't "request to join". Once mutually attested, the leader's `RaftCoordinator` adds it automatically.
 

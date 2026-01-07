@@ -17,13 +17,13 @@ graph LR
 ```
 
 **Components:**
-- **TDX Host Kernel** Initializes & manages TDX & SGX hardware.  requires Hibernation and KEXEC to be disabled
-- **TDX Guest Kernel** Provides the `/dev/tdx_guest` device, and exposes attestation via the `/sys/kernel/config/tsm/report/` interface
-- **TDX-enabled QEMU** runs vm in TDX mode, handles attestation ioctls.  Provides tdx_guest object
-- **OVMF UEFI Firmware** Used by QEMU to launch the TDX VM. Required for verifying boot-chain integrity
-- **QGS** (Quote Generation Service[Host-OS]): Loads Intel-signed enclaves to convert TDREPORTs to signed quotes
-- **QPL** (Quote Provider Library[Host-OS]): Fetches platform certificates issued by Intel
-- **PCCS** (Platform Certificate Caching Service[Host-OS]): Local cache for Intel PCS.  Provides Certificate-Chains, and collects platform data
+- **TDX Host Kernel**: Initializes and manages TDX and SGX hardware. Requires Hibernation and KEXEC to be disabled.
+- **TDX Guest Kernel**: Provides the `/dev/tdx_guest` device, and exposes attestation via the `/sys/kernel/config/tsm/report/` interface.
+- **TDX-enabled QEMU**: Runs VM in TDX mode, handles attestation ioctls. Provides `tdx_guest` object.
+- **OVMF UEFI Firmware**: Used by QEMU to launch the TDX VM. Required for verifying boot-chain integrity.
+- **QGS** (Quote Generation Service [Host-OS]): Loads Intel-signed enclaves to convert TDREPORTs to signed quotes.
+- **QPL** (Quote Provider Library [Host-OS]): Fetches platform certificates issued by Intel.
+- **PCCS** (Platform Certificate Caching Service [Host-OS]): Local cache for Intel PCS. Provides certificate chains and collects platform data.
 
 ## Quote Generation Flow
 
@@ -39,7 +39,7 @@ cat /sys/kernel/config/tsm/report/test/outblob              # 4-8KB signed quote
 
 **What happens:**
 - Kernel issues `TDCALL[TDG.MR.REPORT]` to TDX module, generates 1024-byte TDREPORT (measurements + user data)
-- Kernel sends TDREPORT to host via vsock on port 4050 (vsock bypasses network guest network stack & sent directly to host & isolated from external network)
+- Kernel sends TDREPORT to host via vsock on port 4050 (vsock bypasses guest network stack and is sent directly to host, isolated from external network)
 
 ### 2. Host QGS converts TDREPORT to signed quote
 
@@ -68,8 +68,8 @@ Intel Root CA (embedded in verifiers)
 
 ### Two-Stage Bootstrap
 
-TDX kernels require two-stage install since `CONFIG_INTEL_TDX_HOST` conflicts with `CONFIG_KEXEC`.  KEXEC allows hot-swapping of the system kernel, which makes os installation safer and more deterministic.
-This installation method requires DHCP networking
+TDX kernels require two-stage install since `CONFIG_INTEL_TDX_HOST` conflicts with `CONFIG_KEXEC`. KEXEC allows hot-swapping of the system kernel, which makes OS installation safer and more deterministic.
+This installation method requires DHCP networking.
 
 ```bash
 # Stage 1: Bootstrap with standard kernel
@@ -85,7 +85,7 @@ ssh root@<host-ip> 'cd /root/nixos-tdx && nixos-rebuild boot --flake .#ovh-tdx-d
 **OpenMetal servers** (bonding + VLANs):
 
 OpenMetal servers do not support DHCP, so we need to provide the config to create the bonded network interfaces and bind the VLANs to the correct interfaces.
-This also applies to the kexec nixos-installer image since it needs to be able to access the network to install the system over SSH
+This also applies to the kexec nixos-installer image since it needs to be able to access the network to install the system over SSH.
 
 ```bash
 nix build .#nixosConfigurations.open-metal-tdx-dev-kexec.config.system.build.kexecTarball

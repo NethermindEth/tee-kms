@@ -81,7 +81,7 @@ The peer cache tracks all peers discovered through attestation. Peers are identi
 - `mr_td` (MRTD): 48-byte SHA-384 of initial TD contents, unique per TD build
 - `measurement_id`: `SHA256(RTMR0 || RTMR1 || RTMR2 || RTMR3)`, identifies software stack
 
-**Note**: `measurement_id` is NOT unique per instance. Two TDX VMs with identical images have the same `measurement_id`. Per-instance uniqueness requires REPORTDATA binding with an ephemeral keypair. See `docs/tee-platform-identification.md`.
+**Note**: `measurement_id` is NOT unique per instance. Two TDX VMs with identical images have the same `measurement_id`. Per-instance uniqueness requires REPORTDATA binding with an ephemeral keypair. See [TEE Platform Identification](tee-platform-identification.md).
 
 ### Discovery Sources
 

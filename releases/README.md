@@ -101,7 +101,7 @@ nix build nix/v0.1.0-snp.nix --verbose
 
 ```bash
 # Update source hash
-nix-prefetch-github nethermidEth tee-kms --rev v0.1.0
+nix-prefetch-github nethermindEth tee-kms --rev v0.1.0
 
 # Update kernel hash
 nix-prefetch-url mirror://kernel/linux/kernel/v6.x/linux-6.6.69.tar.xz

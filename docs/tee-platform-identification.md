@@ -3,14 +3,14 @@
 
 | Platform | Per-Instance ID |  |
 |----------|-----------------|---------------|
-| TDX | `REPORTDATA[32:64]` | TDX has no builtin per-instance entropy, so on startup clients generate random 32 bytes to REPORTDATA |
-| SEV-SNP | `REPORT_ID` (32B) | Automatically Generated.  Survives soft-reboots (reboot inside guest-os) but changes if hypervisor is killed, and vm is re-created |
+| TDX | `REPORTDATA[32:64]` | TDX has no built-in per-instance entropy, so on startup clients generate random 32 bytes to REPORTDATA |
+| SEV-SNP | `REPORT_ID` (32B) | Automatically generated. Survives soft-reboots (reboot inside guest OS) but changes if hypervisor is killed and VM is re-created |
 
 
 
 # Client Registration Flow
 
-TEE applications register with Guardian via two-phase attestation
+TEE applications register with Guardian via two-phase attestation.
 
 ### TDX
 ```mermaid
@@ -55,7 +55,7 @@ sequenceDiagram
 | Condition | HTTP | Description |
 |-----------|------|-------------|
 | TDX with zero instance_id | 409 | Client must have unique identity |
-| instance_id already registered | 409 | Collision (replay or clone attack) both nodes revoked from Guardian|
+| instance_id already registered | 409 | Collision (replay or clone attack); both nodes revoked from Guardian |
 | Measurement not in whitelist | 403 | Untrusted software |
 | Invalid attestation signature | 400 | DCAP/SEV-SNP verification failed |
 | Challenge mismatch | 401 | Phase 2 nonce binding incorrect |
@@ -81,7 +81,7 @@ These fields are set by the hypervisor/VMM during `TDH.MNG.INIT` and cannot be m
 | XFAM | 8B | VMM | TDH.MNG.INIT | Extended feature mask |
 
 
-These fields are controlled by code running inside the TD & the software/firmware binaries
+These fields are controlled by code running inside the TD and the software/firmware binaries:
 
 | Field | Size | Set By | When | Purpose |
 |-------|------|--------|------|---------|
@@ -92,7 +92,7 @@ These fields are controlled by code running inside the TD & the software/firmwar
 | REPORTDATA | 64B | Application | Quote request | Application-controlled binding |
 
 RTMRs extend using `TDCALL[TDG.MR.RTMR.EXTEND]`: `RTMR[i] = SHA384(RTMR[i] || extension_data)`. All RTMRs initialize to zero at each boot.
-Applications can either extend RTMR[3] or set REPORTDATA to seal a measurement
+Applications can either extend RTMR[3] or set REPORTDATA to seal a measurement.
 
 
 #### Hardware/Platform Fields (Fixed per CPU)

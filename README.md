@@ -2,12 +2,12 @@
 
 A Byzantine fault-tolerant key management system running on Trusted Execution Environments, designed for high-availability TEE operations.
 This service provides key-management and a certificate authority (TEE Identities) with attestation verification and
-software measurment policies (Verify that kernel, userspace, and hypervisor are trusted)
+software measurement policies (Verify that kernel, userspace, and hypervisor are trusted)
 
 ## Architecture Overview
 
 This system implements distributed threshold cryptography across multiple confidential VMs to improve
-uptime and prevent a compromized TEE or physical hardware attack from accessing permanant root keys.
+uptime and prevent a compromised TEE or physical hardware attack from accessing permanent root keys.
 This service is implementation-agnostic, and allows operators to run multiple TEE implementations across multiple processor generations
 to improve supply-chain/implementation vulnerability resiliency.
 
@@ -22,33 +22,37 @@ Root keys are protected using Shamir Secret Sharing (3-of-5 threshold) with hier
 
 ### Key Management
 
-Key Management is a key architecture descision for TEE applications that need to persist data.  For cache style data, the CPU hardware
-keys can be used, but if that CPU dies, there is no way to recover that data.  A managed/cloud HSM service
-is a common solution to this problem.  This service bundles the key-management and attestation/verification into one highly
-available service that can be deployed in a multi-cloud or a bare-metal onsite configuration
+Key Management is a key architecture decision for TEE applications that need to persist data. For cache-style data, the CPU hardware
+keys can be used, but if that CPU dies, there is no way to recover that data. A managed/cloud HSM service
+is a common solution to this problem. This service bundles the key-management and attestation/verification into one highly
+available service that can be deployed in a multi-cloud or a bare-metal onsite configuration.
 
-The Root Key is used for deriving all other keys and certificates.  As long as this Root Keys is reconstuctable, all
-other keys in the cluster can be reconstructed.  This Root Key is sharded amongst the guardians, so a compromized TEE
-instance only has access to intermediate keys that can be rotated
+The Root Key is used for deriving all other keys and certificates. As long as this Root Key is reconstructable, all
+other keys in the cluster can be reconstructed. This Root Key is sharded amongst the guardians, so a compromised TEE
+instance only has access to intermediate keys that can be rotated.
 
-Keys are broken into namespaces.  Each namespace has its own MesurementWhitelist where trusted Software & Hardware Measurements
-are registered, revoked, and updated.  For a CoCo Kubernetes cluster, the MeasurementWhitelist would have the Kata-Container
-measurements and the list of CPUs that are deployed in that cluster.  Any TEE must authenticate to this namespace
-before reciving a key to encrypt a volume, sign an Ethereum transaction, etc...
+Keys are broken into namespaces. Each namespace has its own MeasurementWhitelist where trusted Software & Hardware Measurements
+are registered, revoked, and updated. For a CoCo Kubernetes cluster, the MeasurementWhitelist would have the Kata-Container
+measurements and the list of CPUs that are deployed in that cluster. Any TEE must authenticate to this namespace
+before receiving a key to encrypt a volume, sign an Ethereum transaction, etc.
+
+See [Measurement Registry](docs/measurement_registry.md) for details on measurement verification and the HTTP API.
 
 
 ### Certificate Authority
 
 The Certificate Authority allows TEEs to use certificates for identity and authentication.
 Each Application-Namespace has a distinct certificate, so TEEs only need to verify that their certificates
-where both signed by the trusted namespace certificate to guarantee that they are both using supported TEEs and
+were both signed by the trusted namespace certificate to guarantee that they are both using supported TEEs and
 the correct Software Stack.
 
 This replaces complex attestation and measurement infrastructure for a confidential computing app with an `openssl verify`
-command and setting the correct trusted root certs into the application config
+command and setting the correct trusted root certs into the application config.
 
 These certificates are used for authenticating to the key-management service, and can be reused for node-identity, attested TLS,
-or nebula networking with configurable expiration/re-attestation windows
+or nebula networking with configurable expiration/re-attestation windows.
+
+See [TEE Platform Identification](docs/tee-platform-identification.md) for details on how TEE clients register and receive certificates.
 
 
 **Key Derivation Strategy**:
@@ -71,7 +75,7 @@ flowchart LR
         subgraph "Guardian Node"
             nodecomment@{ shape: braces, label: "Persisted to Disk<br>& Encrypted with<br>Hardware Keys" }
             rootkey--> namespacekeyk8s("Namespace Key<br>(K8s-Staging)")
-            rootkey--> namespacekeybulidernet("Namespace Key<br>(Bulidernet)")
+            rootkey--> namespacekeybuilidernet("Namespace Key<br>(Buildernet)")
 
             namespacekeyk8s --> pvckey1("Encrypted PVC Key<br>backend_app__sqlite")
             namespacekeyk8s --> pvckey2("Encrypted PVC Key<br>pricing_service__pg_data")
@@ -115,8 +119,10 @@ flowchart LR
 
 ## Bootstrap Sequence
 
-One of the core abilities is the ability to bootstrap a cluster via mutual remote attestation.  This allows 2 untrusted nodes to verify each-others attestation reports,
-peer, and then begin generating and managing the cluster keys
+One of the core abilities is the ability to bootstrap a cluster via mutual remote attestation. This allows 2 untrusted nodes to verify each other's attestation reports,
+peer, and then begin generating and managing the cluster keys.
+
+See [Bootstrap Sequence](docs/bootstrap_sequence.md) for the complete cluster formation protocol.
 
 ```mermaid
 sequenceDiagram
