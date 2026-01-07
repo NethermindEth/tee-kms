@@ -1,7 +1,11 @@
-//! TDX quote certificate types and display formatting.
+//! TEE quote certificate types and display formatting.
 //!
-//! Types representing the certificate chain embedded in TDX quotes,
-//! used for DCAP attestation verification.
+//! Types representing the certificate chain embedded in TDX quotes and
+//! VCEK certificates for SEV-SNP, used for attestation verification.
+//!
+//! Supports both:
+//! - **Intel SGX/TDX**: PCK certificates with extensions under OID 1.2.840.113741.1.13.*
+//! - **AMD SEV-SNP**: VCEK certificates with extensions under OID 1.3.6.1.4.1.3704.1.*
 
 use std::fmt;
 
@@ -85,8 +89,8 @@ pub struct CertInfo {
     pub aki: Option<String>,
     /// Is CA certificate
     pub is_ca: bool,
-    /// SGX/TDX specific extensions
-    pub sgx_ext: Vec<SgxExtension>,
+    /// TEE-specific extensions (Intel SGX/TDX or AMD SEV-SNP)
+    pub tee_extensions: Vec<TeeExtension>,
     /// Raw DER size
     pub der_size: usize,
 }
@@ -98,22 +102,75 @@ impl fmt::Display for CertInfo {
         writeln!(f, "Serial:   {}", &self.serial[..self.serial.len().min(40)])?;
         writeln!(f, "Valid:    {} to {}", self.not_before, self.not_after)?;
         writeln!(f, "Key:      {} {} bits, {}", self.key_alg, self.key_bits, self.sig_alg)?;
-        if !self.sgx_ext.is_empty() {
-            for ext in &self.sgx_ext {
-                writeln!(f, "{}:  {}", ext.name, ext.value)?;
+        if !self.tee_extensions.is_empty() {
+            writeln!(f, "TEE Extensions:")?;
+            for ext in &self.tee_extensions {
+                writeln!(f, "  [{}] {}:  {}", ext.platform, ext.name, ext.value)?;
             }
         }
         Ok(())
     }
 }
 
-/// SGX/TDX specific X.509 extension
+/// TEE platform identifier for certificate extensions
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TeePlatform {
+    /// Intel SGX/TDX (PCK certificate)
+    Intel,
+    /// AMD SEV-SNP (VCEK certificate)
+    Amd,
+}
+
+impl fmt::Display for TeePlatform {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Intel => write!(f, "Intel"),
+            Self::Amd => write!(f, "AMD"),
+        }
+    }
+}
+
+/// TEE-specific X.509 certificate extension.
+///
+/// Covers both Intel SGX/TDX (PCK certificate) and AMD SEV-SNP (VCEK certificate) OIDs.
+///
+/// # Intel OIDs (PCK Certificate)
+///
+/// | OID | Field | Size | Description |
+/// |-----|-------|------|-------------|
+/// | 1.2.840.113741.1.13.1.1 | PPID | 16B | Platform Provisioning ID |
+/// | 1.2.840.113741.1.13.1.2 | TCB | var | TCB component versions |
+/// | 1.2.840.113741.1.13.1.2.17 | PCESVN | 2B | PCE security version |
+/// | 1.2.840.113741.1.13.1.2.18 | CPUSVN | 16B | CPU security version |
+/// | 1.2.840.113741.1.13.1.3 | PCE-ID | 2B | PCE identifier |
+/// | 1.2.840.113741.1.13.1.4 | FMSPC | 6B | Family-Model-Stepping |
+/// | 1.2.840.113741.1.13.1.5 | SGX Type | var | Platform type |
+/// | 1.2.840.113741.1.13.1.6 | Platform Instance ID | var | Platform instance |
+///
+/// # AMD OIDs (VCEK Certificate)
+///
+/// | OID | Field | Description |
+/// |-----|-------|-------------|
+/// | 1.3.6.1.4.1.3704.1.1 | BlSpl | Bootloader Security Patch Level |
+/// | 1.3.6.1.4.1.3704.1.2 | TeeSpl | TEE Security Patch Level |
+/// | 1.3.6.1.4.1.3704.1.3 | SnpSpl | SNP Firmware Security Patch Level |
+/// | 1.3.6.1.4.1.3704.1.4 | UcodeSpl | Microcode Security Patch Level |
 #[derive(Debug, Clone)]
-pub struct SgxExtension {
-    /// Extension name
+pub struct TeeExtension {
+    /// OID string (e.g., "1.2.840.113741.1.13.1.1")
+    pub oid: String,
+    /// Human-readable field name (e.g., "PPID")
     pub name: String,
-    /// Extension value
+    /// Decoded value (hex-encoded for binary fields, decimal for integers)
     pub value: String,
+    /// TEE platform this extension belongs to
+    pub platform: TeePlatform,
+}
+
+impl fmt::Display for TeeExtension {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} ({}): {}", self.name, self.oid, self.value)
+    }
 }
 
 /// Parsed certificate chain from a TDX quote

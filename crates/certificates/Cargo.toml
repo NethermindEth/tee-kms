@@ -15,9 +15,13 @@ thiserror = { workspace = true }
 hex = { workspace = true }
 base64 = { workspace = true }
 
-# X.509 certificate parsing
-x509-cert = "0.2"
-der = "0.7"
+# X.509 certificate parsing with OID registry support
+# Same crate used by confidential-containers/trustee for TEE certificate handling
+x509-parser = { version = "0.17", features = ["verify"] }
 
 # Logging
 tracing = { workspace = true }
+
+[dev-dependencies]
+# For test assertions
+pretty_assertions = "1.4"

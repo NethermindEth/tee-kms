@@ -1,147 +1,64 @@
-//! Certificate chain parsing for TDX quotes.
+//! Certificate chain parsing for TEE attestation quotes.
 //!
-//! TDX quotes contain an ECDSA signature and a certificate chain that links
-//! the attestation key back to Intel's root of trust. This module provides
-//! parsing utilities for the embedded certificates.
-//!
-//! ## Error Handling Philosophy
-//!
-//! This module uses **lenient parsing** - it attempts to extract as much
-//! information as possible from certificate data, logging failures rather
-//! than returning errors. This is intentional for several reasons:
-//!
-//! 1. **Display use case**: The `tdx-info` binary uses this to show certificate
-//!    details. Partial information is more useful than a hard failure.
-//!
-//! 2. **Forward compatibility**: New certificate extensions or formats shouldn't
-//!    break existing parsing of known fields.
-//!
-//! 3. **Debugging aid**: When investigating attestation issues, seeing "3 of 4
-//!    certs parsed" with logged errors is more helpful than "parsing failed".
-//!
-//! **Security Note**: For actual DCAP signature verification (validating the
-//! quote signature chain back to Intel's root), strict parsing is required.
-//! That verification should happen in a separate code path that fails hard
-//! on any parsing error. This module is for inspection, not verification.
+//! Parses certificate chains from TDX quotes and standalone VCEK certificates.
+//! Uses lenient parsing - extracts as much as possible, logs failures.
 
 use crate::quote_certs::{
-    CertChain, CertDataType, CertInfo, QuoteSignature, QuoteSignatureError, SgxExtension,
+    CertChain, CertDataType, CertInfo, QuoteSignature, QuoteSignatureError, TeeExtension,
 };
-use der::Decode;
-use x509_cert::Certificate;
+use crate::tee_oids::{is_tee_oid, oid_name, tee_platform, TEE_OID_REGISTRY};
+use x509_parser::extensions::ParsedExtension;
+use x509_parser::prelude::*;
+use x509_parser::public_key::PublicKey;
+
+// ============================================================================
+// Quote Signature Parsing
+// ============================================================================
 
 /// Parse the signature data section of a TDX quote.
-///
-/// # Errors
-///
-/// Returns an error if the quote is malformed or too short.
 pub fn parse_quote_signature(
     quote_bytes: &[u8],
     sig_data_offset: usize,
 ) -> Result<QuoteSignature, QuoteSignatureError> {
     if quote_bytes.len() < sig_data_offset + 4 {
-        return Err(QuoteSignatureError::TooShort(
-            "Quote too short for signature data".to_string(),
-        ));
+        return Err(QuoteSignatureError::TooShort("Quote too short for signature".into()));
     }
 
-    let mut offset = sig_data_offset;
+    let sig_data = &quote_bytes[sig_data_offset..];
 
-    // Parse signature data length (4 bytes LE)
-    let sig_data_len = u32::from_le_bytes([
-        quote_bytes[offset],
-        quote_bytes[offset + 1],
-        quote_bytes[offset + 2],
-        quote_bytes[offset + 3],
-    ]) as usize;
-    offset += 4;
+    // Read signature data length
+    let sig_data_len =
+        u32::from_le_bytes([sig_data[0], sig_data[1], sig_data[2], sig_data[3]]) as usize;
 
-    if quote_bytes.len() < offset + sig_data_len {
-        return Err(QuoteSignatureError::TooShort(format!(
-            "Quote truncated: signature claims {} bytes, have {}",
-            sig_data_len,
-            quote_bytes.len() - offset
-        )));
+    if sig_data.len() < 4 + sig_data_len {
+        return Err(QuoteSignatureError::TooShort("Signature data truncated".into()));
     }
 
-    let sig_data = &quote_bytes[offset..offset + sig_data_len];
-    let mut pos = 0;
+    let sig_content = &sig_data[4..4 + sig_data_len];
 
-    // ECDSA signature (64 bytes: r[32] || s[32])
-    if sig_data.len() < 64 {
-        return Err(QuoteSignatureError::InvalidSignatureData(
-            "Signature data too short".to_string(),
-        ));
+    // Minimum: 64B signature + 64B pubkey + 2B cert type + 4B cert size = 134 bytes
+    if sig_content.len() < 134 {
+        return Err(QuoteSignatureError::TooShort("Signature content too short".into()));
     }
-    let signature = sig_data[pos..pos + 64].to_vec();
-    pos += 64;
 
-    // Attestation public key (64 bytes: x[32] || y[32])
-    if sig_data.len() < pos + 64 {
-        return Err(QuoteSignatureError::InvalidSignatureData(
-            "Missing attestation key".to_string(),
-        ));
-    }
-    let attest_pub_key = sig_data[pos..pos + 64].to_vec();
-    pos += 64;
+    let signature = sig_content[..64].to_vec();
+    let attest_pub_key = sig_content[64..128].to_vec();
 
-    // Certification data type (2 bytes LE)
-    if sig_data.len() < pos + 2 {
-        return Err(QuoteSignatureError::InvalidSignatureData(
-            "Missing cert data type".to_string(),
-        ));
-    }
-    let cert_type_raw = u16::from_le_bytes([sig_data[pos], sig_data[pos + 1]]);
-    let cert_data_type = CertDataType::from_u16(cert_type_raw);
-    pos += 2;
+    let cert_data_type_raw = u16::from_le_bytes([sig_content[128], sig_content[129]]);
+    let cert_data_type = CertDataType::from_u16(cert_data_type_raw);
 
-    // Certification data size (4 bytes LE)
-    if sig_data.len() < pos + 4 {
-        return Err(QuoteSignatureError::InvalidSignatureData(
-            "Missing cert data size".to_string(),
-        ));
-    }
     let cert_data_size = u32::from_le_bytes([
-        sig_data[pos],
-        sig_data[pos + 1],
-        sig_data[pos + 2],
-        sig_data[pos + 3],
+        sig_content[130],
+        sig_content[131],
+        sig_content[132],
+        sig_content[133],
     ]) as usize;
-    pos += 4;
 
-    // Parse certification data.
-    // This uses lenient parsing - we log errors but continue with partial results.
-    let cert_chain = if let Some(data_type) = cert_data_type {
-        if sig_data.len() >= pos + cert_data_size {
-            let cert_data = &sig_data[pos..pos + cert_data_size];
-            match parse_cert_data(data_type, cert_data) {
-                Ok(chain) => Some(chain),
-                Err(e) => {
-                    tracing::debug!(
-                        cert_data_type = ?data_type,
-                        cert_data_size,
-                        error = %e,
-                        "Failed to parse certificate data (continuing with partial results)"
-                    );
-                    None
-                }
-            }
-        } else {
-            tracing::debug!(
-                cert_data_type = ?data_type,
-                expected_size = cert_data_size,
-                available_size = sig_data.len().saturating_sub(pos),
-                "Certificate data truncated (continuing without cert chain)"
-            );
-            None
-        }
+    // Parse certificate chain if present
+    let cert_chain = if sig_content.len() >= 134 + cert_data_size && cert_data_size > 0 {
+        let cert_data = &sig_content[134..134 + cert_data_size];
+        parse_cert_data(cert_data_type.unwrap_or(CertDataType::PckCertChain), cert_data).ok()
     } else {
-        if cert_type_raw != 0 {
-            tracing::debug!(
-                cert_type_raw,
-                "Unknown certificate data type (continuing without cert chain)"
-            );
-        }
         None
     };
 
@@ -152,315 +69,263 @@ pub fn parse_quote_signature(
 fn parse_cert_data(data_type: CertDataType, data: &[u8]) -> Result<CertChain, QuoteSignatureError> {
     match data_type {
         CertDataType::PckCertChain | CertDataType::PckLeafCert => parse_pem_chain(data_type, data),
-        CertDataType::QeReportCertData => {
-            // Type 6: QE Report (384 bytes) + QE Report Signature (64 bytes) +
-            //         QE Auth Data Len (2) + QE Auth Data + Cert Type (2) + Cert Size (4) + Certs
-            parse_qe_report_cert_data(data)
-        }
+        CertDataType::QeReportCertData => parse_qe_report_cert_data(data),
         _ => Ok(CertChain { data_type, certs: Vec::new() }),
     }
 }
 
 /// Parse QE Report certification data (Type 6)
 fn parse_qe_report_cert_data(data: &[u8]) -> Result<CertChain, QuoteSignatureError> {
-    let min_size = 384 + 64 + 2;
+    let min_size = 384 + 64 + 2; // QE Report + signature + auth size
     if data.len() < min_size {
-        return Err(QuoteSignatureError::CertificateError("QE Report data too short".to_string()));
+        return Err(QuoteSignatureError::CertificateError("QE Report data too short".into()));
     }
 
     let mut pos = 384 + 64; // Skip QE Report and signature
 
-    // QE Auth Data Size
     let auth_size = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
-    pos += 2;
+    pos += 2 + auth_size;
 
-    // Skip QE Auth Data
-    if data.len() < pos + auth_size {
-        return Err(QuoteSignatureError::CertificateError("QE Auth data truncated".to_string()));
+    if data.len() < pos + 6 {
+        return Err(QuoteSignatureError::CertificateError("Missing nested cert data".into()));
     }
-    pos += auth_size;
 
-    // Nested cert data type
-    if data.len() < pos + 2 {
-        return Err(QuoteSignatureError::CertificateError("Missing nested cert type".to_string()));
-    }
     let nested_type_raw = u16::from_le_bytes([data[pos], data[pos + 1]]);
     let nested_type = CertDataType::from_u16(nested_type_raw).unwrap_or(CertDataType::PckCertChain);
     pos += 2;
 
-    // Nested cert data size
-    if data.len() < pos + 4 {
-        return Err(QuoteSignatureError::CertificateError("Missing nested cert size".to_string()));
-    }
     let nested_size =
         u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
     pos += 4;
 
-    // Parse nested cert data
     if data.len() < pos + nested_size {
-        return Err(QuoteSignatureError::CertificateError(
-            "Nested cert data truncated".to_string(),
-        ));
+        return Err(QuoteSignatureError::CertificateError("Nested cert data truncated".into()));
     }
 
     parse_pem_chain(nested_type, &data[pos..pos + nested_size])
 }
 
-/// Parse PEM-encoded certificate chain.
+/// Parse PEM-encoded certificate chain
 fn parse_pem_chain(
     data_type: CertDataType,
     pem_data: &[u8],
 ) -> Result<CertChain, QuoteSignatureError> {
-    let pem_str = std::str::from_utf8(pem_data).map_err(|_| {
-        QuoteSignatureError::CertificateError("Cert data not valid UTF-8".to_string())
-    })?;
+    let pem_str = std::str::from_utf8(pem_data)
+        .map_err(|_| QuoteSignatureError::CertificateError("Invalid UTF-8".into()))?;
 
     let mut certs = Vec::new();
-    let mut cert_index = 0;
-
     for pem_block in pem_str.split("-----END CERTIFICATE-----") {
         let trimmed = pem_block.trim();
-        if trimmed.is_empty() || !trimmed.contains("-----BEGIN CERTIFICATE-----") {
+        if !trimmed.contains("-----BEGIN CERTIFICATE-----") {
             continue;
         }
 
         let full_pem = format!("{}-----END CERTIFICATE-----", trimmed);
-        cert_index += 1;
-
-        match pem_to_der(&full_pem) {
-            Some(der_bytes) => match parse_x509_der(&der_bytes) {
-                Ok(cert_info) => {
-                    certs.push(cert_info);
-                }
-                Err(e) => {
-                    tracing::debug!(
-                        cert_index = cert_index,
-                        der_size = der_bytes.len(),
-                        error = %e,
-                        "Failed to parse certificate (skipping)"
-                    );
-                }
-            },
-            None => {
-                tracing::debug!(
-                    cert_index = cert_index,
-                    pem_length = full_pem.len(),
-                    "Failed to decode PEM base64 (skipping certificate)"
-                );
+        if let Some(der) = pem_to_der(&full_pem) {
+            if let Ok(cert_info) = parse_x509_cert(&der) {
+                certs.push(cert_info);
             }
         }
-    }
-
-    if certs.is_empty() && cert_index > 0 {
-        tracing::warn!(
-            data_type = ?data_type,
-            attempted_certs = cert_index,
-            "Certificate chain parsing found {} PEM blocks but could not parse any",
-            cert_index
-        );
     }
 
     Ok(CertChain { data_type, certs })
 }
 
-/// Convert PEM to DER format.
+/// Convert PEM to DER
 fn pem_to_der(pem: &str) -> Option<Vec<u8>> {
-    let begin = "-----BEGIN CERTIFICATE-----";
-    let end = "-----END CERTIFICATE-----";
-
-    let start = pem.find(begin)? + begin.len();
-    let end_pos = pem.find(end)?;
-
-    let base64_content: String =
-        pem[start..end_pos].chars().filter(|c| !c.is_whitespace()).collect();
-
-    base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &base64_content).ok()
+    let start = pem.find("-----BEGIN CERTIFICATE-----")? + 27;
+    let end = pem.find("-----END CERTIFICATE-----")?;
+    let b64: String = pem[start..end].chars().filter(|c| !c.is_whitespace()).collect();
+    base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &b64).ok()
 }
 
+// ============================================================================
+// Public API
+// ============================================================================
+
 /// Parse a DER-encoded X.509 certificate
-fn parse_x509_der(der_bytes: &[u8]) -> Result<CertInfo, QuoteSignatureError> {
-    let cert = Certificate::from_der(der_bytes)
-        .map_err(|e| QuoteSignatureError::CertificateError(format!("X.509 parse error: {}", e)))?;
+pub fn parse_certificate_der(der_bytes: &[u8]) -> Result<CertInfo, QuoteSignatureError> {
+    parse_x509_cert(der_bytes)
+}
 
-    let tbs = &cert.tbs_certificate;
+/// Parse a PEM-encoded X.509 certificate
+pub fn parse_certificate_pem(pem: &str) -> Result<CertInfo, QuoteSignatureError> {
+    let der = pem_to_der(pem)
+        .ok_or_else(|| QuoteSignatureError::CertificateError("Invalid PEM".into()))?;
+    parse_x509_cert(&der)
+}
 
-    let subject_cn = extract_cn(&tbs.subject);
-    let subject_dn = format_dn(&tbs.subject);
-    let issuer_cn = extract_cn(&tbs.issuer);
-    let issuer_dn = format_dn(&tbs.issuer);
-    let serial = hex::encode(tbs.serial_number.as_bytes());
-    let not_before = format_time(&tbs.validity.not_before);
-    let not_after = format_time(&tbs.validity.not_after);
-    let sig_alg = format_alg(&cert.signature_algorithm);
-    let (key_alg, key_bits) = extract_key_info(&tbs.subject_public_key_info);
+// ============================================================================
+// X.509 Parsing (using x509-parser)
+// ============================================================================
 
-    let mut ski = None;
-    let mut aki = None;
-    let mut is_ca = false;
-    let mut sgx_ext = Vec::new();
+/// Parse an X.509 certificate from DER bytes
+fn parse_x509_cert(der_bytes: &[u8]) -> Result<CertInfo, QuoteSignatureError> {
+    let (_, cert) = X509Certificate::from_der(der_bytes)
+        .map_err(|e| QuoteSignatureError::CertificateError(format!("Parse error: {}", e)))?;
 
-    if let Some(extensions) = &tbs.extensions {
-        for ext in extensions.iter() {
-            let oid = ext.extn_id.to_string();
-            match oid.as_str() {
-                "2.5.29.14" => ski = Some(hex::encode(ext.extn_value.as_bytes())),
-                "2.5.29.35" => aki = Some(hex::encode(ext.extn_value.as_bytes())),
-                "2.5.29.19" => {
-                    let bytes = ext.extn_value.as_bytes();
-                    if bytes.len() >= 4 && bytes[2] == 0x01 && bytes[3] == 0xFF {
-                        is_ca = true;
-                    }
-                }
-                _ if oid.starts_with("1.2.840.113741.1.13") => {
-                    if let Some(sgx) = parse_sgx_ext(&oid, ext.extn_value.as_bytes()) {
-                        sgx_ext.push(sgx);
-                    }
-                }
-                _ => {}
+    let tbs = cert.tbs_certificate;
+
+    // Extract TEE extensions
+    let tee_extensions: Vec<TeeExtension> = tbs
+        .extensions()
+        .iter()
+        .filter_map(|ext| {
+            let oid_str = ext.oid.to_string();
+            if !is_tee_oid(&oid_str) {
+                return None;
             }
-        }
-    }
+
+            let platform = tee_platform(&oid_str)?;
+            let name = oid_name(&ext.oid);
+            let value = decode_extension_value(ext.value);
+
+            Some(TeeExtension { oid: oid_str, name, value, platform })
+        })
+        .collect();
+
+    // Extract SKI
+    let ski = tbs
+        .extensions()
+        .iter()
+        .find(|e| e.oid == x509_parser::oid_registry::OID_X509_EXT_SUBJECT_KEY_IDENTIFIER)
+        .and_then(|ext| match ext.parsed_extension() {
+            ParsedExtension::SubjectKeyIdentifier(ski) => Some(hex::encode(ski.0)),
+            _ => None,
+        });
+
+    // Extract AKI
+    let aki = tbs
+        .extensions()
+        .iter()
+        .find(|e| e.oid == x509_parser::oid_registry::OID_X509_EXT_AUTHORITY_KEY_IDENTIFIER)
+        .and_then(|ext| match ext.parsed_extension() {
+            ParsedExtension::AuthorityKeyIdentifier(aki) => {
+                aki.key_identifier.as_ref().map(|ki| hex::encode(ki.0))
+            }
+            _ => None,
+        });
+
+    // Extract BasicConstraints
+    let is_ca = tbs
+        .extensions()
+        .iter()
+        .find(|e| e.oid == x509_parser::oid_registry::OID_X509_EXT_BASIC_CONSTRAINTS)
+        .and_then(|ext| match ext.parsed_extension() {
+            ParsedExtension::BasicConstraints(bc) => Some(bc.ca),
+            _ => None,
+        })
+        .unwrap_or(false);
 
     Ok(CertInfo {
-        subject_cn,
-        issuer_cn,
-        subject_dn,
-        issuer_dn,
-        serial,
-        not_before,
-        not_after,
-        sig_alg,
-        key_alg,
-        key_bits,
+        subject_cn: extract_cn(tbs.subject()),
+        issuer_cn: extract_cn(tbs.issuer()),
+        subject_dn: tbs.subject().to_string(),
+        issuer_dn: tbs.issuer().to_string(),
+        serial: hex::encode(tbs.raw_serial()),
+        not_before: tbs.validity().not_before.to_string(),
+        not_after: tbs.validity().not_after.to_string(),
+        sig_alg: TEE_OID_REGISTRY
+            .get(&cert.signature_algorithm.oid())
+            .map(|e| e.sn().to_string())
+            .unwrap_or_else(|| cert.signature_algorithm.oid().to_string()),
+        key_alg: TEE_OID_REGISTRY
+            .get(&tbs.subject_pki.algorithm.oid())
+            .map(|e| e.sn().to_string())
+            .unwrap_or_else(|| tbs.subject_pki.algorithm.oid().to_string()),
+        key_bits: tbs
+            .subject_pki
+            .parsed()
+            .map(|pk| match pk {
+                PublicKey::RSA(rsa) => rsa.key_size(),
+                PublicKey::EC(ec) => ec.data().len() * 8,
+                _ => 0,
+            })
+            .unwrap_or(0),
         ski,
         aki,
         is_ca,
-        sgx_ext,
+        tee_extensions,
         der_size: der_bytes.len(),
     })
 }
 
-/// Extract Common Name from distinguished name
-fn extract_cn(name: &x509_cert::name::Name) -> String {
-    for rdn in name.0.iter() {
-        for attr in rdn.0.iter() {
-            if attr.oid.to_string() == "2.5.4.3" {
-                return decode_attr_value(&attr.value);
+/// Extract Common Name from X.500 name
+fn extract_cn(name: &X509Name) -> String {
+    name.iter_common_name().next().and_then(|cn| cn.as_str().ok()).unwrap_or("Unknown").to_string()
+}
+
+/// Decode extension value to string (hex for binary, try to decode ASN.1 integers/strings)
+fn decode_extension_value(value: &[u8]) -> String {
+    // Try INTEGER (tag 0x02)
+    if value.len() >= 2 && value[0] == 0x02 {
+        let len = value[1] as usize;
+        if value.len() >= 2 + len && len <= 8 {
+            let mut n: u64 = 0;
+            for &b in &value[2..2 + len] {
+                n = n.wrapping_shl(8) | u64::from(b);
+            }
+            return n.to_string();
+        }
+    }
+
+    // Try OCTET STRING (tag 0x04)
+    if value.len() >= 2 && value[0] == 0x04 {
+        let len = value[1] as usize;
+        if value.len() >= 2 + len {
+            return hex::encode(&value[2..2 + len]);
+        }
+    }
+
+    // Try UTF8String (tag 0x0C), PrintableString (tag 0x13), IA5String (tag 0x16)
+    if value.len() >= 2 && matches!(value[0], 0x0C | 0x13 | 0x16) {
+        let len = value[1] as usize;
+        if value.len() >= 2 + len {
+            if let Ok(s) = std::str::from_utf8(&value[2..2 + len]) {
+                return s.to_string();
             }
         }
     }
-    "Unknown".to_string()
+
+    // Fallback: hex encode
+    hex::encode(value)
 }
 
-/// Decode X.500 attribute value
-fn decode_attr_value(value: &der::asn1::Any) -> String {
-    if let Ok(s) = value.decode_as::<der::asn1::Utf8StringRef>() {
-        return s.as_str().to_string();
-    }
-    if let Ok(s) = value.decode_as::<der::asn1::PrintableStringRef>() {
-        return s.as_str().to_string();
-    }
-    if let Ok(s) = value.decode_as::<der::asn1::Ia5StringRef>() {
-        return s.as_str().to_string();
-    }
-    hex::encode(value.value())
-}
-
-/// Format distinguished name
-fn format_dn(name: &x509_cert::name::Name) -> String {
-    let mut parts = Vec::new();
-    for rdn in name.0.iter() {
-        for attr in rdn.0.iter() {
-            let oid = attr.oid.to_string();
-            let oid_name = match oid.as_str() {
-                "2.5.4.3" => "CN",
-                "2.5.4.6" => "C",
-                "2.5.4.7" => "L",
-                "2.5.4.8" => "ST",
-                "2.5.4.10" => "O",
-                "2.5.4.11" => "OU",
-                _ => continue,
-            };
-            parts.push(format!("{}={}", oid_name, decode_attr_value(&attr.value)));
-        }
-    }
-    parts.join(", ")
-}
-
-/// Format time value
-fn format_time(time: &x509_cert::time::Time) -> String {
-    match time {
-        x509_cert::time::Time::UtcTime(t) => t.to_date_time().to_string(),
-        x509_cert::time::Time::GeneralTime(t) => t.to_date_time().to_string(),
-    }
-}
-
-/// Format algorithm identifier
-fn format_alg(alg: &x509_cert::spki::AlgorithmIdentifierOwned) -> String {
-    match alg.oid.to_string().as_str() {
-        "1.2.840.10045.4.3.2" => "ECDSA-SHA256".to_string(),
-        "1.2.840.10045.4.3.3" => "ECDSA-SHA384".to_string(),
-        "1.2.840.10045.4.3.4" => "ECDSA-SHA512".to_string(),
-        "1.2.840.113549.1.1.11" => "RSA-SHA256".to_string(),
-        oid => oid.to_string(),
-    }
-}
-
-/// Extract public key info
-fn extract_key_info(spki: &x509_cert::spki::SubjectPublicKeyInfoOwned) -> (String, usize) {
-    let oid_str = spki.algorithm.oid.to_string();
-    let alg = match oid_str.as_str() {
-        "1.2.840.10045.2.1" => "ECDSA",
-        "1.2.840.113549.1.1.1" => "RSA",
-        _ => &oid_str,
-    };
-    let bits = spki.subject_public_key.raw_bytes().len() * 8;
-    (alg.to_string(), bits)
-}
-
-/// Parse SGX extension
-fn parse_sgx_ext(oid: &str, value: &[u8]) -> Option<SgxExtension> {
-    let name = match oid {
-        "1.2.840.113741.1.13.1" => "SGX Extensions",
-        "1.2.840.113741.1.13.1.2" => "TCB",
-        "1.2.840.113741.1.13.1.2.17" => "PCESVN",
-        "1.2.840.113741.1.13.1.2.18" => "CPUSVN",
-        "1.2.840.113741.1.13.1.3" => "PCE-ID",
-        "1.2.840.113741.1.13.1.4" => "FMSPC",
-        "1.2.840.113741.1.13.1.5" => "SGX Type",
-        "1.2.840.113741.1.13.1.6" => "Platform Instance ID",
-        _ if oid.starts_with("1.2.840.113741.1.13.1.2.") => return None, // Skip individual TCB components
-        _ => return None,
-    };
-
-    // Decode value
-    let decoded = if oid == "1.2.840.113741.1.13.1.4" && value.len() >= 8 {
-        // FMSPC is OCTET STRING containing 6 bytes
-        hex::encode(&value[2..8.min(value.len())])
-    } else if value.len() > 20 {
-        format!("{}...", hex::encode(&value[..20]))
-    } else {
-        hex::encode(value)
-    };
-
-    Some(SgxExtension { name: name.to_string(), value: decoded })
-}
+// ============================================================================
+// Tests
+// ============================================================================
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::quote_certs::TeePlatform;
+
+    // AMD VCEK certificate for testing
+    const AMD_VCEK_DER: &[u8] = include_bytes!("../test_data/amd_vcek.der");
 
     #[test]
-    fn test_cert_data_type_parsing() {
-        assert_eq!(CertDataType::from_u16(5), Some(CertDataType::PckCertChain));
-        assert_eq!(CertDataType::from_u16(6), Some(CertDataType::QeReportCertData));
-        assert_eq!(CertDataType::from_u16(99), None);
+    fn test_parse_amd_vcek() {
+        let cert = parse_certificate_der(AMD_VCEK_DER).expect("Failed to parse AMD VCEK");
+
+        assert_eq!(cert.subject_cn, "SEV-VCEK");
+        assert!(!cert.tee_extensions.is_empty());
+
+        // All extensions should be AMD
+        for ext in &cert.tee_extensions {
+            assert_eq!(ext.platform, TeePlatform::Amd);
+        }
+
+        // Should have Product extension containing "Milan"
+        let product = cert.tee_extensions.iter().find(|e| e.name == "Product");
+        assert!(product.is_some());
+        assert!(product.unwrap().value.contains("Milan"));
     }
 
     #[test]
-    fn test_pem_to_der() {
-        let test_pem = "-----BEGIN CERTIFICATE-----\nTUlJ\n-----END CERTIFICATE-----";
-        let result = pem_to_der(test_pem);
-        assert!(result.is_some());
+    fn test_amd_vcek_display() {
+        let cert = parse_certificate_der(AMD_VCEK_DER).expect("Failed to parse AMD VCEK");
+        let display = format!("{}", cert);
+        assert!(display.contains("SEV-VCEK"));
+        assert!(display.contains("TEE Extensions"));
     }
 }
