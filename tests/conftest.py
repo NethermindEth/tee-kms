@@ -4,23 +4,20 @@ Cluster allocation is handled by the guardian CLI before pytest runs.
 Tests receive cluster IDs via --cluster-ids parameter and use the
 corresponding IP ranges.
 
-Cluster mapping:
-    Cluster 0: 192.168.122.20-29
-    Cluster 1: 192.168.122.30-39
+Cluster mapping (Nebula IPs via overlay network):
+    Cluster 0: 10.42.X.20-29
+    Cluster 1: 10.42.X.30-39
     ...
-    Cluster 9: 192.168.122.110-119
+    Cluster 9: 10.42.X.110-119
 
 Measurement flow:
     1. Guardian CLI extracts measurements to global cache:
        /tmp/guardian-rtmr-cache/{boot_img_hash}/measurements.txt
     2. `guardian vm read-measurements` reads from cache based on workspace's boot.img
-    3. configure_all_registries fixture configures registry backends
+    3. configure_all_registries fixture configures measurement-registry
 
-Registry backends (Docker IPs):
-    registry-cluster-0: 172.20.0.10
-    registry-cluster-1: 172.20.0.11
-    ...
-    registry-cluster-9: 172.20.0.19
+Registry:
+    measurement-registry: http://10.42.100.2:9000
 """
 
 import re
@@ -37,7 +34,7 @@ parent_dir = Path(__file__).parent.parent
 if str(parent_dir) not in sys.path:
     sys.path.insert(0, str(parent_dir))
 
-from guardian_cli.utils.cluster import cluster_id_to_ips, registry_backend_url
+from guardian_cli.utils.cluster import cluster_id_to_ips, REGISTRY_IP
 
 
 def parse_tdx_info_output(text: str) -> dict[str, str]:
@@ -59,6 +56,11 @@ def pytest_addoption(parser):
         "--cluster-ids",
         default="0",
         help="Comma-separated cluster IDs allocated by guardian CLI (e.g., '0' or '0,1,2')",
+    )
+    parser.addoption(
+        "--host-types",
+        default="tdx",
+        help="Comma-separated host types to run tests on (e.g., 'tdx' or 'tdx,sev')",
     )
 
 
@@ -85,6 +87,20 @@ def cluster_ids(request) -> list[int]:
 
 
 @pytest.fixture(scope="session")
+def host_types(request) -> list[str]:
+    """
+    List of host types to run tests on.
+
+    Passed via --host-types parameter from the guardian CLI.
+
+    Returns:
+        List of host types (e.g., ["tdx"] or ["tdx", "sev"])
+    """
+    types_str = request.config.getoption("--host-types")
+    return [x.strip() for x in types_str.split(",")]
+
+
+@pytest.fixture(scope="session")
 def cluster_id(cluster_ids) -> int:
     """
     Primary cluster ID for tests that only need one cluster.
@@ -98,27 +114,28 @@ def cluster_id(cluster_ids) -> int:
 @pytest.fixture(scope="session")
 def cluster_ips(cluster_id) -> list[str]:
     """
-    IP addresses for the primary test cluster.
+    IP addresses for the primary test cluster (TDX only).
 
-    Returns 10 IPs based on the cluster_id:
-        Cluster 0: 192.168.122.20-29
-        Cluster 1: 192.168.122.30-39
+    Returns 10 Nebula IPs based on the cluster_id:
+        Cluster 0: 10.42.1.20-29
+        Cluster 1: 10.42.1.30-39
         etc.
 
     Tests can use first 5 for registry nodes, last 5 for gossip nodes.
     """
-    return cluster_id_to_ips(cluster_id)
+    ips_by_host = cluster_id_to_ips(cluster_id, host_types=["tdx"])
+    return ips_by_host["tdx"]
 
 
 @pytest.fixture(scope="session")
 def all_cluster_ips(cluster_ids) -> dict[int, list[str]]:
     """
-    IP addresses for all allocated clusters.
+    IP addresses for all allocated clusters (TDX only).
 
     Returns:
         Dict mapping cluster_id -> list of 10 IPs
     """
-    return {cid: cluster_id_to_ips(cid) for cid in cluster_ids}
+    return {cid: cluster_id_to_ips(cid, host_types=["tdx"])["tdx"] for cid in cluster_ids}
 
 
 @pytest.fixture(scope="session")
@@ -148,33 +165,32 @@ def measurements() -> dict[str, str]:
 @pytest.fixture(scope="session")
 def registry_backend(cluster_id) -> str:
     """
-    URL of the registry backend for the primary cluster.
+    URL of the measurement registry (via Nebula).
 
-    Uses fixed Docker IPs (accessible via sshuttle tunnel):
-        Cluster 0: http://172.20.0.10:9000
-        Cluster 1: http://172.20.0.11:9000
-        etc.
+    Returns:
+        http://10.42.100.2:9000
     """
-    return registry_backend_url(cluster_id)
+
+    return f"http://{REGISTRY_IP}:9000"
 
 
 @pytest.fixture(scope="session", autouse=True)
 def configure_all_registries(cluster_ids, measurements, all_cluster_ips) -> Generator[None, None, None]:
     """
-    Configure registry backends for all allocated clusters.
+    Configure registry with measurements and bootstrap nodes.
 
     This is an autouse fixture that runs once per session:
-    1. On setup: Configure each registry with measurements and bootstrap nodes
-    2. On teardown: Clear all registries
+    1. On setup: Configure registry with measurements and bootstrap nodes
+    2. On teardown: Clear registry
 
     All clusters use the same measurements (from the current workspace's boot.img).
     """
-    # Configure each cluster's registry with the same measurements
-    for cid in cluster_ids:
-        cluster_ips = all_cluster_ips[cid]
-        bootstrap_ips = cluster_ips[:5]  # First 5 IPs are bootstrap nodes
 
-        url = registry_backend_url(cid)
+    # Configure the registry with the same measurements for all clusters
+    for cid in cluster_ids:
+        cluster_ips_list = all_cluster_ips[cid]
+        bootstrap_ips = cluster_ips_list[:5]  # First 5 IPs are bootstrap nodes
+
         payload = {
             "namespace": "guardian",
             "measurements": [
@@ -190,15 +206,13 @@ def configure_all_registries(cluster_ids, measurements, all_cluster_ips) -> Gene
             "nodes": [{"ip_address": ip, "raft_port": 8444, "api_port": 8443} for ip in bootstrap_ips],
         }
 
-        response = requests.post(f"{url}/config", json=payload, timeout=10)
+        response = requests.post(f"http://{REGISTRY_IP}:9000/config", json=payload, timeout=10)
         response.raise_for_status()
 
     yield
 
-    # Cleanup: clear all registries
-    for cid in cluster_ids:
-        url = registry_backend_url(cid)
-        try:
-            requests.delete(f"{url}/config", timeout=10)
-        except Exception:
-            pass  # Best effort cleanup
+    # Cleanup: clear registry
+    try:
+        requests.delete(f"http://{REGISTRY_IP}:9000/config", timeout=10)
+    except Exception:
+        pass  # Best effort cleanup

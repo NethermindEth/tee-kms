@@ -226,11 +226,11 @@ fn parse_x509_cert(der_bytes: &[u8]) -> Result<CertInfo, QuoteSignatureError> {
         not_before: tbs.validity().not_before.to_string(),
         not_after: tbs.validity().not_after.to_string(),
         sig_alg: TEE_OID_REGISTRY
-            .get(&cert.signature_algorithm.oid())
+            .get(cert.signature_algorithm.oid())
             .map(|e| e.sn().to_string())
             .unwrap_or_else(|| cert.signature_algorithm.oid().to_string()),
         key_alg: TEE_OID_REGISTRY
-            .get(&tbs.subject_pki.algorithm.oid())
+            .get(tbs.subject_pki.algorithm.oid())
             .map(|e| e.sn().to_string())
             .unwrap_or_else(|| tbs.subject_pki.algorithm.oid().to_string()),
         key_bits: tbs

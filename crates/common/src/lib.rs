@@ -9,6 +9,7 @@
 pub mod api;
 pub mod bytes;
 pub mod config;
+pub mod http;
 pub mod logging;
 pub mod metrics;
 pub mod sensitive;
@@ -17,3 +18,4 @@ pub mod sensitive;
 pub use api::{ApiError, ErrorResponse, HealthResponse, MIN_PEERS_FOR_BOOTSTRAP};
 pub use bytes::{Bytes32, Bytes48};
 pub use config::*;
+pub use http::{create_client, create_client_with_connect_timeout};

@@ -8,13 +8,23 @@ from typing import Optional
 
 from rich.progress import Progress
 
-from . import _build_rsync_ssh_opts, remote_execute
+from . import remote_execute, get_host_config
 
 logger = logging.getLogger("guardian.vm")
 
 BRIDGE_NAME = "br0"
-DEV_VM_IP = "192.168.122.10"
-TEST_VM_BASE_IP = "192.168.122.20"
+
+# Nebula overlay network IPs (for developer access)
+NEBULA_DEV_VM_IP = "10.42.1.10"
+NEBULA_TEST_VM_BASE_IP = "10.42.1.20"
+
+# Bridge network IPs (for host-side operations)
+BRIDGE_DEV_VM_IP = "192.168.122.10"
+BRIDGE_TEST_VM_BASE_IP = "192.168.122.20"
+
+# Default to Nebula IPs for developer-facing code
+DEV_VM_IP = NEBULA_DEV_VM_IP
+TEST_VM_BASE_IP = NEBULA_TEST_VM_BASE_IP
 
 
 @dataclass(slots=True, frozen=True)
@@ -28,11 +38,12 @@ class VMTarget:
     octet: int
 
 
-def parse_vm_target(target: str | int) -> VMTarget:
+def parse_vm_target(target: str | int, host_id: int = 1) -> VMTarget:
     """Parse VM target (IP address or octet) into full VM parameters.
 
     Args:
-        target: Either full IP (e.g., "192.168.122.20") or last octet (e.g., "20" or 20)
+        target: Either full IP (e.g., "10.42.1.20") or last octet (e.g., "20" or 20)
+        host_id: Nebula host ID (1=TDX, 2=SEV). Default: 1 (TDX)
 
     Returns:
         VMTarget with ip, mac, cid, name, and octet
@@ -44,7 +55,7 @@ def parse_vm_target(target: str | int) -> VMTarget:
         full_ip = target_str
     else:
         octet = int(target_str)
-        full_ip = f"192.168.122.{octet}"
+        full_ip = f"10.42.{host_id}.{octet}"
 
     mac = f"52:54:00:12:34:{octet:02x}"
     cid = octet
@@ -149,64 +160,53 @@ EOF
 def build_vm_image(
     config,
     local_path: str,
-    remote_path: str = "~/nixos-tdx",
+    remote_path: str,
     build_cmd: str = "nix build -f guest-vm.nix -L -o guest-vm-result",
     rsync_excludes: Optional[list] = None,
     rsync_includes: Optional[list] = None,
     progress: Optional[Progress] = None,
     silent: bool = False,
+    host_type: str = "tdx",
 ):
-    """Build a VM image with configurable source sync and build command.
-
-    Args:
-        config: Guardian config
-        local_path: Local directory to sync
-        remote_path: Remote destination path
-        build_cmd: Build command to execute in remote_path
-        rsync_excludes: List of patterns to exclude from rsync
-        rsync_includes: List of patterns to include in rsync
-        progress: Optional Rich Progress object for progress tracking
-        silent: If True, suppress log messages
-    """
+    """Build a VM image on a remote host."""
     if rsync_excludes is None:
         rsync_excludes = ["logs/", "*.qcow2", "result", "*-result"]
 
-    sync_task = None
-    build_task = None
+    host_config = get_host_config(config, host_type)
 
     if progress:
-        sync_task = progress.add_task("Syncing files to remote", total=100)
+        sync_task = progress.add_task(f"Syncing to {host_type}", total=100)
+    else:
+        sync_task = None
 
     if not silent:
-        logger.info(f"Syncing {local_path} -> {remote_path}")
+        logger.info(f"Syncing {local_path} -> {host_type}:{remote_path}")
 
-    include_args = " ".join([f"--include='{pattern}'" for pattern in rsync_includes]) if rsync_includes else ""
-    exclude_args = " ".join([f"--exclude='{pattern}'" for pattern in rsync_excludes])
+    include_args = " ".join([f"--include='{p}'" for p in rsync_includes]) if rsync_includes else ""
+    exclude_args = " ".join([f"--exclude='{p}'" for p in rsync_excludes])
 
-    ssh_opts = _build_rsync_ssh_opts(config)
-
-    remote_config = config["remote"]
-    rsync_cmd = f"""
-    rsync -azv --delete {include_args} {exclude_args} \
-      -e "ssh {ssh_opts}" \
-      {local_path}/ {remote_config["username"]}@{remote_config["host"]}:{remote_path}/
-    """
+    ssh_opts = f"-i {host_config['ssh_key']} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
+    rsync_cmd = f"rsync -azv --delete {include_args} {exclude_args} -e 'ssh {ssh_opts}' {local_path}/ {host_config['username']}@{host_config['address']}:{remote_path}/"
 
     result = subprocess.run(rsync_cmd, shell=True, text=True)
     if result.returncode != 0:
-        raise Exception("Failed to sync files to remote")
+        raise Exception(f"Failed to sync to {host_type}")
 
     if progress and sync_task is not None:
         progress.update(sync_task, completed=100)
 
     if progress:
-        build_task = progress.add_task("Building VM image", total=100)
+        build_task = progress.add_task(f"Building on {host_type}", total=100)
         progress.update(build_task, completed=10)
+    else:
+        build_task = None
 
     if not silent:
-        logger.info("Building VM image...")
+        logger.info(f"Building VM image on {host_type}...")
 
-    remote_execute(config, f"cd {remote_path} && {build_cmd}", streaming=True, raise_on_nonzero=True)
+    remote_execute(
+        config, f"cd {remote_path} && {build_cmd}", streaming=True, raise_on_nonzero=True, host_type=host_type
+    )
 
     if progress and build_task is not None:
         progress.update(build_task, completed=100)
@@ -226,6 +226,7 @@ def launch_vm(
     disk_path: str,
     memory: str = "8G",
     cpus: int = 4,
+    host_type: str = "tdx",
 ):
     """Launch a VM with the given parameters.
 
@@ -239,21 +240,25 @@ def launch_vm(
         disk_path: Path to disk image
         memory: Memory allocation (default: "8G")
         cpus: Number of CPUs (default: 4)
+        host_type: Host to launch on (tdx/sev)
     """
-    check = remote_execute(config, f"pgrep -f 'mac={mac}'", streaming=False, raise_on_nonzero=False)
+    check = remote_execute(
+        config, f"pgrep -f 'mac={mac}'", streaming=False, raise_on_nonzero=False, host_type=host_type
+    )
     if check.returncode == 0:
         raise ValueError(f"MAC address {mac} already in use")
 
     writable_boot_path = f"/tmp/guardian-{name}.img"
-    remote_execute(config, f"rm -f {writable_boot_path}", streaming=False)
+    remote_execute(config, f"rm -f {writable_boot_path}", streaming=False, host_type=host_type)
     logger.info(f"Copying boot image for {name}...")
 
     remote_execute(
         config,
         f"cp {disk_path} {writable_boot_path} && chmod 644 {writable_boot_path}",
         streaming=False,
+        host_type=host_type,
     )
 
     qemu_cmd = build_qemu_command(name, ip, mac, cid, writable_boot_path, bios_path, memory=memory, cpus=cpus)
 
-    remote_execute(config, qemu_cmd, streaming=False, raise_on_nonzero=True)
+    remote_execute(config, qemu_cmd, streaming=False, raise_on_nonzero=True, host_type=host_type)

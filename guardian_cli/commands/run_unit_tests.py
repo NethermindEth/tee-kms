@@ -56,7 +56,7 @@ def main(launch_tui=True):
 
     config = load_config()
 
-    dev_vm = VMState(vm_id="Guest-VM", ip="192.168.122.10")
+    dev_vm = VMState(vm_id="Guest-VM", ip="10.42.1.10")
     monitor = VMMonitor([dev_vm], check_interval=2.0)
     monitor.start()
 
@@ -87,7 +87,7 @@ def main(launch_tui=True):
             config,
             name="guardian-dev-vm-0",
             mac="52:54:00:12:34:0a",
-            ip="192.168.122.10",
+            ip="10.42.1.10",
             cid=10,
             bios_path="~/nixos-tdx/guest-vm-result/OVMF_DEBUG.fd",
             disk_path="~/nixos-tdx/guest-vm-result/boot.img",
@@ -113,6 +113,7 @@ def main(launch_tui=True):
     sync_to_guest_vm()
     progress.update(cargo_sync_task, completed=100)
 
+    dev_vm_ip = "10.42.1.10"
     cache_check = remote_execute(
         config,
         "cd /workspace && "
@@ -123,7 +124,7 @@ def main(launch_tui=True):
         '[ ! flake.lock -nt "$CACHE" ] && '
         "echo ready || echo needs-setup",
         streaming=False,
-        target="192.168.122.10",
+        target=dev_vm_ip,
     )
     needs_setup = cache_check.stdout.strip() != "ready"
 
@@ -134,7 +135,7 @@ def main(launch_tui=True):
             config,
             "cd /workspace && direnv allow && direnv exec . true",
             streaming=True,
-            target="192.168.122.10",
+            target=dev_vm_ip,
             allocate_tty=launch_tui,
         )
         progress.update(dev_env_task, completed=100)
@@ -146,7 +147,7 @@ def main(launch_tui=True):
         config,
         'cd /workspace && source "$(ls -t .direnv/flake-profile-*.rc | head -1)" >/dev/null 2>&1 && cargo test --lib --bins --tests --color=always',
         streaming=True,
-        target="192.168.122.10",
+        target=dev_vm_ip,
         allocate_tty=launch_tui,
     )
     progress.update(test_task, completed=100)

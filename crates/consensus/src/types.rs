@@ -5,9 +5,8 @@ use serde::{Deserialize, Serialize};
 use std::io::Cursor;
 use std::net::SocketAddr;
 
-/// Node ID is the IPv4 address packed into a u64
-/// Example: 192.168.1.100 -> 3232235876 (0xC0A80164)
-pub type NodeId = u64;
+// Re-export NodeId from peer_registry (single source of truth)
+pub use peer_registry::types::NodeId;
 
 use crate::guardian_state::{ClusterRequest, ClusterResponse};
 

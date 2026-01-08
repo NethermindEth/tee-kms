@@ -1,96 +1,105 @@
 import os
-
 import click
 
 from .test import test
 from .vm_control import vm
-from .tunnel import tunnel
+from .nebula import nebula
 
 
 @click.group()
-@click.option(
-    "--parallel",
-    type=click.IntRange(0, 9),
-    help="Parallel workspace slot (0-9) for multi-worktree testing",
-)
+@click.option("--parallel", type=click.IntRange(0, 9), help="Parallel workspace slot (0-9)")
 def cli(parallel):
-    """Guardian - TDX Development CLI"""
+    """Guardian - TEE Development CLI"""
     if parallel is not None:
         os.environ["GUARDIAN_PARALLEL"] = str(parallel)
 
 
 cli.add_command(test)
 cli.add_command(vm)
-cli.add_command(tunnel)
+cli.add_command(nebula)
 
 
 @cli.command()
 def setup():
-    """Interactive setup wizard"""
-    from .setup import GuardianSetup
+    """Configure Guardian for TEE development."""
+    from .setup import run_setup
 
-    setup_wizard = GuardianSetup()
-    setup_wizard.run_setup()
+    run_setup()
 
 
 @cli.command()
 def config():
-    """Show current configuration"""
-    from .utils import format_table, load_config
+    """Show current configuration."""
+    from .utils import load_config
 
-    config = load_config()
+    cfg = load_config()
 
-    table_rows = [
-        ["Host", config["remote"]["host"], "Remote server"],
-        ["User", config["remote"]["username"], "SSH username"],
-        ["Workspace", config["paths"]["workspace"], "Remote workspace path"],
-    ]
+    # Identity
+    identity = cfg.get("identity", {})
+    if identity:
+        click.echo(f"Identity: {identity.get('user', '?')}@{identity.get('hostname', '?')}")
+        slot = identity.get("nebula_slot")
+        if slot:
+            click.echo(f"Nebula IP: 10.42.0.{slot}")
+        click.echo()
 
-    headers = ["Configuration", "Value", "Description"]
-    click.echo(format_table(table_rows, headers))
+    # Hosts
+    hosts = cfg.get("hosts", {})
+    if not hosts:
+        click.echo("No hosts configured. Run: guardian setup")
+        return
+
+    click.echo("Hosts:")
+    for name, h in hosts.items():
+        click.echo(f"  {name}: {h.get('username', 'root')}@{h.get('address', '?')}")
+        click.echo(f"         workspace: {h.get('workspace', '?')}")
+
+    # Trust Authority
+    ta = cfg.get("trustauthority", {})
+    if ta.get("api_key"):
+        click.echo(f"\nTrust Authority: configured ({ta.get('region', 'us')})")
 
 
 @cli.command()
+@click.argument("target", default="tdx.10")
 @click.argument("command", nargs=-1, required=False)
-@click.option("--target", "-t", type=int, default=10, help="Bridge network address suffix (expands to 192.168.122.N)")
-@click.option(
-    "--initial-command", "-i", default=None, help="Command to run initially (Ctrl+C to exit and continue in shell)"
-)
-@click.option("--workdir", "-w", default=None, help="Working directory for initial command")
-def ssh(command, target, initial_command, workdir):
-    """SSH into VM on bridge network (192.168.122.0/24)
+def ssh(target, command):
+    """SSH to a VM.
 
-    Uses ProxyJump through remote host. Common targets: 10 (guest), 20-24 (test VMs).
+    TARGET format: tdx.20, sev.30, or raw IP like 10.42.1.20
 
     \b
     Examples:
-      guardian ssh                    # SSH to guest VM (192.168.122.10)
-      guardian ssh --target 20        # SSH to test VM 1
-      guardian ssh "cargo test"       # Run command in guest VM
-      guardian ssh -t 20 -i "tail -f /var/log/messages"
+      guardian ssh tdx.10          # Dev VM on TDX
+      guardian ssh sev.10          # Dev VM on SEV
+      guardian ssh tdx.20          # Test VM 20 on TDX
+      guardian ssh 10.42.1.30      # Raw IP
+      guardian ssh tdx.10 "ls -la" # Run command
     """
-    from .utils import load_config, remote_execute, build_shell_wrapper, SSHResult
-    import subprocess
+    from .utils import load_config, remote_execute, parse_target
 
     config = load_config()
-    target_ip = f"192.168.122.{target}"
+    host_type, ip = parse_target(target)
 
     if command:
-        # Execute command with captured output (non-streaming)
-        result = remote_execute(config, " ".join(command), streaming=False, target=target_ip)
+        result = remote_execute(config, " ".join(command), streaming=False, target=ip, host_type=host_type)
         click.echo(result.stdout, nl=False)
         if result.stderr:
             click.echo(result.stderr, nl=False, err=True)
         if result.returncode != 0:
             raise SystemExit(result.returncode)
     else:
-        # Interactive shell with optional initial command
-        # Use bash for dev VM (target 10), sh for test VMs (busybox only has sh)
-        shell = "bash" if target == 10 else "sh"
-        cmd = build_shell_wrapper(initial_command, workdir, shell=shell) if initial_command else shell
-        # Interactive sessions should not have timeout (use None)
+        # Interactive shell
+        shell = "bash" if target.endswith(".10") or ip.endswith(".10") else "sh"
         exit_code = remote_execute(
-            config, cmd, streaming=True, target=target_ip, allocate_tty=True, raise_on_nonzero=False, timeout=None
+            config,
+            shell,
+            streaming=True,
+            target=ip,
+            allocate_tty=True,
+            raise_on_nonzero=False,
+            timeout=None,
+            host_type=host_type,
         )
         if exit_code != 0:
             raise SystemExit(exit_code)
@@ -98,36 +107,42 @@ def ssh(command, target, initial_command, workdir):
 
 @cli.command()
 @click.argument("command", nargs=-1, required=False)
-@click.option(
-    "--initial-command", "-i", default=None, help="Command to run initially (Ctrl+C to exit and continue in shell)"
-)
-@click.option("--workdir", "-w", default=None, help="Working directory for initial command")
-def ssh_host(command, initial_command, workdir):
-    """SSH directly to remote host
-
-    Connects directly to the remote host (no ProxyJump).
+@click.option("--host", "-H", type=click.Choice(["tdx", "sev"]), default="tdx", help="Host type")
+@click.option("-i", "--inline", "inline_cmd", help="Run inline command (streaming output)")
+def ssh_host(command, host, inline_cmd):
+    """SSH directly to a TEE host (not a VM).
 
     \b
     Examples:
-      guardian ssh-host                        # Interactive shell
-      guardian ssh-host "docker compose ps"    # Run command and exit
-      guardian ssh-host -i "docker compose up" -w /path  # Run command then shell
+      guardian ssh-host                     # TDX host shell
+      guardian ssh-host -H sev              # SEV host shell
+      guardian ssh-host "docker ps"         # Run command on TDX host
+      guardian ssh-host -i "docker compose up" # Run streaming command
     """
-    from .utils import load_config, remote_execute, build_shell_wrapper
+    from .utils import load_config, remote_execute
 
     config = load_config()
 
-    if command:
-        result = remote_execute(config, " ".join(command), streaming=False, target=None)
-        click.echo(result.stdout, nl=False)
-        if result.stderr:
-            click.echo(result.stderr, nl=False, err=True)
-        if result.returncode != 0:
-            raise SystemExit(result.returncode)
+    cmd = inline_cmd or (" ".join(command) if command else None)
+
+    if cmd:
+        if inline_cmd:
+            # Streaming output for inline command
+            exit_code = remote_execute(
+                config, cmd, streaming=True, allocate_tty=True, raise_on_nonzero=False, timeout=None, host_type=host
+            )
+            if exit_code != 0:
+                raise SystemExit(exit_code)
+        else:
+            result = remote_execute(config, cmd, streaming=False, host_type=host)
+            click.echo(result.stdout, nl=False)
+            if result.stderr:
+                click.echo(result.stderr, nl=False, err=True)
+            if result.returncode != 0:
+                raise SystemExit(result.returncode)
     else:
-        cmd = build_shell_wrapper(initial_command, workdir) if initial_command else "bash"
         exit_code = remote_execute(
-            config, cmd, streaming=True, target=None, allocate_tty=True, raise_on_nonzero=False, timeout=None
+            config, "bash", streaming=True, allocate_tty=True, raise_on_nonzero=False, timeout=None, host_type=host
         )
         if exit_code != 0:
             raise SystemExit(exit_code)

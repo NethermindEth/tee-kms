@@ -782,10 +782,18 @@ pub async fn generate_gossip_evidence(
             Ok(base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &json))
         }
         Tee::Snp => {
-            // SEV-SNP evidence generation would go here
-            // For now, return empty string (not implemented)
-            warn!("SEV-SNP gossip evidence generation not yet implemented");
-            Ok(String::new())
+            use attester::{snp::SnpAttester, Attester};
+
+            let attester = SnpAttester::default();
+            let evidence = attester
+                .get_evidence(report_data.to_vec())
+                .await
+                .map_err(|e| format!("Failed to generate SEV-SNP evidence: {e}"))?;
+
+            let json = serde_json::to_vec(&evidence)
+                .map_err(|e| format!("Failed to serialize evidence: {e}"))?;
+
+            Ok(base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &json))
         }
         _ => Err(format!("Unsupported TEE type: {tee:?}")),
     }

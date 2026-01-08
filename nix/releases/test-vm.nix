@@ -2,7 +2,7 @@
     # NixOS 25.11 release (commit: d355f89e) -- Updated: 2025-01-05
     url = "https://github.com/NixOS/nixpkgs/archive/d355f89e0014e51c9511298089d7ab55fd6f7056.tar.gz";
     sha256 = "01nxz6adq7lbpsidak1y2nrlvi8f7ds89zfn33bwfqfy4r2gkzhr";
-  }) { }
+  }) { system = "x86_64-linux"; }
 }:
 
 let
@@ -102,6 +102,65 @@ let
     ];
   });
 
+  # Static Nebula binary for the initrd
+  staticNebula = pkgs.pkgsStatic.nebula;
+
+  # Nebula configuration for VMs (lighthouse addresses will be discovered via DNS/hardcoded)
+  nebulaConfig = pkgs.writeText "nebula-config.yaml" (builtins.toJSON {
+    pki = {
+      ca = "/etc/nebula/ca.crt";
+      cert = "/etc/nebula/host.crt";
+      key = "/etc/nebula/host.key";
+    };
+
+    # Lighthouses - VMs discover these via static config
+    # These IPs are the Nebula IPs of the host machines
+    static_host_map = {
+      "10.42.1.1" = [ "192.168.122.1:4242" ];  # TDX host (reachable via bridge)
+      # Add more lighthouses as needed
+    };
+
+    lighthouse = {
+      am_lighthouse = false;
+      interval = 60;
+      hosts = [ "10.42.1.1" ];
+    };
+
+    listen = {
+      host = "0.0.0.0";
+      port = 4242;
+    };
+
+    punchy = {
+      punch = true;
+      respond = true;
+    };
+
+    tun = {
+      disabled = false;
+      dev = "nebula1";
+      drop_local_broadcast = false;
+      drop_multicast = false;
+      tx_queue = 500;
+      mtu = 1300;
+    };
+
+    firewall = {
+      outbound = [{ port = "any"; proto = "any"; host = "any"; }];
+      inbound = [
+        { port = "any"; proto = "any"; groups = [ "guardian-vms" ]; }
+        { port = "any"; proto = "any"; groups = [ "tee-hosts" ]; }
+        { port = "any"; proto = "any"; groups = [ "developers" ]; }
+        { port = "any"; proto = "icmp"; host = "any"; }
+      ];
+    };
+
+    logging = {
+      level = "info";
+      format = "json";
+    };
+  });
+
   # Default hl configuration for clean log viewing
   hlConfig = pkgs.writeText "hl-config.yaml" ''
     # Time format: YYYY-MM-DD HH:MM:SS (UTC, no timezone suffix)
@@ -114,9 +173,13 @@ let
     flatten: "always"
   '';
 
-  # udhcpc script to configure network and capture DHCP option 224 (node identity)
+  # udhcpc script to configure network, fetch Nebula certs, and start Nebula
+  # This runs as part of DHCP callback to minimize boot time
   udhcpcScript = pkgs.writeScript "udhcpc-default.script" ''
     #!/bin/sh
+    CERT_SERVER="192.168.122.1:9999"
+    NEBULA_DIR="/etc/nebula"
+
     case "$1" in
       bound|renew)
         # Configure network interface
@@ -135,6 +198,30 @@ let
         # Capture option 224 (node identity)
         mkdir -p /var/lib/dhcp
         echo "$opt224" > /var/lib/dhcp/option-224
+
+        # === Nebula Certificate Fetch ===
+        # Extract MAC address for cert server request
+        MAC=$(ip link show "$interface" | grep ether | awk '{print $2}')
+        
+        mkdir -p "$NEBULA_DIR"
+        
+        # Fetch certs from host (retries for robustness)
+        for attempt in 1 2 3; do
+          RESPONSE=$(wget -q -O - "http://$CERT_SERVER/cert?mac=$MAC" 2>/dev/null) && break
+          sleep 1
+        done
+
+        if [ -n "$RESPONSE" ]; then
+          # Parse JSON and decode base64 (using busybox tools)
+          # Response: {"cert": "base64...", "key": "base64...", "ca": "base64..."}
+          echo "$RESPONSE" | sed 's/.*"cert":"\([^"]*\)".*/\1/' | base64 -d > "$NEBULA_DIR/host.crt"
+          echo "$RESPONSE" | sed 's/.*"key":"\([^"]*\)".*/\1/' | base64 -d > "$NEBULA_DIR/host.key"
+          echo "$RESPONSE" | sed 's/.*"ca":"\([^"]*\)".*/\1/' | base64 -d > "$NEBULA_DIR/ca.crt"
+          chmod 600 "$NEBULA_DIR/host.key"
+          
+          # Signal that certs are ready
+          touch "$NEBULA_DIR/.ready"
+        fi
         ;;
 
       deconfig)
@@ -199,6 +286,21 @@ let
           system("/usr/bin/ssh-keygen -t ed25519 -f /etc/ssh/ssh_host_ed25519_key -N \"\" >/dev/null 2>&1");
           system("/usr/bin/sshd -f /etc/ssh/sshd_config");
 
+          // Start Nebula if certs were fetched during DHCP
+          if (access("/etc/nebula/.ready", F_OK) == 0) {
+              printf("Starting Nebula overlay network...\n");
+              // Fork nebula into background
+              if (fork() == 0) {
+                  execl("/bin/nebula", "nebula", "-config", "/etc/nebula/config.yaml", NULL);
+                  _exit(1);
+              }
+              // Brief pause to let nebula establish tunnel
+              sleep(2);
+              printf("Nebula started\n");
+          } else {
+              printf("WARNING: Nebula certs not found, skipping overlay network\n");
+          }
+
           printf("Starting Guardian service (foreground with auto-restart)...\n");
           while(1) {
               int status = system("/bin/guardian");
@@ -223,6 +325,9 @@ let
       { object = "${rustWorkspace}/bin/guardian"; symlink = "/bin/guardian"; }
       # Add hl log viewer
       { object = "${pkgs.hl-log-viewer}/bin/hl"; symlink = "/bin/hl"; }
+      # Add Nebula for overlay networking
+      { object = "${staticNebula}/bin/nebula"; symlink = "/bin/nebula"; }
+      { object = nebulaConfig; symlink = "/etc/nebula/config.yaml"; }
     ];
     prepend = [
       (pkgs.runCommand "initrd-config" {

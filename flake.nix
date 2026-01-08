@@ -4,79 +4,70 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-25.05";
     nixpkgs-unstable.url = "github:NixOS/nixpkgs/nixos-unstable";
-    disko = {url = "github:nix-community/disko";  inputs.nixpkgs.follows = "nixpkgs";};
-
-    sops-nix = {url = "github:Mic92/sops-nix"; inputs.nixpkgs.follows = "nixpkgs";};
-    flake-utils.url = "github:numtide/flake-utils";
-    rust-overlay = {url = "github:oxalica/rust-overlay"; inputs.nixpkgs.follows = "nixpkgs-unstable";};
+    disko = { url = "github:nix-community/disko"; inputs.nixpkgs.follows = "nixpkgs"; };
+    sops-nix = { url = "github:Mic92/sops-nix"; inputs.nixpkgs.follows = "nixpkgs"; };
+    rust-overlay = { url = "github:oxalica/rust-overlay"; inputs.nixpkgs.follows = "nixpkgs-unstable"; };
   };
 
-  outputs = { self, nixpkgs, nixpkgs-unstable, disko, sops-nix, flake-utils, rust-overlay }:
+  outputs = { self, nixpkgs, nixpkgs-unstable, disko, sops-nix, rust-overlay }:
     let
       system = "x86_64-linux";
+
+      # Development packages (unstable + rust overlay)
+      devPkgs = import nixpkgs-unstable {
+        inherit system;
+        overlays = [ (import rust-overlay) ];
+      };
+
+      rustToolchain = devPkgs.rust-bin.selectLatestNightlyWith (toolchain:
+        toolchain.default.override {
+          extensions = [ "rust-src" "rustfmt" "clippy" "rust-analyzer" ];
+        }
+      );
+
+      # Intel DCAP development package (headers + stub library for bindgen)
+      intel-dcap = devPkgs.callPackage ./nix/packages/intel-dcap.nix { };
 
       # Host configuration factory
       mkHost = import ./nix/lib/mk-host.nix {
         inherit nixpkgs system disko sops-nix self;
       };
 
-    in
+    in {
+      devShells.${system}.default = devPkgs.mkShell {
+        nativeBuildInputs = with devPkgs; [ rustToolchain pkg-config clang ];
+        buildInputs = with devPkgs; [ openssl openssl.dev libclang.lib intel-dcap.dev ];
 
-      # Per-system outputs (dev shells)
-    flake-utils.lib.eachDefaultSystem (system:
-      let
-        # Development uses unstable + rust overlay
-        pkgs = import nixpkgs-unstable {
-          inherit system;
-          overlays = [ (import rust-overlay) ];
-        };
+        packages = with devPkgs; [
+          rust-analyzer
+          uv
+          nixos-anywhere
+          diffoscopeMinimal
+          nix-diff
+          nebula
+        ];
 
-        rustToolchain = pkgs.rust-bin.selectLatestNightlyWith (toolchain:
-          toolchain.default.override {
-            extensions = [ "rust-src" "rustfmt" "clippy" "rust-analyzer" ];
-          }
-        );
+        OPENSSL_DIR = "${devPkgs.openssl.dev}";
+        OPENSSL_LIB_DIR = "${devPkgs.openssl.out}/lib";
+        OPENSSL_INCLUDE_DIR = "${devPkgs.openssl.dev}/include";
+        PKG_CONFIG_PATH = "${devPkgs.openssl.dev}/lib/pkgconfig";
+        LIBCLANG_PATH = "${devPkgs.libclang.lib}/lib";
+        BINDGEN_EXTRA_CLANG_ARGS = "-I${intel-dcap.dev}/include";
+        LIBRARY_PATH = "${intel-dcap.dev}/lib";
+        LD_LIBRARY_PATH = "${intel-dcap.dev}/lib";
+        RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";
+        RUST_BACKTRACE = "1";
 
-        # Intel DCAP development package (headers + stub library for bindgen)
-        intel-dcap = pkgs.callPackage ./nix/packages/intel-dcap.nix { };
-
-        nativeBuildInputs = with pkgs; [ rustToolchain pkg-config clang ];
-        buildInputs = with pkgs; [ openssl openssl.dev libclang.lib intel-dcap.dev ];
-
-      in
-      {
-        devShells.default = pkgs.mkShell {
-          inherit buildInputs nativeBuildInputs;
-          packages = with pkgs; [
-            rust-analyzer
-            uv
-            nixos-anywhere
-            diffoscopeMinimal
-            nix-diff
-            sshuttle
-          ];
-
-          OPENSSL_DIR = "${pkgs.openssl.dev}";
-          OPENSSL_LIB_DIR = "${pkgs.openssl.out}/lib";
-          OPENSSL_INCLUDE_DIR = "${pkgs.openssl.dev}/include";
-          PKG_CONFIG_PATH = "${pkgs.openssl.dev}/lib/pkgconfig";
-          LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";
-          BINDGEN_EXTRA_CLANG_ARGS = "-I${intel-dcap.dev}/include";
-          LIBRARY_PATH = "${intel-dcap.dev}/lib";
-          LD_LIBRARY_PATH = "${intel-dcap.dev}/lib";
-          RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";
-          RUST_BACKTRACE = "1";
-
-          shellHook = ''
-            export PATH="$PWD/.venv/bin:$PATH"
-            echo "-- TEE Guardian Dev Environment ---"
-            echo "  guardian test unit          - Run Rust tests in TDX guest VM"
-            echo "  guardian test integration   - Run service integration tests"
-            echo ""
-          '';
-        };
-      }
-    ) // {
+        shellHook = ''
+          export PATH="$PWD/.venv/bin:$PATH"
+          echo "-- TEE Guardian Dev Environment ---"
+          echo "  guardian nebula join        - Connect to Nebula overlay network"
+          echo "  guardian ssh                - SSH to development VM"
+          echo "  guardian test unit          - Run Rust tests in TDX guest VM"
+          echo "  guardian test integration   - Run service integration tests"
+          echo ""
+        '';
+      };
 
       overlays.default = import ./nix/overlay.nix;
 
@@ -87,8 +78,7 @@
             config.allowUnfree = true;
             overlays = [ self.overlays.default ];
           };
-        in
-        {
+        in {
           # Intel SGX/TDX packages
           inherit (pkgs)
             sgxDebianRepo
@@ -108,35 +98,35 @@
             sgx-ra-service
             sgx-pck-id-retrieval-tool;
 
-          # QEMU variants
-          inherit (pkgs) qemu-coco qemu-tdx qemu-sev;
+          # IGVM library (C API for IGVM file format)
+          inherit (pkgs) libigvm;
+
+          # QEMU with full confidential computing support
+          inherit (pkgs) qemu-coco;
 
           # AMD SEV-SNP packages
           inherit (pkgs) snphost;
 
           # Other tools
           inherit (pkgs) trustauthority-cli;
+
+          # Kexec installer tarballs for nixos-anywhere
+          # Usage: nixos-anywhere --kexec $(nix build .#kexec-open-metal-tdx-dev --print-out-paths)/tarball/*.tar.gz ...
+          kexec-open-metal-tdx-dev = self.nixosConfigurations.open-metal-tdx-dev-kexec.config.system.build.kexecTarball;
         };
 
       nixosConfigurations = {
         # Intel TDX hosts
-        ovh-tdx-development = mkHost "ovh-tdx-development" { };
-        ovh-tdx-development-bootstrap = mkHost "ovh-tdx-development" { bootstrap = true; };
-
         open-metal-tdx-dev = mkHost "open-metal-tdx-dev" { };
-        open-metal-tdx-dev-bootstrap = mkHost "open-metal-tdx-dev" { bootstrap = true; };
-        open-metal-tdx-dev-kexec = mkHost "open-metal-tdx-dev" {
-          bootstrap = true;
-          kexecInstaller = true;
-        };
+        open-metal-tdx-dev-kexec = mkHost "open-metal-tdx-dev" { kexecInstaller = true; };
 
         # AMD SEV-SNP hosts
-        # hetzner-sev-development = mkHost "hetzner-sev-development" { };
+        hetzner-sev-dev = mkHost "hetzner-sev-dev" { };
       };
 
       hydraJobs = {
-        v0-1-0-tdx = import ./nix/releases/v0.1.0-tdx.nix;
-        test-vm = import ./nix/releases/test-vm.nix;
+        v0-1-0-tdx = import ./nix/releases/v0.1.0-tdx.nix {};
+        test-vm = import ./nix/releases/test-vm.nix {};
       };
     };
 }

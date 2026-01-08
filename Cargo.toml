@@ -41,7 +41,7 @@ lazy_static = "1.4"
 secp256k1 = { version = "0.29", features = ["rand-std", "global-context"] }
 
 # Confidential Containers dependencies
-attester = { git = "https://github.com/confidential-containers/guest-components", tag = "v0.16.0", default-features = false, features = ["tdx-attester"] }
+attester = { git = "https://github.com/confidential-containers/guest-components", tag = "v0.16.0", default-features = false, features = ["tdx-attester", "snp-attester"] }
 verifier = { git = "https://github.com/confidential-containers/trustee", tag = "v0.16.0", default-features = false, features = ["tdx-verifier", "snp-verifier"] }
 kbs-types = "0.14.0"
 

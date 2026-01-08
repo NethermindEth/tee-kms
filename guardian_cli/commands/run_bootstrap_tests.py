@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
-"""Bootstrap tests runner: build image, cleanup VMs, run pytest.
+"""Bootstrap tests runner.
 
-This module is invoked with pre-acquired cluster IDs. Cluster acquisition
-and release is handled by the CLI (test.py). Bootstrap tests launch their
-own VMs via pytest fixtures.
+Optimizations:
+- Parallel VM image builds across hosts (TDX + SEV simultaneously)
+- Early failure detection
 """
 
 import logging
 import subprocess
 import sys
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from guardian_cli.tui import startup_tui, wait_for_user_exit
-from guardian_cli.utils import load_config, remote_execute
+from guardian_cli.utils import load_config, remote_execute, get_host_config, HOSTS
 from guardian_cli.utils.cluster import cluster_id_to_ips, clear_cluster_registry
 from guardian_cli.utils.measurements import extract_measurements
 from guardian_cli.utils.status_renderer import ClusterVMMetrics, HEALTH_PORT, get_docker_cmd, get_tests_tab_conf
@@ -24,63 +24,18 @@ logger = logging.getLogger("guardian.bootstrap_tests")
 
 
 def _kill_vm(target: str) -> None:
-    """Kill a VM by target octet."""
+    """Kill a single VM by target."""
     subprocess.run(["guardian", "vm", "kill", "-t", target], capture_output=True)
 
 
-def main(launch_tui=True, test_name=None, cluster_ids: list[int] = None):
-    """Run bootstrap tests.
-
-    Args:
-        launch_tui: If True, launch TUI with status renderer
-        test_name: If provided, run only tests matching this pattern
-        cluster_ids: List of pre-acquired cluster IDs (required)
-    """
-    if not cluster_ids:
-        logger.error("cluster_ids required")
-        return 1
-
-    logger.info("=" * 60)
-    logger.info("Guardian Bootstrap Tests")
-    logger.info("=" * 60)
-
-    config = load_config()
-    workspace = config["paths"]["workspace"]
-
-    logger.info(f"Clusters: {cluster_ids}")
-
-    # Bootstrap tests use all 10 IPs
-    all_ips = cluster_id_to_ips(cluster_ids[0])
-    all_octets = [int(ip.split(".")[-1]) for ip in all_ips]
-
-    vm_states = [
-        VMState(vm_id=f"VM-{ip.split('.')[-1]}", ip=ip, health_url=f"http://{ip}:{HEALTH_PORT}/health")
-        for ip in all_ips
-    ]
-
-    monitor = VMMonitor(vm_states, check_interval=0.5, health_timeout=5)
-    monitor.start()
-
-    metrics = ClusterVMMetrics(monitor)
-
-    if launch_tui:
-        tab_conf = get_tests_tab_conf(workspace, cluster_ids, all_ips)
-        tab_manager, progress = startup_tui("Guardian Bootstrap Tests", tab_conf, metrics)
-    else:
-        from rich.progress import Progress
-
-        progress = Progress(disable=True)
-        tab_manager = None
-
-    exit_code = 1
+def _build_on_host(config: dict, host_type: str, progress=None) -> tuple[str, bool, str | None]:
+    """Build VM image on a single host. Returns (host_type, success, error)."""
     try:
-        # Build VM image
-        logger.info("Building VM image...")
-        metrics.phase = "Building..."
+        host_config = get_host_config(config, host_type)
         build_vm_image(
             config,
             local_path=str(Path(__file__).parent.parent.parent),
-            remote_path=workspace,
+            remote_path=host_config["workspace"],
             build_cmd="nix build .#hydraJobs.test-vm.all -L -o test-vm-result",
             rsync_includes=[
                 "crates/***",
@@ -93,29 +48,131 @@ def main(launch_tui=True, test_name=None, cluster_ids: list[int] = None):
             ],
             rsync_excludes=["*"],
             progress=progress,
+            host_type=host_type,
         )
+        return host_type, True, None
+    except Exception as e:
+        return host_type, False, str(e)
 
-        # Extract measurements
-        logger.info("Extracting measurements...")
-        metrics.phase = "Measurements..."
+
+def main(
+    launch_tui: bool = True,
+    test_name: str | None = None,
+    cluster_ids: list[int] | None = None,
+    host_types: list[str] | None = None,
+) -> int:
+    """Run bootstrap tests.
+
+    Args:
+        launch_tui: Whether to launch the TUI
+        test_name: Specific test to run (optional)
+        cluster_ids: List of cluster IDs to use
+        host_types: List of host types (tdx, sev)
+
+    Returns:
+        Exit code (0 = success)
+    """
+    if not cluster_ids:
+        logger.error("cluster_ids required")
+        return 1
+    if not host_types:
+        host_types = ["tdx"]
+
+    logger.info("=" * 60)
+    logger.info(f"Guardian Bootstrap Tests")
+    logger.info(f"Hosts: {', '.join(host_types)} | Clusters: {cluster_ids}")
+    logger.info("=" * 60)
+
+    config = load_config()
+
+    # Get workspace from first configured host
+    primary_host = host_types[0]
+    primary_config = get_host_config(config, primary_host)
+    primary_workspace = primary_config["workspace"]
+
+    # Get all IPs across hosts
+    cluster_ips = cluster_id_to_ips(cluster_ids[0], host_types)
+    all_ips = []
+    for ht in host_types:
+        all_ips.extend(cluster_ips[ht])
+    all_octets = sorted(set(int(ip.split(".")[-1]) for ip in all_ips))
+
+    # Create VM states for monitoring
+    vm_states = [
+        VMState(vm_id=f"VM-{ip.split('.')[-1]}", ip=ip, health_url=f"http://{ip}:{HEALTH_PORT}/health")
+        for ip in all_ips
+    ]
+
+    monitor = VMMonitor(vm_states, check_interval=0.5, health_timeout=5)
+    monitor.start()
+
+    metrics = ClusterVMMetrics(monitor)
+
+    if launch_tui:
+        tab_conf = get_tests_tab_conf(primary_workspace, cluster_ids, all_ips)
+        tab_manager, progress = startup_tui("Guardian Bootstrap Tests", tab_conf, metrics)
+    else:
+        from rich.progress import Progress
+
+        progress = Progress(disable=True)
+        tab_manager = None
+
+    exit_code = 1
+    try:
+        # === Phase 1: Parallel VM image builds ===
+        logger.info(f"Building VM images on {len(host_types)} host(s)...")
+
+        build_failed = False
+        if len(host_types) > 1:
+            # Parallel builds
+            with ThreadPoolExecutor(max_workers=len(host_types)) as executor:
+                futures = {executor.submit(_build_on_host, config, ht, progress): ht for ht in host_types}
+                for future in as_completed(futures):
+                    host_type, success, error = future.result()
+                    if success:
+                        logger.info(f"[OK] Build completed on {host_type}")
+                    else:
+                        logger.error(f"[FAIL] Build failed on {host_type}: {error}")
+                        build_failed = True
+        else:
+            # Single host build
+            host_type, success, error = _build_on_host(config, host_types[0], progress)
+            if not success:
+                logger.error(f"[FAIL] Build failed: {error}")
+                build_failed = True
+
+        if build_failed:
+            logger.error("Build failed, aborting tests")
+            return 1
+
+        # === Phase 2: Extract measurements ===
         extraction_octet = all_octets[0]
-        extract_measurements(config=config, workspace=workspace, ip_octet=extraction_octet, progress=progress)
+        try:
+            extract_measurements(
+                config=config,
+                workspace=primary_workspace,
+                ip_octet=extraction_octet,
+                progress=progress,
+                host_type=primary_host,
+            )
+        except Exception as e:
+            logger.error(f"Failed to extract measurements: {e}")
+            return 1
 
-        # Start Docker
-        logger.info("Starting Docker...")
-        metrics.phase = "Docker..."
-        docker_cmd = get_docker_cmd(workspace, cluster_ids)
+        # === Phase 3: Start Docker services ===
+        logger.info("Starting Docker services...")
+        docker_cmd = get_docker_cmd(primary_workspace, cluster_ids)
         if launch_tui and tab_manager:
             tab_manager.spawn_tab(2, focus=False)
         else:
-            remote_execute(config, f"{docker_cmd} -d", streaming=True)
+            remote_execute(config, f"{docker_cmd} -d", streaming=True, host_type=primary_host)
 
-        # Cleanup existing VMs (unless running single test)
+        # === Phase 4: Cleanup existing VMs ===
         if not test_name:
-            logger.info("Cleaning up VMs...")
-            metrics.phase = "Cleanup..."
-            with ThreadPoolExecutor(max_workers=len(all_octets)) as executor:
-                list(executor.map(lambda o: _kill_vm(str(o)), all_octets))
+            logger.info("Cleaning up existing VMs...")
+            targets = [f"{ht}.{o}" for ht in host_types for o in all_octets]
+            with ThreadPoolExecutor(max_workers=len(targets)) as executor:
+                list(executor.map(_kill_vm, targets))
 
             for vm_state in vm_states:
                 try:
@@ -123,42 +180,39 @@ def main(launch_tui=True, test_name=None, cluster_ids: list[int] = None):
                 except Exception:
                     pass
 
-        # Run pytest (bootstrap tests launch their own VMs via fixtures)
-        metrics.phase = "Testing..."
+        # === Phase 5: Run pytest (bootstrap tests launch their own VMs) ===
         pytest_cmd = [
             "pytest",
             f"--cluster-ids={','.join(map(str, cluster_ids))}",
+            f"--host-types={','.join(host_types)}",
             "-v",
             "--tb=short",
             "-m",
             "bootstrap",
         ]
 
-        if test_name and ("::" in test_name or test_name.endswith(".py")):
-            pytest_cmd.append(f"tests/bootstrap/{test_name}")
-        elif test_name:
-            pytest_cmd.extend(["-k", test_name, "tests/bootstrap"])
+        if test_name:
+            if "::" in test_name or test_name.endswith(".py"):
+                pytest_cmd.append(f"tests/bootstrap/{test_name}")
+            else:
+                pytest_cmd.extend(["-k", test_name, "tests/bootstrap"])
         else:
             pytest_cmd.append("tests/bootstrap")
 
         logger.info(f"Running: {' '.join(pytest_cmd)}")
-
         result = subprocess.run(pytest_cmd, cwd=str(Path(__file__).parent.parent.parent))
         exit_code = result.returncode
 
         if exit_code == 0:
             logger.info("[OK] Tests passed")
-            metrics.phase = "Passed"
         else:
             logger.error(f"[FAIL] Tests failed (exit {exit_code})")
-            metrics.phase = f"Failed ({exit_code})"
 
         if launch_tui:
             wait_for_user_exit()
 
     finally:
         monitor.stop()
-        # Clear registries (cluster release handled by caller)
         for cid in cluster_ids:
             try:
                 clear_cluster_registry(config, cid)
@@ -172,9 +226,11 @@ if __name__ == "__main__":
     import argparse
 
     parser = argparse.ArgumentParser()
-    parser.add_argument("--test", default=None, help="Test pattern")
-    parser.add_argument("--cluster-ids", required=True, help="Comma-separated cluster IDs")
+    parser.add_argument("--test", default=None)
+    parser.add_argument("--cluster-ids", required=True)
+    parser.add_argument("--host-types", default="tdx")
     args = parser.parse_args()
 
     cids = [int(x.strip()) for x in args.cluster_ids.split(",")]
-    sys.exit(main(launch_tui=True, test_name=args.test, cluster_ids=cids))
+    htypes = [x.strip() for x in args.host_types.split(",")]
+    sys.exit(main(launch_tui=True, test_name=args.test, cluster_ids=cids, host_types=htypes))

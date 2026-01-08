@@ -42,6 +42,3 @@ pub use raft_api_server::{start_raft_api_server, RaftApiState};
 pub use raft_node::RaftNode;
 pub use storage::{new_store, Store};
 pub use types::{ClusterConfig, NodeId};
-
-/// Default RAFT RPC port.
-pub const RAFT_RPC_PORT: u16 = 8444;

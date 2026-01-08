@@ -6,18 +6,15 @@ Manages exclusive access to test clusters on the TDX host using:
 - mtime-based TTL for automatic decay of stale locks
 - Background heartbeat to keep locks alive during long test runs
 
-Cluster mapping:
-    Cluster 0: 192.168.122.20-29
-    Cluster 1: 192.168.122.30-39
+Cluster mapping (Nebula IPs via overlay network):
+    Cluster 0: 10.42.1.20-29 (TDX host)
+    Cluster 1: 10.42.1.30-39
     ...
-    Cluster 9: 192.168.122.110-119
+    Cluster 9: 10.42.1.110-119
 
-Docker registry mapping (fixed IPs on guardian network 172.20.0.0/24):
-    measurement-registry (proxy): 172.20.0.2
-    registry-cluster-0: 172.20.0.10
-    registry-cluster-1: 172.20.0.11
-    ...
-    registry-cluster-9: 172.20.0.19
+Docker services (Nebula IPs, routed via host running them):
+    measurement-registry: 10.42.100.2
+    openobserve: 10.42.100.100
 """
 
 from __future__ import annotations
@@ -43,11 +40,12 @@ LOCK_DIR = "/var/run/guardian-locks"
 TTL_SECONDS = 120  # Lock expires after 2 minutes without heartbeat
 HEARTBEAT_INTERVAL = 60  # Touch lock file every 60 seconds
 NUM_CLUSTERS = 10
+DEFAULT_HOST_ID = 1  # TDX host
 
-# Docker network IPs (matches docker-compose.yml)
-DOCKER_NETWORK = "172.20.0.0/24"
-REGISTRY_PROXY_IP = "172.20.0.2"
-REGISTRY_BACKEND_BASE_OCTET = 10  # registry-cluster-0 at .10, cluster-1 at .11, etc.
+# Docker services via Nebula (routed via the host running them)
+DOCKER_SUBNET = "10.42.100.0/24"
+REGISTRY_IP = "10.42.100.2"
+OPENOBSERVE_IP = "10.42.100.100"
 
 
 @dataclass
@@ -80,20 +78,35 @@ class ClusterAllocation:
         return self.ips[5:]
 
 
-def cluster_id_to_ips(cluster_id: int) -> list[str]:
+def cluster_id_to_ips(cluster_id: int, host_types: list[str] | None = None) -> dict[str, list[str]]:
     """
-    Convert a cluster ID to its IP range.
+    Convert a cluster ID to its Nebula IP ranges across hosts.
 
-    Cluster 0: 192.168.122.20-29
-    Cluster 1: 192.168.122.30-39
+    Cluster 0: tdx=10.42.1.20-29, sev=10.42.2.20-29
+    Cluster 1: tdx=10.42.1.30-39, sev=10.42.2.30-39
     ...
-    Cluster 9: 192.168.122.110-119
+
+    Args:
+        cluster_id: Cluster ID (0-9)
+        host_types: List of host types to include (default: ["tdx"])
+
+    Returns:
+        Dict mapping host_type -> list of 10 IPs
     """
+    from . import HOSTS
+
     if cluster_id < 0 or cluster_id > 9:
         raise ValueError(f"cluster_id must be 0-9, got {cluster_id}")
 
+    if host_types is None:
+        host_types = ["tdx"]
+
     base_octet = 20 + (cluster_id * 10)
-    return [f"192.168.122.{base_octet + i}" for i in range(10)]
+    result = {}
+    for ht in host_types:
+        host_id = HOSTS[ht]["id"]
+        result[ht] = [f"10.42.{host_id}.{base_octet + i}" for i in range(10)]
+    return result
 
 
 def ip_to_cluster_id(ip: str) -> int:
@@ -102,38 +115,16 @@ def ip_to_cluster_id(ip: str) -> int:
     return (octet - 20) // 10
 
 
-def registry_backend_ip(cluster_id: int) -> str:
+def registry_url() -> str:
     """
-    Get the Docker IP address of the registry backend for a cluster.
+    Get the URL of the measurement registry.
 
-    These are fixed IPs defined in docker-compose.yml:
-        Cluster 0: 172.20.0.10
-        Cluster 1: 172.20.0.11
-        ...
-        Cluster 9: 172.20.0.19
-
-    Args:
-        cluster_id: Cluster ID (0-9)
+    The registry is accessible via Nebula at a fixed IP.
 
     Returns:
-        IP address string (e.g., "172.20.0.10")
+        URL string (e.g., "http://10.42.100.2:9000")
     """
-    if cluster_id < 0 or cluster_id > 9:
-        raise ValueError(f"cluster_id must be 0-9, got {cluster_id}")
-    return f"172.20.0.{REGISTRY_BACKEND_BASE_OCTET + cluster_id}"
-
-
-def registry_backend_url(cluster_id: int) -> str:
-    """
-    Get the HTTP URL of the registry backend for a cluster.
-
-    Args:
-        cluster_id: Cluster ID (0-9)
-
-    Returns:
-        URL string (e.g., "http://172.20.0.10:9000")
-    """
-    return f"http://{registry_backend_ip(cluster_id)}:9000"
+    return f"http://{REGISTRY_IP}:9000"
 
 
 @dataclass
@@ -217,10 +208,11 @@ class ClusterAllocator:
         self._lock = threading.Lock()
 
     def _ssh_execute(self, command: str, raise_on_error: bool = True) -> tuple[int, str, str]:
-        """Execute command on TDX host via SSH."""
+        """Execute command on TDX host via SSH (locks are shared across all hosts)."""
         from . import remote_execute, SSHResult
 
-        result = remote_execute(self.config, command, streaming=False, raise_on_nonzero=False)
+        # Always use TDX host for cluster locks (it's the primary lighthouse)
+        result = remote_execute(self.config, command, streaming=False, raise_on_nonzero=False, host_type="tdx")
         assert isinstance(result, SSHResult)
 
         if raise_on_error and result.returncode != 0:
@@ -383,9 +375,11 @@ class ClusterAllocator:
                     continue
 
             if self._try_acquire_lock(cluster_id, session_id, purpose):
+                # Get TDX IPs for the allocation (cluster allocator is TDX-focused)
+                ips_by_host = cluster_id_to_ips(cluster_id, host_types=["tdx"])
                 allocation = ClusterAllocation(
                     cluster_id=cluster_id,
-                    ips=cluster_id_to_ips(cluster_id),
+                    ips=ips_by_host["tdx"],
                     session_id=session_id,
                     lock_path=f"{LOCK_DIR}/cluster-{cluster_id}.lock",
                 )
@@ -464,9 +458,7 @@ def configure_cluster_registry(
     """
     Configure a cluster's registry with measurements and bootstrap nodes.
 
-    Calls the registry's POST /config endpoint using the fixed Docker IP.
-    This can be called from the local machine (via sshuttle tunnel) or
-    from the TDX host (via SSH).
+    Calls the registry's POST /config endpoint via Nebula network.
 
     Args:
         config: Guardian config
@@ -477,7 +469,7 @@ def configure_cluster_registry(
     """
     import requests
 
-    url = f"{registry_backend_url(cluster_id)}/config"
+    url = f"{registry_url()}/config"
 
     payload = {
         "namespace": namespace,
@@ -504,7 +496,7 @@ def clear_cluster_registry(config: dict, cluster_id: int) -> None:
     """
     Clear a cluster's registry configuration.
 
-    Uses the fixed Docker IP to call the registry's DELETE endpoint.
+    Uses the Nebula IP to call the registry's DELETE endpoint.
     Failures are logged but not raised (cleanup is best-effort).
 
     Args:
@@ -513,7 +505,7 @@ def clear_cluster_registry(config: dict, cluster_id: int) -> None:
     """
     import requests
 
-    url = f"{registry_backend_url(cluster_id)}/config"
+    url = f"{registry_url()}/config"
 
     try:
         response = requests.delete(url, timeout=10)

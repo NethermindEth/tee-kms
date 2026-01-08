@@ -1,18 +1,12 @@
-# Confidential Computing Packages Overlay
-#
 # Provides packages for both Intel TDX and AMD SEV-SNP confidential computing hosts.
-# Usage: nixpkgs.overlays = [ (import ./nix/overlay.nix) ];
 
 final: prev:
 
 let
-  # Import all SGX packages from consolidated definition
   sgxPackages = final.callPackage ./packages/sgx { };
 in
 {
-  # =============================================================================
-  # Intel SGX/TDX Packages
-  # =============================================================================
+  # === Intel SGX/TDX Packages ===
 
   inherit (sgxPackages)
     sgxDebianRepo
@@ -32,39 +26,18 @@ in
     sgx-ra-service
     sgx-pck-id-retrieval-tool;
 
-  # =============================================================================
-  # QEMU - Confidential Computing Build
-  # =============================================================================
+  # === IGVM Library (required for QEMU IGVM support) ===
 
-  # Unified QEMU with configurable confidential computing features
-  qemu-coco = final.callPackage ./packages/qemu.nix {
-    tdxSupport = true;
-    sevSnpSupport = true;
-    vfioPassthrough = true;
-  };
+  libigvm = final.callPackage ./packages/igvm.nix { };
 
-  # Convenience aliases for specific configurations
-  qemu-tdx = final.callPackage ./packages/qemu.nix {
-    tdxSupport = true;
-    sevSnpSupport = false;
-    vfioPassthrough = true;
-  };
+  # Single QEMU package with full confidential computing support (TDX + SEV-SNP + IGVM)
+  qemu-coco = final.callPackage ./packages/qemu.nix { };
 
-  qemu-sev = final.callPackage ./packages/qemu.nix {
-    tdxSupport = false;
-    sevSnpSupport = true;
-    vfioPassthrough = true;
-  };
-
-  # =============================================================================
-  # AMD SEV-SNP Packages
-  # =============================================================================
+  # === AMD SEV-SNP Utilities ===
 
   snphost = final.callPackage ./packages/snphost.nix { };
 
-  # =============================================================================
-  # Other Confidential Computing Tools
-  # =============================================================================
+  # === Intel SGX/TDX Utilities ===
 
   trustauthority-cli = prev.callPackage ./packages/trustauthority-cli.nix { };
 }

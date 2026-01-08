@@ -64,7 +64,7 @@
 use crate::raft_node::RaftNode;
 use crate::types::NodeId;
 use bootstrap::TrustedPeerRegistry;
-use common::HealthResponse;
+use common::{HealthResponse, MIN_PEERS_FOR_BOOTSTRAP};
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -74,9 +74,6 @@ use tracing::{debug, error, info, warn};
 // ============================================================================
 // Configuration
 // ============================================================================
-
-/// Minimum trusted peers before considering bootstrap (excludes self).
-const MIN_PEERS_FOR_QUORUM: usize = 2;
 
 /// Minimum mutually-ready nodes required to bootstrap (includes self).
 const BOOTSTRAP_QUORUM: usize = 3;
@@ -215,12 +212,12 @@ impl RaftCoordinator {
     async fn handle_waiting_for_peers(&self) -> CoordinatorState {
         let trusted_count = TrustedPeerRegistry::get().trusted_count().await;
 
-        if trusted_count >= MIN_PEERS_FOR_QUORUM {
+        if trusted_count >= MIN_PEERS_FOR_BOOTSTRAP {
             info!(trusted_count, "Sufficient peers, checking cluster state");
             return CoordinatorState::CheckingCluster;
         }
 
-        debug!(trusted_count, min = MIN_PEERS_FOR_QUORUM, "Waiting for peers");
+        debug!(trusted_count, min = MIN_PEERS_FOR_BOOTSTRAP, "Waiting for peers");
         tokio::time::sleep(DISCOVERY_INTERVAL).await;
         CoordinatorState::WaitingForPeers
     }
@@ -446,7 +443,7 @@ impl RaftCoordinator {
 
         // Check if we're ready
         let our_trusted = TrustedPeerRegistry::get().get_trusted_nodes().await;
-        if our_trusted.len() >= MIN_PEERS_FOR_QUORUM {
+        if our_trusted.len() >= MIN_PEERS_FOR_BOOTSTRAP {
             ready_set.insert(self.node_id);
         }
 
@@ -454,7 +451,7 @@ impl RaftCoordinator {
         for peer_id in &our_trusted {
             if let Some(api_addr) = TrustedPeerRegistry::get().get_api_addr(*peer_id).await {
                 if let Ok(health) = self.query_peer_health(api_addr).await {
-                    if health.is_mutually_ready(self.node_id, MIN_PEERS_FOR_QUORUM) {
+                    if health.is_mutually_ready(self.node_id, MIN_PEERS_FOR_BOOTSTRAP) {
                         ready_set.insert(*peer_id);
                         debug!(peer_id, "Peer is mutually ready");
                     }

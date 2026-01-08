@@ -4,7 +4,7 @@
     # Updated: 2025-01-05
     url = "https://github.com/NixOS/nixpkgs/archive/d355f89e0014e51c9511298089d7ab55fd6f7056.tar.gz";
     sha256 = "01nxz6adq7lbpsidak1y2nrlvi8f7ds89zfn33bwfqfy4r2gkzhr";
-  }) { }
+  }) { system = "x86_64-linux"; }
 }:
 
 let
