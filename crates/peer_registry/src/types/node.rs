@@ -179,11 +179,7 @@ mod tests {
 
     #[test]
     fn test_bootstrap_node_node_id() {
-        let node = BootstrapNode {
-            ip_address: Ipv4Addr::new(192, 168, 1, 100),
-            raft_port: 8444,
-            api_port: 8443,
-        };
+        let node = BootstrapNode { ip_address: Ipv4Addr::new(192, 168, 1, 100), raft_port: 8444, api_port: 8443 };
         assert_eq!(node.node_id(), 0xC0A8_0164);
     }
 }

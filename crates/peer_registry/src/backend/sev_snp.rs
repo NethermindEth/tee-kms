@@ -43,10 +43,11 @@
 //!
 //! `SHA256(measurement || host_data)` or `SHA256(measurement)` if host_data is zero.
 
-use crate::error::VerificationError;
-use crate::types::{ParsedAttestation, SnpMeasurement, SnpMinimumTcb, SnpPlatformConstraints};
-use crate::InstanceId;
+use crate::types::{
+    InstanceId, ParsedAttestation, SnpMeasurement, SnpMinimumTcb, SnpPlatformConstraints, VerificationError,
+};
 use base64::Engine;
+use common::{Bytes32, Bytes48, Bytes64};
 use kbs_types::Tee;
 use sha2::{Digest, Sha256};
 use tracing::{debug, info, warn};
@@ -71,13 +72,13 @@ pub struct SnpReport {
     /// Original evidence JSON (needed for signature verification)
     evidence: serde_json::Value,
     /// REPORT_DATA field (64 bytes) - user-provided
-    report_data: [u8; 64],
+    report_data: Bytes64,
     /// REPORT_ID (32 bytes) - firmware-generated instance ID
-    report_id: [u8; 32],
+    report_id: Bytes32,
     /// Launch measurement (48 bytes)
-    measurement: [u8; 48],
+    measurement: Bytes48,
     /// Host data (32 bytes)
-    host_data: [u8; 32],
+    host_data: Bytes32,
     /// Policy flags (contains debug bit)
     policy: u64,
 }
@@ -91,14 +92,12 @@ impl SnpReport {
     /// Use `verify_signature()` to cryptographically verify the report.
     pub fn from_base64(evidence_b64: &str) -> Result<Self, VerificationError> {
         // Decode outer base64 → JSON
-        let evidence_bytes =
-            base64::prelude::BASE64_STANDARD.decode(evidence_b64).map_err(|e| {
-                VerificationError::InvalidQuoteFormat(format!("Invalid evidence base64: {e}"))
-            })?;
+        let evidence_bytes = base64::prelude::BASE64_STANDARD
+            .decode(evidence_b64)
+            .map_err(|e| VerificationError::InvalidQuoteFormat(format!("Invalid evidence base64: {e}")))?;
 
-        let evidence: serde_json::Value = serde_json::from_slice(&evidence_bytes).map_err(|e| {
-            VerificationError::InvalidQuoteFormat(format!("Invalid evidence JSON: {e}"))
-        })?;
+        let evidence: serde_json::Value = serde_json::from_slice(&evidence_bytes)
+            .map_err(|e| VerificationError::InvalidQuoteFormat(format!("Invalid evidence JSON: {e}")))?;
 
         Self::from_json(evidence)
     }
@@ -115,30 +114,34 @@ impl SnpReport {
         }
 
         // Extract REPORT_ID (instance identifier)
-        let report_id: [u8; 32] = Self::extract_bytes_field(report, "report_id", 32)?
+        let report_id_bytes: [u8; 32] = Self::extract_bytes_field(report, "report_id", 32)?
             .try_into()
             .map_err(|_| VerificationError::ParseError("Invalid report_id length".into()))?;
+        let report_id = Bytes32::from(report_id_bytes);
 
         // Extract REPORT_DATA
-        let report_data = Self::extract_bytes_field(report, "report_data", 64)?
+        let report_data_bytes: [u8; 64] = Self::extract_bytes_field(report, "report_data", 64)?
             .try_into()
             .map_err(|_| VerificationError::ParseError("Invalid report_data length".into()))?;
+        let report_data = Bytes64::from(report_data_bytes);
 
         // Extract measurement
-        let measurement = Self::extract_bytes_field(report, "measurement", 48)?
+        let measurement_bytes: [u8; 48] = Self::extract_bytes_field(report, "measurement", 48)?
             .try_into()
             .map_err(|_| VerificationError::ParseError("Invalid measurement length".into()))?;
+        let measurement = Bytes48::from(measurement_bytes);
 
         // Extract host_data
-        let host_data = Self::extract_bytes_field(report, "host_data", 32)?
+        let host_data_bytes: [u8; 32] = Self::extract_bytes_field(report, "host_data", 32)?
             .try_into()
             .map_err(|_| VerificationError::ParseError("Invalid host_data length".into()))?;
+        let host_data = Bytes32::from(host_data_bytes);
 
         // Extract policy
         let policy = Self::extract_u64_field(report, "policy")?;
 
         debug!(
-            report_id = hex::encode(&report_id[0..8]),
+            report_id = %report_id,
             policy = format!("{:#x}", policy),
             "Parsed SEV-SNP attestation report"
         );
@@ -154,8 +157,8 @@ impl SnpReport {
     ) -> Result<Vec<u8>, VerificationError> {
         // Try hex string format first
         if let Some(hex_str) = report[field].as_str() {
-            let bytes = hex::decode(hex_str)
-                .map_err(|e| VerificationError::ParseError(format!("Invalid {field} hex: {e}")))?;
+            let bytes =
+                hex::decode(hex_str).map_err(|e| VerificationError::ParseError(format!("Invalid {field} hex: {e}")))?;
             if bytes.len() != expected_len {
                 return Err(VerificationError::ParseError(format!(
                     "{field} length mismatch: expected {expected_len}, got {}",
@@ -169,9 +172,7 @@ impl SnpReport {
         if let Some(arr) = report[field].as_array() {
             let bytes: Result<Vec<u8>, _> =
                 arr.iter().map(|v| v.as_u64().map(|n| n as u8).ok_or("Invalid byte")).collect();
-            let bytes = bytes.map_err(|e| {
-                VerificationError::ParseError(format!("Invalid {field} array: {e}"))
-            })?;
+            let bytes = bytes.map_err(|e| VerificationError::ParseError(format!("Invalid {field} array: {e}")))?;
             if bytes.len() != expected_len {
                 return Err(VerificationError::ParseError(format!(
                     "{field} length mismatch: expected {expected_len}, got {}",
@@ -185,27 +186,22 @@ impl SnpReport {
     }
 
     /// Extract a u64 field from JSON.
-    fn extract_u64_field(
-        report: &serde_json::Value,
-        field: &str,
-    ) -> Result<u64, VerificationError> {
-        report[field].as_u64().ok_or_else(|| {
-            VerificationError::ParseError(format!("Missing or invalid {field} field"))
-        })
+    fn extract_u64_field(report: &serde_json::Value, field: &str) -> Result<u64, VerificationError> {
+        report[field].as_u64().ok_or_else(|| VerificationError::ParseError(format!("Missing or invalid {field} field")))
     }
 
     /// Get the full REPORT_DATA (64 bytes).
     #[must_use]
-    pub fn report_data(&self) -> &[u8; 64] {
+    pub fn report_data(&self) -> &Bytes64 {
         &self.report_data
     }
 
     /// Get REPORT_DATA[0:32] - typically used for challenge binding.
     #[must_use]
-    pub fn report_data_binding(&self) -> [u8; 32] {
+    pub fn report_data_binding(&self) -> Bytes32 {
         let mut binding = [0u8; 32];
-        binding.copy_from_slice(&self.report_data[0..32]);
-        binding
+        binding.copy_from_slice(&self.report_data.as_bytes()[0..32]);
+        Bytes32::from(binding)
     }
 
     /// Get the instance_id (REPORT_ID - firmware-generated).
@@ -214,24 +210,24 @@ impl SnpReport {
     /// not from REPORT_DATA.
     #[must_use]
     pub fn instance_id(&self) -> InstanceId {
-        InstanceId::from_bytes(self.report_id)
+        InstanceId::from(self.report_id)
     }
 
     /// Get the REPORT_ID (32 bytes).
     #[must_use]
-    pub fn report_id(&self) -> &[u8; 32] {
-        &self.report_id
+    pub fn report_id(&self) -> Bytes32 {
+        self.report_id
     }
 
     /// Get the launch measurement (48 bytes).
     #[must_use]
-    pub fn measurement(&self) -> &[u8; 48] {
+    pub fn measurement(&self) -> &Bytes48 {
         &self.measurement
     }
 
     /// Get the host data (32 bytes).
     #[must_use]
-    pub fn host_data(&self) -> &[u8; 32] {
+    pub fn host_data(&self) -> &Bytes32 {
         &self.host_data
     }
 
@@ -242,11 +238,11 @@ impl SnpReport {
     #[must_use]
     pub fn measurement_hash(&self) -> String {
         let mut hasher = Sha256::new();
-        hasher.update(&self.measurement);
+        hasher.update(self.measurement.as_bytes());
 
         // Include host_data if non-zero
-        if self.host_data.iter().any(|&b| b != 0) {
-            hasher.update(&self.host_data);
+        if self.host_data.as_bytes().iter().any(|&b| b != 0) {
+            hasher.update(self.host_data.as_bytes());
         }
 
         hex::encode(hasher.finalize())
@@ -276,24 +272,18 @@ impl SnpReport {
         debug!("Verifying SEV-SNP signature");
 
         // Get SEV-SNP verifier from confidential-containers
-        let verifier = verifier::to_verifier(&Tee::Snp, None).await.map_err(|e| {
-            VerificationError::AttestationFailed(format!("Failed to create SEV-SNP verifier: {e}"))
-        })?;
+        let verifier = verifier::to_verifier(&Tee::Snp, None)
+            .await
+            .map_err(|e| VerificationError::AttestationFailed(format!("Failed to create SEV-SNP verifier: {e}")))?;
 
         // Verify signature - don't check REPORT_DATA here, caller will do that
         let results = verifier
             .evaluate(self.evidence.clone(), &ReportData::NotProvided, &InitDataHash::NotProvided)
             .await
-            .map_err(|e| {
-                VerificationError::AttestationFailed(format!(
-                    "SNP signature verification failed: {e}"
-                ))
-            })?;
+            .map_err(|e| VerificationError::AttestationFailed(format!("SNP signature verification failed: {e}")))?;
 
         if results.is_empty() {
-            return Err(VerificationError::AttestationFailed(
-                "No claims returned from SNP verifier".into(),
-            ));
+            return Err(VerificationError::AttestationFailed("No claims returned from SNP verifier".into()));
         }
 
         let claims = results[0].0.clone();
@@ -331,57 +321,15 @@ pub struct VerifiedSnpReport {
     tcb_status: Option<String>,
 }
 
+impl std::ops::Deref for VerifiedSnpReport {
+    type Target = SnpReport;
+
+    fn deref(&self) -> &Self::Target {
+        &self.report
+    }
+}
+
 impl VerifiedSnpReport {
-    // === Passthrough accessors ===
-
-    /// Get the full REPORT_DATA (64 bytes).
-    #[must_use]
-    pub fn report_data(&self) -> &[u8; 64] {
-        self.report.report_data()
-    }
-
-    /// Get REPORT_DATA[0:32].
-    #[must_use]
-    pub fn report_data_binding(&self) -> [u8; 32] {
-        self.report.report_data_binding()
-    }
-
-    /// Get the instance_id (REPORT_ID).
-    #[must_use]
-    pub fn instance_id(&self) -> InstanceId {
-        self.report.instance_id()
-    }
-
-    /// Get the REPORT_ID.
-    #[must_use]
-    pub fn report_id(&self) -> &[u8; 32] {
-        self.report.report_id()
-    }
-
-    /// Get the launch measurement.
-    #[must_use]
-    pub fn measurement(&self) -> &[u8; 48] {
-        self.report.measurement()
-    }
-
-    /// Get the host data.
-    #[must_use]
-    pub fn host_data(&self) -> &[u8; 32] {
-        self.report.host_data()
-    }
-
-    /// Get the measurement hash.
-    #[must_use]
-    pub fn measurement_hash(&self) -> String {
-        self.report.measurement_hash()
-    }
-
-    /// Check if debug mode is enabled.
-    #[must_use]
-    pub fn is_debug(&self) -> bool {
-        self.report.is_debug()
-    }
-
     /// Get the verified claims JSON.
     #[must_use]
     pub fn claims(&self) -> &serde_json::Value {
@@ -399,13 +347,12 @@ impl VerifiedSnpReport {
     /// Verify REPORT_DATA[0:32] matches expected value.
     ///
     /// Use this to verify challenge-response binding.
-    pub fn verify_report_data(&self, expected: &[u8; 32]) -> Result<(), VerificationError> {
+    pub fn verify_report_data(&self, expected: &Bytes32) -> Result<(), VerificationError> {
         let actual = self.report_data_binding();
-        if actual != *expected {
+        if &actual != expected {
             return Err(VerificationError::NonceVerificationFailed(format!(
                 "REPORT_DATA[0:32] mismatch: expected {}, got {}",
-                hex::encode(expected),
-                hex::encode(actual)
+                expected, actual
             )));
         }
         Ok(())
@@ -427,10 +374,7 @@ impl VerifiedSnpReport {
             let actual = self.claims["reported_tcb_bootloader"].as_u64().unwrap_or(0) as u8;
             if actual < min_bl {
                 warn!(actual = actual, minimum = min_bl, "Bootloader SVN below minimum");
-                return Err(VerificationError::TcbOutdated(format!(
-                    "bootloader_svn {} < minimum {}",
-                    actual, min_bl
-                )));
+                return Err(VerificationError::TcbOutdated(format!("bootloader_svn {} < minimum {}", actual, min_bl)));
             }
         }
 
@@ -439,10 +383,7 @@ impl VerifiedSnpReport {
             let actual = self.claims["reported_tcb_tee"].as_u64().unwrap_or(0) as u8;
             if actual < min_tee {
                 warn!(actual = actual, minimum = min_tee, "TEE SVN below minimum");
-                return Err(VerificationError::TcbOutdated(format!(
-                    "tee_svn {} < minimum {}",
-                    actual, min_tee
-                )));
+                return Err(VerificationError::TcbOutdated(format!("tee_svn {} < minimum {}", actual, min_tee)));
             }
         }
 
@@ -451,10 +392,7 @@ impl VerifiedSnpReport {
             let actual = self.claims["reported_tcb_snp"].as_u64().unwrap_or(0) as u8;
             if actual < min_snp {
                 warn!(actual = actual, minimum = min_snp, "SNP SVN below minimum");
-                return Err(VerificationError::TcbOutdated(format!(
-                    "snp_svn {} < minimum {}",
-                    actual, min_snp
-                )));
+                return Err(VerificationError::TcbOutdated(format!("snp_svn {} < minimum {}", actual, min_snp)));
             }
         }
 
@@ -474,10 +412,7 @@ impl VerifiedSnpReport {
     }
 
     /// Verify platform constraints.
-    pub fn verify_platform(
-        &self,
-        constraints: &SnpPlatformConstraints,
-    ) -> Result<(), VerificationError> {
+    pub fn verify_platform(&self, constraints: &SnpPlatformConstraints) -> Result<(), VerificationError> {
         // Check SMT disabled requirement
         if let Some(true) = constraints.require_smt_disabled {
             let smt_enabled = self.claims["platform_smt_enabled"].as_bool().unwrap_or(false);
@@ -508,18 +443,16 @@ impl VerifiedSnpReport {
     /// Verify measurements match trusted values.
     pub fn verify_measurements(&self, trusted: &SnpMeasurement) -> Result<(), VerificationError> {
         // Compute expected hash from trusted measurement
-        let measurement_bytes = hex::decode(&trusted.measurement).map_err(|e| {
-            VerificationError::ParseError(format!("Invalid trusted measurement hex: {e}"))
-        })?;
+        let measurement_bytes = hex::decode(&trusted.measurement)
+            .map_err(|e| VerificationError::ParseError(format!("Invalid trusted measurement hex: {e}")))?;
 
         let mut hasher = Sha256::new();
         hasher.update(&measurement_bytes);
 
         // Include host_data if specified
         if let Some(ref host_data_hex) = trusted.host_data {
-            let host_data = hex::decode(host_data_hex).map_err(|e| {
-                VerificationError::ParseError(format!("Invalid trusted host_data hex: {e}"))
-            })?;
+            let host_data = hex::decode(host_data_hex)
+                .map_err(|e| VerificationError::ParseError(format!("Invalid trusted host_data hex: {e}")))?;
             if host_data.iter().any(|&b| b != 0) {
                 hasher.update(&host_data);
             }
@@ -534,10 +467,7 @@ impl VerifiedSnpReport {
                 actual = %actual_hash,
                 "Measurement hash mismatch"
             );
-            return Err(VerificationError::MeasurementMismatch {
-                expected: expected_hash,
-                actual: actual_hash,
-            });
+            return Err(VerificationError::MeasurementMismatch { expected: expected_hash, actual: actual_hash });
         }
 
         info!(measurement_hash = %actual_hash, "SEV-SNP measurements verified");

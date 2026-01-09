@@ -71,10 +71,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{debug, error, info, warn};
 
-// ============================================================================
-// Configuration
-// ============================================================================
-
 /// Minimum mutually-ready nodes required to bootstrap (includes self).
 const BOOTSTRAP_QUORUM: usize = 3;
 
@@ -92,10 +88,6 @@ const PEER_MONITOR_INTERVAL: Duration = Duration::from_secs(5);
 
 /// HTTP client timeout for health queries.
 const HEALTH_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
-
-// ============================================================================
-// Coordinator State
-// ============================================================================
 
 /// Internal state of the coordinator state machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,10 +121,6 @@ impl std::fmt::Display for CoordinatorState {
         }
     }
 }
-
-// ============================================================================
-// RaftCoordinator
-// ============================================================================
 
 /// Coordinates cluster formation and membership.
 ///
@@ -170,13 +158,7 @@ impl RaftCoordinator {
             .build()
             .expect("Failed to create HTTP client");
 
-        Self {
-            node_id,
-            raft_node,
-            http_client,
-            state: CoordinatorState::WaitingForPeers,
-            added_peers: HashSet::new(),
-        }
+        Self { node_id, raft_node, http_client, state: CoordinatorState::WaitingForPeers, added_peers: HashSet::new() }
     }
 
     /// Run the coordinator state machine forever.
@@ -187,9 +169,7 @@ impl RaftCoordinator {
             let next_state = match &self.state {
                 CoordinatorState::WaitingForPeers => self.handle_waiting_for_peers().await,
                 CoordinatorState::CheckingCluster => self.handle_checking_cluster().await,
-                CoordinatorState::CoordinatingBootstrap => {
-                    self.handle_coordinating_bootstrap().await
-                }
+                CoordinatorState::CoordinatingBootstrap => self.handle_coordinating_bootstrap().await,
                 CoordinatorState::Bootstrapping => self.handle_bootstrapping().await,
                 CoordinatorState::WaitingForBootstrap { deadline } => {
                     self.handle_waiting_for_bootstrap(*deadline).await
@@ -233,9 +213,7 @@ impl RaftCoordinator {
                 if let Ok(health) = self.query_peer_health(api_addr).await {
                     if health.in_cluster() && health.is_leader() {
                         // Found the leader
-                        if let Some(raft_addr) =
-                            TrustedPeerRegistry::get().get_raft_addr(*peer_id).await
-                        {
+                        if let Some(raft_addr) = TrustedPeerRegistry::get().get_raft_addr(*peer_id).await {
                             found_leader = Some((*peer_id, raft_addr));
                             break;
                         }
@@ -261,11 +239,7 @@ impl RaftCoordinator {
         let ready_set = self.build_mutual_ready_set().await;
 
         if ready_set.len() < BOOTSTRAP_QUORUM {
-            debug!(
-                ready_count = ready_set.len(),
-                required = BOOTSTRAP_QUORUM,
-                "Not enough mutually-ready nodes"
-            );
+            debug!(ready_count = ready_set.len(), required = BOOTSTRAP_QUORUM, "Not enough mutually-ready nodes");
             tokio::time::sleep(DISCOVERY_INTERVAL).await;
             return CoordinatorState::CoordinatingBootstrap;
         }
@@ -277,9 +251,7 @@ impl RaftCoordinator {
             CoordinatorState::Bootstrapping
         } else {
             info!(lowest_ready, "Waiting for node {} to bootstrap", lowest_ready);
-            CoordinatorState::WaitingForBootstrap {
-                deadline: Instant::now() + BOOTSTRAP_WAIT_TIMEOUT,
-            }
+            CoordinatorState::WaitingForBootstrap { deadline: Instant::now() + BOOTSTRAP_WAIT_TIMEOUT }
         }
     }
 
@@ -298,9 +270,7 @@ impl RaftCoordinator {
         let lowest_ready = *ready_set.iter().min().unwrap();
         if lowest_ready != self.node_id {
             info!(new_lowest = lowest_ready, "No longer lowest, deferring");
-            return CoordinatorState::WaitingForBootstrap {
-                deadline: Instant::now() + BOOTSTRAP_WAIT_TIMEOUT,
-            };
+            return CoordinatorState::WaitingForBootstrap { deadline: Instant::now() + BOOTSTRAP_WAIT_TIMEOUT };
         }
 
         // Get addresses for ready peers
@@ -335,14 +305,10 @@ impl RaftCoordinator {
             if let Some(api_addr) = TrustedPeerRegistry::get().get_api_addr(*peer_id).await {
                 if let Ok(health) = self.query_peer_health(api_addr).await {
                     if health.in_cluster() {
-                        if let Some(raft_addr) =
-                            TrustedPeerRegistry::get().get_raft_addr(*peer_id).await
-                        {
+                        if let Some(raft_addr) = TrustedPeerRegistry::get().get_raft_addr(*peer_id).await {
                             info!(peer_id, "Cluster is now active");
                             self.raft_node.router().add_node(*peer_id, raft_addr).await;
-                            return CoordinatorState::Joining {
-                                deadline: Instant::now() + MEMBERSHIP_WAIT_TIMEOUT,
-                            };
+                            return CoordinatorState::Joining { deadline: Instant::now() + MEMBERSHIP_WAIT_TIMEOUT };
                         }
                     }
                 }
@@ -371,17 +337,13 @@ impl RaftCoordinator {
 
         // Check our membership status
         if let Ok(state) = self.raft_node.get_node_state().await {
-            match state.status.as_str() {
-                "LEADER" | "FOLLOWER" | "CANDIDATE" => {
-                    info!(status = %state.status, "Joined cluster");
-                    return CoordinatorState::ClusterActive;
-                }
-                "LEARNER" => {
-                    debug!("Added as learner, waiting for promotion");
-                }
-                _ => {
-                    debug!(status = %state.status, "Waiting to be added");
-                }
+            if state.status.in_cluster() && !matches!(state.status, common::NodeStatus::Learner) {
+                info!(status = %state.status, "Joined cluster");
+                return CoordinatorState::ClusterActive;
+            } else if matches!(state.status, common::NodeStatus::Learner) {
+                debug!("Added as learner, waiting for promotion");
+            } else {
+                debug!(status = %state.status, "Waiting to be added");
             }
         }
 
@@ -499,7 +461,7 @@ mod tests {
         // Test the HealthResponse helper methods
         let bootstrapping = HealthResponse {
             node_id: 123,
-            status: "BOOTSTRAPPING".to_string(),
+            status: common::NodeStatus::Bootstrapping,
             term: 0,
             cluster_size: 0,
             trusted_peers: vec![456, 789],
@@ -513,7 +475,7 @@ mod tests {
 
         let leader = HealthResponse {
             node_id: 123,
-            status: "LEADER".to_string(),
+            status: common::NodeStatus::Leader,
             term: 5,
             cluster_size: 3,
             trusted_peers: vec![456, 789],

@@ -1,5 +1,6 @@
 //! Structured logging with file-based and OpenObserve push layers
 
+use crate::unix_timestamp_micros;
 use governor::{
     clock::DefaultClock,
     state::{InMemoryState, NotKeyed},
@@ -12,7 +13,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Seek, SeekFrom, Write as IoWrite};
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tracing::field::Field;
 use tracing::Subscriber;
 use tracing_subscriber::field::Visit;
@@ -27,9 +28,7 @@ static LOG_CONTEXT: once_cell::sync::Lazy<Arc<RwLock<HashMap<String, String>>>> 
 
 /// Rate limiter: 10 calls per second for log context modifications
 static RATE_LIMITER: once_cell::sync::Lazy<RateLimiter<NotKeyed, InMemoryState, DefaultClock>> =
-    once_cell::sync::Lazy::new(|| {
-        RateLimiter::direct(Quota::per_second(NonZeroU32::new(10).expect("10 > 0")))
-    });
+    once_cell::sync::Lazy::new(|| RateLimiter::direct(Quota::per_second(NonZeroU32::new(10).expect("10 > 0"))));
 
 /// Error returned when log context modification fails
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,7 +90,7 @@ pub fn set_log_context(key: String, value: Option<String>) -> Result<(), LogCont
     Ok(())
 }
 
-/// Get log context (for tests)
+/// Get log context
 pub fn get_log_context() -> HashMap<String, String> {
     LOG_CONTEXT.read().map(|g| g.clone()).unwrap_or_default()
 }
@@ -103,18 +102,6 @@ fn quote_logfmt_value(val: &str) -> String {
     } else {
         val.to_string()
     }
-}
-
-/// Get current Unix timestamp in seconds
-#[inline]
-pub fn unix_timestamp() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
-}
-
-/// Get current Unix timestamp in microseconds
-#[inline]
-pub fn unix_timestamp_micros() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_micros() as i64).unwrap_or(0)
 }
 
 /// Visitor to collect event fields, filtering out tracing metadata
@@ -209,8 +196,7 @@ impl FileLogLayer {
             // Reopen file in write mode (truncate) and write back the kept portion
             drop(writer); // Release the lock
 
-            let mut new_file =
-                OpenOptions::new().write(true).truncate(true).open(&self.file_path)?;
+            let mut new_file = OpenOptions::new().write(true).truncate(true).open(&self.file_path)?;
 
             new_file.write_all(&buffer)?;
             new_file.flush()?;
@@ -269,11 +255,7 @@ impl<S> Layer<S> for FileLogLayer
 where
     S: Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
 {
-    fn on_event(
-        &self,
-        event: &tracing::Event<'_>,
-        _ctx: tracing_subscriber::layer::Context<'_, S>,
-    ) {
+    fn on_event(&self, event: &tracing::Event<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
         let mut output = String::with_capacity(256);
 
         // 1. Timestamp (ISO8601 format)
@@ -325,7 +307,7 @@ struct LogEntry {
 /// sent in batches for efficiency. A background worker task handles the
 /// actual HTTP requests to avoid blocking the logging path.
 struct OpenObserveLayer {
-    host_id: String,
+    host_id: std::net::Ipv4Addr,
     buffer: Mutex<Vec<LogEntry>>,
     sender: tokio::sync::mpsc::UnboundedSender<Vec<LogEntry>>,
 }
@@ -353,20 +335,10 @@ impl OpenObserveLayer {
     /// * `stream` - Log stream name within the organization
     /// * `user` - Authentication username
     /// * `password` - Authentication password
-    /// * `host_id` - Identifier for this host (appears in logs)
-    fn new(
-        endpoint: &str,
-        org: &str,
-        stream: &str,
-        user: &str,
-        password: &str,
-        host_id: String,
-    ) -> Self {
+    /// * `host_id` - Ipv4 address for this host (appears in logs)
+    fn new(endpoint: &str, org: &str, stream: &str, user: &str, password: &str, host_id: std::net::Ipv4Addr) -> Self {
         let url = format!("{endpoint}/api/{org}/{stream}/_json");
-        let auth = base64::Engine::encode(
-            &base64::engine::general_purpose::STANDARD,
-            format!("{user}:{password}"),
-        );
+        let auth = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, format!("{user}:{password}"));
 
         // Create HTTP client outside the spawn so failures are visible at initialization.
         // This is preferable to panicking inside spawn() where the error would be
@@ -384,12 +356,8 @@ impl OpenObserveLayer {
         // client creation. The task will run until the sender is dropped.
         tokio::spawn(async move {
             while let Some(logs) = rx.recv().await {
-                if let Err(e) = client
-                    .post(&url)
-                    .header("Authorization", format!("Basic {auth}"))
-                    .json(&logs)
-                    .send()
-                    .await
+                if let Err(e) =
+                    client.post(&url).header("Authorization", format!("Basic {auth}")).json(&logs).send().await
                 {
                     // Log to stderr since our primary logging channel (OpenObserve) is failing.
                     // This is intentionally not using tracing to avoid recursion.
@@ -430,11 +398,7 @@ impl<S> Layer<S> for OpenObserveLayer
 where
     S: Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
 {
-    fn on_event(
-        &self,
-        event: &tracing::Event<'_>,
-        _ctx: tracing_subscriber::layer::Context<'_, S>,
-    ) {
+    fn on_event(&self, event: &tracing::Event<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
         // Collect fields using proper visitor (filters out log.* metadata)
         let mut visitor = FieldCollector::new();
         event.record(&mut visitor);
@@ -447,7 +411,7 @@ where
         let entry = LogEntry {
             timestamp: unix_timestamp_micros(),
             level: event.metadata().level().to_string(),
-            host_id: self.host_id.clone(),
+            host_id: self.host_id.to_string(),
             message: visitor.message,
             fields,
         };
@@ -457,7 +421,7 @@ where
         let mut buf = self.buffer.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         buf.push(entry);
 
-        if buf.len() >= 50 {
+        if buf.len() >= crate::config::LOG_PUSH_BATCH_SIZE {
             drop(buf); // Release lock before flushing
             self.flush_buffer();
         }
@@ -466,7 +430,7 @@ where
 
 /// Configuration for logging initialization
 struct LogConfig<'a> {
-    host_id: String,
+    host_id: std::net::Ipv4Addr,
     log_file_path: &'a str,
     max_log_file_size_mb: u64,
     openobserve: Option<OpenObserveConfig<'a>>,
@@ -501,19 +465,18 @@ fn init_logging_internal(
     let filter = tracing_subscriber::filter::LevelFilter::from_level(level);
 
     // Create file-based layer
-    let file_layer =
-        match FileLogLayer::new(config.log_file_path.to_string(), config.max_log_file_size_mb) {
-            Ok(layer) => Some(layer.with_filter(filter)),
-            Err(e) => {
-                eprintln!("Failed to initialize file logging: {e}");
-                None
-            }
-        };
+    let file_layer = match FileLogLayer::new(config.log_file_path.to_string(), config.max_log_file_size_mb) {
+        Ok(layer) => Some(layer.with_filter(filter)),
+        Err(e) => {
+            eprintln!("Failed to initialize file logging: {e}");
+            None
+        }
+    };
 
     // Create OpenObserve layer if configured
-    let oo_layer = config.openobserve.map(|oo| {
-        OpenObserveLayer::new(oo.endpoint, oo.org, oo.stream, oo.user, oo.password, config.host_id)
-    });
+    let oo_layer = config
+        .openobserve
+        .map(|oo| OpenObserveLayer::new(oo.endpoint, oo.org, oo.stream, oo.user, oo.password, config.host_id));
 
     // Initialize subscriber with available layers
     let guard = match (file_layer, oo_layer, use_global_subscriber) {
@@ -551,7 +514,7 @@ fn init_logging_internal(
 }
 
 /// Initialize logging with host-id
-pub fn init_logging(host_id: String) -> Result<(), Box<dyn std::error::Error>> {
+pub fn init_logging(host_id: std::net::Ipv4Addr) -> Result<(), Box<dyn std::error::Error>> {
     let config = LogConfig {
         host_id,
         log_file_path: crate::config::LOG_FILE_PATH,
@@ -575,7 +538,7 @@ mod tests {
     use tracing::subscriber::DefaultGuard;
 
     /// Initialize logging for tests with proper isolation using a guard
-    fn init_logging_for_test(host_id: String) -> Result<DefaultGuard, Box<dyn std::error::Error>> {
+    fn init_logging_for_test(host_id: std::net::Ipv4Addr) -> Result<DefaultGuard, Box<dyn std::error::Error>> {
         let test_log_path = format!("/tmp/guardian_test_{}.log", std::process::id());
 
         let config = LogConfig {
@@ -586,13 +549,12 @@ mod tests {
             openobserve: None,
         };
 
-        init_logging_internal(config, false)?
-            .ok_or_else(|| "Expected guard for test logging".into())
+        init_logging_internal(config, false)?.ok_or_else(|| "Expected guard for test logging".into())
     }
 
     #[tokio::test]
     async fn test_logging_init() {
-        let result = init_logging_for_test("127.0.0.1".to_string());
+        let result = init_logging_for_test(std::net::Ipv4Addr::new(127, 0, 0, 1));
         assert!(result.is_ok());
         let _guard = result.unwrap();
 
@@ -602,7 +564,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_log_context() {
-        let _guard = init_logging_for_test("127.0.0.1".to_string())
+        let _guard = init_logging_for_test(std::net::Ipv4Addr::new(127, 0, 0, 1))
             .expect("Failed to initialize logging for test");
 
         // Directly manipulate LOG_CONTEXT to avoid rate limiter interference from other tests

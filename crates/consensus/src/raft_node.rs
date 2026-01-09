@@ -112,9 +112,9 @@ impl RaftNode {
     pub async fn new(config: ClusterConfig, storage_path: PathBuf) -> ConsensusResult<Self> {
         info!("Initializing RAFT node {}", config.node_id);
 
-        let storage = crate::storage::new_store(&storage_path).await.map_err(|e| {
-            ConsensusError::Storage(format!("Failed to open storage at {:?}: {}", storage_path, e))
-        })?;
+        let storage = crate::storage::new_store(&storage_path)
+            .await
+            .map_err(|e| ConsensusError::Storage(format!("Failed to open storage at {:?}: {}", storage_path, e)))?;
         let router = Router::new();
 
         let raft_config = Arc::new(
@@ -128,15 +128,9 @@ impl RaftNode {
             .map_err(|e| ConsensusError::Config(format!("Invalid RAFT config: {}", e)))?,
         );
 
-        let raft = openraft::Raft::new(
-            config.node_id,
-            raft_config,
-            router.clone(),
-            storage.clone(),
-            storage.clone(),
-        )
-        .await
-        .map_err(|e| ConsensusError::Other(format!("Failed to create RAFT instance: {}", e)))?;
+        let raft = openraft::Raft::new(config.node_id, raft_config, router.clone(), storage.clone(), storage.clone())
+            .await
+            .map_err(|e| ConsensusError::Other(format!("Failed to create RAFT instance: {}", e)))?;
 
         info!("RAFT node {} initialized", config.node_id);
 
@@ -174,16 +168,9 @@ impl RaftNode {
         }
 
         // Add self
-        members.insert(
-            self.node_id,
-            openraft::BasicNode { addr: self.config.raft_address.to_string() },
-        );
+        members.insert(self.node_id, openraft::BasicNode { addr: self.config.raft_address.to_string() });
 
-        info!(
-            node_id = self.node_id,
-            cluster_size = members.len(),
-            "Initializing RAFT with member set"
-        );
+        info!(node_id = self.node_id, cluster_size = members.len(), "Initializing RAFT with member set");
 
         self.raft
             .initialize(members)
@@ -202,11 +189,7 @@ impl RaftNode {
     ///
     /// The peer must already be in the `TrustedPeerRegistry` (done by
     /// `PeerAttestationManager` before calling this).
-    pub async fn add_peer(
-        &self,
-        peer_id: NodeId,
-        peer_addr: std::net::SocketAddr,
-    ) -> ConsensusResult<()> {
+    pub async fn add_peer(&self, peer_id: NodeId, peer_addr: std::net::SocketAddr) -> ConsensusResult<()> {
         info!(peer_id = peer_id, peer_addr = %peer_addr, "Adding peer to cluster");
 
         // Add to router so RAFT can communicate
@@ -248,8 +231,7 @@ impl RaftNode {
         // Remove from voter set
         let metrics = self.raft.metrics().borrow().clone();
         let current_membership = metrics.membership_config.membership();
-        let new_voters: Vec<NodeId> =
-            current_membership.voter_ids().filter(|&id| id != peer_id).collect();
+        let new_voters: Vec<NodeId> = current_membership.voter_ids().filter(|&id| id != peer_id).collect();
 
         if new_voters.len() < current_membership.voter_ids().count() {
             self.raft
@@ -291,18 +273,18 @@ impl RaftNode {
         let learners: Vec<NodeId> = membership.learner_ids().collect();
 
         let status = if learners.contains(&self.node_id) {
-            "LEARNER"
+            common::NodeStatus::Learner
         } else if voters.is_empty() && learners.is_empty() {
-            "BOOTSTRAPPING"
+            common::NodeStatus::Bootstrapping
         } else if is_leader {
-            "LEADER"
+            common::NodeStatus::Leader
         } else if metrics.current_leader.is_some() {
-            "FOLLOWER"
+            common::NodeStatus::Follower
         } else {
-            "CANDIDATE"
+            common::NodeStatus::Candidate
         };
 
-        Ok(crate::types::NodeState { status: status.to_string(), term: metrics.current_term })
+        Ok(crate::types::NodeState { status, term: metrics.current_term })
     }
 
     /// Get RAFT instance (for external RPC handling)
@@ -319,10 +301,7 @@ impl RaftNode {
     pub async fn shutdown(&self) -> ConsensusResult<()> {
         info!("Shutting down RAFT node {}", self.node_id);
 
-        self.raft
-            .shutdown()
-            .await
-            .map_err(|e| ConsensusError::Other(format!("Shutdown error: {}", e)))?;
+        self.raft.shutdown().await.map_err(|e| ConsensusError::Other(format!("Shutdown error: {}", e)))?;
 
         info!("Node {} shutdown complete", self.node_id);
         Ok(())

@@ -7,8 +7,6 @@ import socket
 import subprocess
 import time
 from pathlib import Path
-from contextlib import contextmanager
-from rich.console import Console
 from rich.progress import Progress
 
 from .utils.tab_manager import TabManager, get_socket_path, get_status_file_path, render_zellij_config

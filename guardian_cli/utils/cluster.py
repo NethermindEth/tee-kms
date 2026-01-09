@@ -67,16 +67,6 @@ class ClusterAllocation:
     lock_path: str
     acquired_at: datetime = field(default_factory=datetime.utcnow)
 
-    @property
-    def first_five_ips(self) -> list[str]:
-        """First 5 IPs, typically used as bootstrap/registry nodes."""
-        return self.ips[:5]
-
-    @property
-    def last_five_ips(self) -> list[str]:
-        """Last 5 IPs, typically used as gossip-only nodes."""
-        return self.ips[5:]
-
 
 def cluster_id_to_ips(cluster_id: int, host_types: list[str] | None = None) -> dict[str, list[str]]:
     """
@@ -107,12 +97,6 @@ def cluster_id_to_ips(cluster_id: int, host_types: list[str] | None = None) -> d
         host_id = HOSTS[ht]["id"]
         result[ht] = [f"10.42.{host_id}.{base_octet + i}" for i in range(10)]
     return result
-
-
-def ip_to_cluster_id(ip: str) -> int:
-    """Convert an IP address to its cluster ID."""
-    octet = int(ip.split(".")[-1])
-    return (octet - 20) // 10
 
 
 def registry_url() -> str:
@@ -446,50 +430,6 @@ class ClusterAllocator:
 
     def __exit__(self, *args) -> None:
         self.release_all()
-
-
-def configure_cluster_registry(
-    config: dict,
-    cluster_id: int,
-    measurements: dict[str, str],
-    bootstrap_ips: list[str],
-    namespace: str = "guardian",
-) -> None:
-    """
-    Configure a cluster's registry with measurements and bootstrap nodes.
-
-    Calls the registry's POST /config endpoint via Nebula network.
-
-    Args:
-        config: Guardian config
-        cluster_id: Cluster ID (0-9)
-        measurements: Dict with rtmr0-rtmr3 keys
-        bootstrap_ips: List of bootstrap node IPs
-        namespace: Registry namespace (default: "guardian")
-    """
-    import requests
-
-    url = f"{registry_url()}/config"
-
-    payload = {
-        "namespace": namespace,
-        "measurements": [
-            {
-                "rtmr0": measurements["rtmr0"],
-                "rtmr1": measurements["rtmr1"],
-                "rtmr2": measurements["rtmr2"],
-                "rtmr3": measurements["rtmr3"],
-                "revoked": False,
-                "description": f"Cluster {cluster_id} test measurement",
-            }
-        ],
-        "nodes": [{"ip_address": ip, "raft_port": 8444, "api_port": 8443} for ip in bootstrap_ips],
-    }
-
-    response = requests.post(url, json=payload, timeout=10)
-    response.raise_for_status()
-
-    logger.info(f"Configured registry for cluster-{cluster_id} with {len(bootstrap_ips)} bootstrap nodes")
 
 
 def clear_cluster_registry(config: dict, cluster_id: int) -> None:

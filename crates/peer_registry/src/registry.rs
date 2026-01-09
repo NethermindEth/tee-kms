@@ -24,8 +24,8 @@
 //!     └────────────┘    └────────────┘    └────────────┘
 //! ```
 
-use crate::identity::InstanceId;
-use crate::tee::{PeerRegistryEvent, TeeRecord, TeeState};
+use crate::types::identity::InstanceId;
+use crate::types::tee::{PeerRegistryEvent, TeeRecord, TeeState};
 use kbs_types::Tee;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -204,11 +204,7 @@ impl PeerRegistry {
     /// # Returns
     ///
     /// The complete TeeRecord if successful.
-    pub async fn complete_verification(
-        &self,
-        instance_id: InstanceId,
-        state: TeeState,
-    ) -> Option<TeeRecord> {
+    pub async fn complete_verification(&self, instance_id: InstanceId, state: TeeState) -> Option<TeeRecord> {
         // Remove from pending
         let pending_record = {
             let mut pending = self.inner.pending.write().await;
@@ -262,11 +258,7 @@ impl PeerRegistry {
         );
 
         // Broadcast event
-        let _ = self.inner.event_tx.send(PeerRegistryEvent::Rejected {
-            namespace,
-            instance_id,
-            reason,
-        });
+        let _ = self.inner.event_tx.send(PeerRegistryEvent::Rejected { namespace, instance_id, reason });
     }
 
     /// Revoke trust from a verified TEE.
@@ -287,9 +279,10 @@ impl PeerRegistry {
 
             // Broadcast event
             let _ = self.inner.event_tx.send(PeerRegistryEvent::Revoked {
-                namespace: record.namespace,
+                namespace: record.namespace.clone(),
                 instance_id: *instance_id,
                 reason,
+                record,
             });
 
             true
@@ -365,10 +358,8 @@ mod tests {
         let registry = PeerRegistry::new();
         let instance_id = InstanceId::from_bytes([0xAB; 32]);
 
-        let (challenge, is_new) = registry
-            .register(instance_id, "guardian".to_string(), "abc123".to_string(), Tee::Tdx)
-            .await
-            .unwrap();
+        let (challenge, is_new) =
+            registry.register(instance_id, "guardian".to_string(), "abc123".to_string(), Tee::Tdx).await.unwrap();
 
         assert!(is_new);
         assert_eq!(challenge.len(), 32);
@@ -383,17 +374,13 @@ mod tests {
         let instance_id = InstanceId::from_bytes([0xAB; 32]);
 
         // First registration
-        let (challenge1, is_new1) = registry
-            .register(instance_id, "guardian".to_string(), "abc123".to_string(), Tee::Tdx)
-            .await
-            .unwrap();
+        let (challenge1, is_new1) =
+            registry.register(instance_id, "guardian".to_string(), "abc123".to_string(), Tee::Tdx).await.unwrap();
         assert!(is_new1);
 
         // Second registration with same instance_id returns existing challenge
-        let (challenge2, is_new2) = registry
-            .register(instance_id, "guardian".to_string(), "abc123".to_string(), Tee::Tdx)
-            .await
-            .unwrap();
+        let (challenge2, is_new2) =
+            registry.register(instance_id, "guardian".to_string(), "abc123".to_string(), Tee::Tdx).await.unwrap();
         assert!(!is_new2);
         assert_eq!(challenge1, challenge2);
     }
@@ -404,10 +391,8 @@ mod tests {
         let instance_id = InstanceId::from_bytes([0xAB; 32]);
 
         // Register and verify
-        let (_, _) = registry
-            .register(instance_id, "guardian".to_string(), "abc123".to_string(), Tee::Tdx)
-            .await
-            .unwrap();
+        let (_, _) =
+            registry.register(instance_id, "guardian".to_string(), "abc123".to_string(), Tee::Tdx).await.unwrap();
 
         let state = TeeState::Verified {
             measurement_hash: "abc123".to_string(),
@@ -418,9 +403,7 @@ mod tests {
         registry.complete_verification(instance_id, state).await;
 
         // Try to register again - should fail
-        let result = registry
-            .register(instance_id, "guardian".to_string(), "abc123".to_string(), Tee::Tdx)
-            .await;
+        let result = registry.register(instance_id, "guardian".to_string(), "abc123".to_string(), Tee::Tdx).await;
         assert!(result.is_err());
     }
 
@@ -430,10 +413,8 @@ mod tests {
         let instance_id = InstanceId::from_bytes([0xAB; 32]);
 
         // Register
-        let (_, _) = registry
-            .register(instance_id, "guardian".to_string(), "abc123".to_string(), Tee::Tdx)
-            .await
-            .unwrap();
+        let (_, _) =
+            registry.register(instance_id, "guardian".to_string(), "abc123".to_string(), Tee::Tdx).await.unwrap();
 
         // Complete verification
         let state = TeeState::Verified {
@@ -457,10 +438,8 @@ mod tests {
         let instance_id = InstanceId::from_bytes([0xAB; 32]);
 
         // Register and verify
-        let (_, _) = registry
-            .register(instance_id, "guardian".to_string(), "abc123".to_string(), Tee::Tdx)
-            .await
-            .unwrap();
+        let (_, _) =
+            registry.register(instance_id, "guardian".to_string(), "abc123".to_string(), Tee::Tdx).await.unwrap();
         let state = TeeState::Verified {
             measurement_hash: "abc123".to_string(),
             tcb_status: "UpToDate".to_string(),
@@ -484,10 +463,7 @@ mod tests {
         let instance_id = InstanceId::from_bytes([0xAB; 32]);
 
         // Register should emit event
-        registry
-            .register(instance_id, "guardian".to_string(), "abc123".to_string(), Tee::Tdx)
-            .await
-            .unwrap();
+        registry.register(instance_id, "guardian".to_string(), "abc123".to_string(), Tee::Tdx).await.unwrap();
 
         let event = events.try_recv().unwrap();
         assert!(matches!(event, PeerRegistryEvent::Registered { .. }));
@@ -503,18 +479,9 @@ mod tests {
         let instance2 = InstanceId::from_bytes([0x02; 32]);
         let instance3 = InstanceId::from_bytes([0x03; 32]);
 
-        registry
-            .register(instance1, "guardian".to_string(), "hash1".to_string(), Tee::Tdx)
-            .await
-            .unwrap();
-        registry
-            .register(instance2, "guardian".to_string(), "hash2".to_string(), Tee::Tdx)
-            .await
-            .unwrap();
-        registry
-            .register(instance3, "k8s-prod".to_string(), "hash3".to_string(), Tee::Tdx)
-            .await
-            .unwrap();
+        registry.register(instance1, "guardian".to_string(), "hash1".to_string(), Tee::Tdx).await.unwrap();
+        registry.register(instance2, "guardian".to_string(), "hash2".to_string(), Tee::Tdx).await.unwrap();
+        registry.register(instance3, "k8s-prod".to_string(), "hash3".to_string(), Tee::Tdx).await.unwrap();
 
         let verified_state = TeeState::Verified {
             measurement_hash: "hash".to_string(),

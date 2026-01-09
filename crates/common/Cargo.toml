@@ -31,8 +31,15 @@ base64 = { workspace = true }
 # Rate limiting
 governor = "0.6"
 
+# HTTP API (optional, for IntoResponse)
+axum = { workspace = true, optional = true }
+
 # Hashing for measurement IDs
 sha2 = "0.10"
+
+[features]
+default = []
+axum = ["dep:axum"]
 
 # Cannot use workspace lints due to need to override unsafe_code
 [lints.rust]

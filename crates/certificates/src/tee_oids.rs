@@ -23,25 +23,16 @@ pub static TEE_OID_REGISTRY: LazyLock<OidRegistry<'static>> = LazyLock::new(|| {
     reg.insert(oid!(1.2.840 .113741 .1 .13 .1 .2 .17), ("PCESVN", "PCE Security Version"));
     reg.insert(oid!(1.2.840 .113741 .1 .13 .1 .2 .18), ("CPUSVN", "CPU Security Version"));
     reg.insert(oid!(1.2.840 .113741 .1 .13 .1 .3), ("PCE-ID", "PCE Identifier"));
-    reg.insert(
-        oid!(1.2.840 .113741 .1 .13 .1 .4),
-        ("FMSPC", "Family-Model-Stepping-Platform-CustomSKU"),
-    );
+    reg.insert(oid!(1.2.840 .113741 .1 .13 .1 .4), ("FMSPC", "Family-Model-Stepping-Platform-CustomSKU"));
     reg.insert(oid!(1.2.840 .113741 .1 .13 .1 .5), ("SGX-Type", "SGX Platform Type"));
-    reg.insert(
-        oid!(1.2.840 .113741 .1 .13 .1 .6),
-        ("Platform-Instance-ID", "Platform Instance ID"),
-    );
+    reg.insert(oid!(1.2.840 .113741 .1 .13 .1 .6), ("Platform-Instance-ID", "Platform Instance ID"));
 
     // AMD SEV-SNP OIDs
     reg.insert(oid!(1.3.6 .1 .4 .1 .3704 .1 .1), ("BlSpl", "Bootloader Security Patch Level"));
     reg.insert(oid!(1.3.6 .1 .4 .1 .3704 .1 .2), ("Product", "Product Name"));
     reg.insert(oid!(1.3.6 .1 .4 .1 .3704 .1 .3 .1), ("LoaderSpl", "Loader Security Patch Level"));
     reg.insert(oid!(1.3.6 .1 .4 .1 .3704 .1 .3 .2), ("TeeSpl", "TEE Security Patch Level"));
-    reg.insert(
-        oid!(1.3.6 .1 .4 .1 .3704 .1 .3 .3),
-        ("SnpSpl", "SNP Firmware Security Patch Level"),
-    );
+    reg.insert(oid!(1.3.6 .1 .4 .1 .3704 .1 .3 .3), ("SnpSpl", "SNP Firmware Security Patch Level"));
     reg.insert(oid!(1.3.6 .1 .4 .1 .3704 .1 .3 .4), ("Spl4", "Security Patch Level 4"));
     reg.insert(oid!(1.3.6 .1 .4 .1 .3704 .1 .3 .5), ("Spl5", "Security Patch Level 5"));
     reg.insert(oid!(1.3.6 .1 .4 .1 .3704 .1 .3 .6), ("Spl6", "Security Patch Level 6"));

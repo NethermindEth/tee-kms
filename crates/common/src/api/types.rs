@@ -4,17 +4,77 @@
 //! and API responses.
 
 use serde::{Deserialize, Serialize};
+use std::fmt;
 
 /// Minimum trusted peers required for bootstrap consideration.
 pub const MIN_PEERS_FOR_BOOTSTRAP: usize = 2;
+
+/// Node lifecycle state in the RAFT cluster.
+///
+/// Serializes to SCREAMING_SNAKE_CASE for JSON API compatibility.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum NodeStatus {
+    /// Not yet in a cluster, waiting for mutual attestation.
+    Bootstrapping,
+    /// Added to cluster but not yet a voting member.
+    Learner,
+    /// Voting member, following the current leader.
+    Follower,
+    /// Voting member, running for leader election.
+    Candidate,
+    /// Current cluster leader.
+    Leader,
+}
+
+impl NodeStatus {
+    /// Check if this status indicates the node is a leader.
+    #[inline]
+    #[must_use]
+    pub const fn is_leader(self) -> bool {
+        matches!(self, Self::Leader)
+    }
+
+    /// Check if this status indicates the node is bootstrapping.
+    #[inline]
+    #[must_use]
+    pub const fn is_bootstrapping(self) -> bool {
+        matches!(self, Self::Bootstrapping)
+    }
+
+    /// Check if this status indicates the node is in an active cluster.
+    #[inline]
+    #[must_use]
+    pub const fn in_cluster(self) -> bool {
+        matches!(self, Self::Learner | Self::Follower | Self::Candidate | Self::Leader)
+    }
+}
+
+impl fmt::Display for NodeStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bootstrapping => write!(f, "BOOTSTRAPPING"),
+            Self::Learner => write!(f, "LEARNER"),
+            Self::Follower => write!(f, "FOLLOWER"),
+            Self::Candidate => write!(f, "CANDIDATE"),
+            Self::Leader => write!(f, "LEADER"),
+        }
+    }
+}
+
+impl Default for NodeStatus {
+    fn default() -> Self {
+        Self::Bootstrapping
+    }
+}
 
 /// Health check response with cluster state information.
 ///
 /// This is a minimal response with no computed/redundant fields.
 /// Clients should derive any additional state they need:
 ///
-/// - **Is leader?** → `status == "LEADER"`
-/// - **Ready for bootstrap?** → `cluster_size == 0 && trusted_peers.len() >= 2 && status == "BOOTSTRAPPING"`
+/// - **Is leader?** → `status.is_leader()`
+/// - **Ready for bootstrap?** → `cluster_size == 0 && trusted_peers.len() >= 2 && status.is_bootstrapping()`
 /// - **In a cluster?** → `cluster_size > 0`
 ///
 /// # Example Response
@@ -34,14 +94,7 @@ pub struct HealthResponse {
     pub node_id: u64,
 
     /// Node lifecycle state.
-    ///
-    /// Possible values:
-    /// - `BOOTSTRAPPING` - Not yet in a cluster
-    /// - `LEARNER` - Added to cluster but not yet a voter
-    /// - `FOLLOWER` - Voting member, following leader
-    /// - `CANDIDATE` - Voting member, running for leader
-    /// - `LEADER` - Current cluster leader
-    pub status: String,
+    pub status: NodeStatus,
 
     /// Current RAFT term (0 if bootstrapping).
     pub term: u64,
@@ -59,19 +112,22 @@ pub struct HealthResponse {
 impl HealthResponse {
     /// Check if this node is the leader.
     #[inline]
-    pub fn is_leader(&self) -> bool {
-        self.status == "LEADER"
+    #[must_use]
+    pub const fn is_leader(&self) -> bool {
+        self.status.is_leader()
     }
 
     /// Check if this node is bootstrapping (not yet in a cluster).
     #[inline]
-    pub fn is_bootstrapping(&self) -> bool {
-        self.status == "BOOTSTRAPPING"
+    #[must_use]
+    pub const fn is_bootstrapping(&self) -> bool {
+        self.status.is_bootstrapping()
     }
 
     /// Check if this node is in an active cluster.
     #[inline]
-    pub fn in_cluster(&self) -> bool {
+    #[must_use]
+    pub const fn in_cluster(&self) -> bool {
         self.cluster_size > 0
     }
 
@@ -82,16 +138,16 @@ impl HealthResponse {
     /// 2. Has enough trusted peers (`trusted_peers.len() >= min_peers`)
     /// 3. Is in bootstrapping state
     #[inline]
+    #[must_use]
     pub fn ready_for_bootstrap(&self, min_peers: usize) -> bool {
-        self.cluster_size == 0
-            && self.trusted_peers.len() >= min_peers
-            && self.status == "BOOTSTRAPPING"
+        self.cluster_size == 0 && self.trusted_peers.len() >= min_peers && self.status.is_bootstrapping()
     }
 
     /// Check if this peer is ready and trusts the given node_id.
     ///
     /// Used for mutual readiness checks during bootstrap coordination.
     #[inline]
+    #[must_use]
     pub fn is_mutually_ready(&self, our_node_id: u64, min_peers: usize) -> bool {
         self.ready_for_bootstrap(min_peers) && self.trusted_peers.contains(&our_node_id)
     }
@@ -102,10 +158,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_node_status_display() {
+        assert_eq!(NodeStatus::Bootstrapping.to_string(), "BOOTSTRAPPING");
+        assert_eq!(NodeStatus::Learner.to_string(), "LEARNER");
+        assert_eq!(NodeStatus::Follower.to_string(), "FOLLOWER");
+        assert_eq!(NodeStatus::Candidate.to_string(), "CANDIDATE");
+        assert_eq!(NodeStatus::Leader.to_string(), "LEADER");
+    }
+
+    #[test]
+    fn test_node_status_methods() {
+        assert!(NodeStatus::Leader.is_leader());
+        assert!(!NodeStatus::Follower.is_leader());
+
+        assert!(NodeStatus::Bootstrapping.is_bootstrapping());
+        assert!(!NodeStatus::Leader.is_bootstrapping());
+
+        assert!(NodeStatus::Leader.in_cluster());
+        assert!(NodeStatus::Follower.in_cluster());
+        assert!(NodeStatus::Learner.in_cluster());
+        assert!(!NodeStatus::Bootstrapping.in_cluster());
+    }
+
+    #[test]
     fn test_health_response_is_leader() {
         let health = HealthResponse {
             node_id: 123,
-            status: "LEADER".to_string(),
+            status: NodeStatus::Leader,
             term: 5,
             cluster_size: 3,
             trusted_peers: vec![456, 789],
@@ -119,7 +198,7 @@ mod tests {
     fn test_health_response_is_bootstrapping() {
         let health = HealthResponse {
             node_id: 123,
-            status: "BOOTSTRAPPING".to_string(),
+            status: NodeStatus::Bootstrapping,
             term: 0,
             cluster_size: 0,
             trusted_peers: vec![456, 789],
@@ -134,7 +213,7 @@ mod tests {
         // Ready: bootstrapping, no cluster, enough peers
         let ready = HealthResponse {
             node_id: 123,
-            status: "BOOTSTRAPPING".to_string(),
+            status: NodeStatus::Bootstrapping,
             term: 0,
             cluster_size: 0,
             trusted_peers: vec![456, 789],
@@ -145,7 +224,7 @@ mod tests {
         // Not ready: already in cluster
         let in_cluster = HealthResponse {
             node_id: 123,
-            status: "FOLLOWER".to_string(),
+            status: NodeStatus::Follower,
             term: 5,
             cluster_size: 3,
             trusted_peers: vec![456, 789],
@@ -155,7 +234,7 @@ mod tests {
         // Not ready: not enough peers
         let not_enough = HealthResponse {
             node_id: 123,
-            status: "BOOTSTRAPPING".to_string(),
+            status: NodeStatus::Bootstrapping,
             term: 0,
             cluster_size: 0,
             trusted_peers: vec![456],
@@ -167,7 +246,7 @@ mod tests {
     fn test_health_response_is_mutually_ready() {
         let health = HealthResponse {
             node_id: 123,
-            status: "BOOTSTRAPPING".to_string(),
+            status: NodeStatus::Bootstrapping,
             term: 0,
             cluster_size: 0,
             trusted_peers: vec![456, 789],
@@ -195,10 +274,23 @@ mod tests {
 
         let health: HealthResponse = serde_json::from_str(json).unwrap();
         assert_eq!(health.node_id, 3232266772);
-        assert_eq!(health.status, "BOOTSTRAPPING");
+        assert_eq!(health.status, NodeStatus::Bootstrapping);
         assert_eq!(health.term, 0);
         assert_eq!(health.cluster_size, 0);
         assert_eq!(health.trusted_peers, vec![3232266773, 3232266774]);
+    }
+
+    #[test]
+    fn test_health_response_serialize() {
+        let health = HealthResponse {
+            node_id: 123,
+            status: NodeStatus::Leader,
+            term: 5,
+            cluster_size: 3,
+            trusted_peers: vec![456],
+        };
+        let json = serde_json::to_string(&health).unwrap();
+        assert!(json.contains(r#""status":"LEADER""#));
     }
 
     #[test]

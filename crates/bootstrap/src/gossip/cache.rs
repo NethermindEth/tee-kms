@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::RwLock;
-use tracing::{debug, warn};
+use tracing::debug;
 
 /// Cache for peer advertisements received via gossip.
 ///
@@ -65,9 +65,11 @@ impl GossipedPeerCache {
                         raft_port: ad.raft_address.port(),
                         api_port: ad.api_address.port(),
                     }),
-                    _ => {
-                        warn!(node_id = ad.node_id, "Skipping non-IPv4 peer in gossip cache");
-                        None
+                    std::net::IpAddr::V6(ipv6) => {
+                        panic!(
+                            "BUG: IPv6 address {} in gossip cache for node {} - system is IPv4-only",
+                            ipv6, ad.node_id
+                        );
                     }
                 }
             })
@@ -84,18 +86,6 @@ impl GossipedPeerCache {
     pub async fn get_all_advertisements(&self) -> Vec<PeerAdvertisement> {
         let peers = self.peers.read().await;
         peers.values().map(|(ad, _)| ad.clone()).collect()
-    }
-
-    /// Remove peer from cache.
-    pub async fn remove(&self, node_id: NodeId) {
-        let mut peers = self.peers.write().await;
-        peers.remove(&node_id);
-    }
-
-    /// Count of cached peers.
-    pub async fn count(&self) -> usize {
-        let peers = self.peers.read().await;
-        peers.len()
     }
 }
 

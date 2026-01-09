@@ -25,7 +25,7 @@
 //!    │ POST /attestation/{ns}/register            │
 //!    │ { evidence }                               │
 //!    │ ──────────────────────────────────────────>│
-//!    │                                            │ Verify DCAP signature
+//!    │                                            │ Verify quote/report signature
 //!    │                                            │ Extract instance_id from quote
 //!    │                                            │ Verify measurement in whitelist
 //!    │                                            │ Generate challenge
@@ -47,19 +47,19 @@
 #![forbid(unsafe_code)]
 
 pub mod backend;
-pub mod error;
-pub mod identity;
 pub mod measurement;
 pub mod registry;
-pub mod tee;
 pub mod types;
 pub mod verifier;
 
 // Re-export identity types
-pub use identity::InstanceId;
+pub use types::InstanceId;
+
+// Re-export common byte types for convenience
+pub use common::{Bytes32, Bytes48, Bytes64};
 
 // Re-export TEE types
-pub use tee::{PeerRegistryEvent, TeeRecord, TeeState};
+pub use types::{PeerRegistryEvent, TeeRecord, TeeState};
 
 // Re-export kbs_types::Tee for platform identification
 pub use kbs_types::Tee;
@@ -69,12 +69,13 @@ pub use registry::PeerRegistry;
 
 // Re-export backend types
 pub use backend::{
-    detect_available_tee, detect_tee_type, is_tee_available, SnpReport, TdxQuote,
-    VerifiedSnpReport, VerifiedTdxQuote,
+    detect_available_tee, detect_tee_type, generate_evidence, get_measurement_hash, is_tee_available,
+    measurement_hash_from_evidence, measurement_hash_from_json, SnpReport, TdAttributes, TdxQuote, VerifiedSnpReport,
+    VerifiedTdxQuote,
 };
 
 // Re-export error types
-pub use error::{MeasurementRegistryError, PeerRegistryError, Result, VerificationError};
+pub use types::{MeasurementRegistryError, PeerRegistryError, Result, VerificationError};
 
 // Re-export measurement registry client
 pub use measurement::MeasurementRegistryClient;

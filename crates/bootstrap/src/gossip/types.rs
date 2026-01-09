@@ -3,12 +3,12 @@
 //! Types for peer advertisements and API responses.
 
 use peer_registry::types::NodeId;
-use peer_registry::{detect_tee_type, SnpReport, TdxQuote, Tee};
+use peer_registry::{detect_tee_type, Bytes32, SnpReport, TdxQuote, Tee};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
-use std::time::{SystemTime, UNIX_EPOCH};
-use tracing::{debug, warn};
+
+use tracing::debug;
 
 /// Peer advertisement for gossip protocol.
 ///
@@ -34,19 +34,18 @@ pub struct PeerAdvertisement {
     /// Unix timestamp of advertisement creation
     pub timestamp: u64,
 
-    /// TEE evidence (base64-encoded TDX quote or SEV-SNP report)
+    /// Base64-encoded TEE evidence (TDX quote or SEV-SNP report).
     ///
-    /// The evidence REPORTDATA contains:
-    /// - `[0:32]` = SHA256(raft_address || api_address)
-    /// - `[32:64]` = instance_id
-    ///
-    /// Empty string indicates non-TEE mode (development only).
+    /// REPORTDATA layout:
+    /// - `[0:32]`: SHA256(raft_address || api_address) - address binding
+    /// - `[32:64]`: instance_id (TDX) or zeros (SEV-SNP uses REPORT_ID)
     #[serde(default)]
     pub evidence: String,
 }
 
 impl PeerAdvertisement {
     /// Create a peer advertisement with TEE evidence.
+    #[must_use]
     pub fn new(
         node_id: NodeId,
         raft_address: SocketAddr,
@@ -55,16 +54,13 @@ impl PeerAdvertisement {
         instance_id: String,
         evidence: String,
     ) -> Self {
-        let timestamp =
-            SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-
         Self {
             node_id,
             raft_address,
             api_address,
             measurement_hash,
             instance_id,
-            timestamp,
+            timestamp: common::unix_timestamp_secs(),
             evidence,
         }
     }
@@ -90,10 +86,7 @@ impl PeerAdvertisement {
     pub fn validate_format(&self) -> Result<(), String> {
         // Validate instance_id format
         if self.instance_id.len() != 64 {
-            return Err(format!(
-                "Invalid instance_id length: {} (expected 64 hex chars)",
-                self.instance_id.len()
-            ));
+            return Err(format!("Invalid instance_id length: {} (expected 64 hex chars)", self.instance_id.len()));
         }
         hex::decode(&self.instance_id).map_err(|e| format!("Invalid instance_id hex: {}", e))?;
 
@@ -104,12 +97,10 @@ impl PeerAdvertisement {
                 self.measurement_hash.len()
             ));
         }
-        hex::decode(&self.measurement_hash)
-            .map_err(|e| format!("Invalid measurement_hash hex: {}", e))?;
+        hex::decode(&self.measurement_hash).map_err(|e| format!("Invalid measurement_hash hex: {}", e))?;
 
         // Check timestamp not in future (with 5 minute tolerance)
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        if self.timestamp > now + 300 {
+        if self.timestamp > common::unix_timestamp_secs() + 300 {
             return Err("Advertisement timestamp is in the future".to_string());
         }
 
@@ -125,28 +116,22 @@ impl PeerAdvertisement {
     ///
     /// Does NOT verify measurements - that's done during full attestation.
     pub async fn verify_evidence(&self) -> Result<(), String> {
-        // Skip verification if no evidence (non-TEE development mode)
+        // TEE evidence is required
         if self.evidence.is_empty() {
-            warn!(
-                node_id = self.node_id,
-                "Advertisement has no TEE evidence - accepting in non-TEE mode"
-            );
-            return Ok(());
+            return Err("TEE evidence required".to_string());
         }
 
         // Decode evidence to detect TEE type
-        let evidence_bytes =
-            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &self.evidence)
-                .map_err(|e| format!("Invalid evidence base64: {e}"))?;
+        let evidence_bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &self.evidence)
+            .map_err(|e| format!("Invalid evidence base64: {e}"))?;
 
-        let evidence_json: serde_json::Value = serde_json::from_slice(&evidence_bytes)
-            .map_err(|e| format!("Invalid evidence JSON: {e}"))?;
+        let evidence_json: serde_json::Value =
+            serde_json::from_slice(&evidence_bytes).map_err(|e| format!("Invalid evidence JSON: {e}"))?;
 
-        let tee = detect_tee_type(&evidence_json)
-            .ok_or_else(|| "Cannot detect TEE type from evidence".to_string())?;
+        let tee = detect_tee_type(&evidence_json).ok_or_else(|| "Cannot detect TEE type from evidence".to_string())?;
 
         // Compute expected address binding
-        let expected_binding = Self::compute_address_binding(&self.raft_address, &self.api_address);
+        let expected_binding = Bytes32::from(Self::compute_address_binding(&self.raft_address, &self.api_address));
 
         // Decode expected instance_id
         let expected_instance_id: [u8; 32] = hex::decode(&self.instance_id)
@@ -157,19 +142,15 @@ impl PeerAdvertisement {
         // Verify based on TEE type
         match tee {
             Tee::Tdx => {
-                let quote = TdxQuote::from_json(evidence_json)
-                    .map_err(|e| format!("Failed to parse TDX quote: {e}"))?;
+                let quote =
+                    TdxQuote::from_json(evidence_json).map_err(|e| format!("Failed to parse TDX quote: {e}"))?;
 
                 // Verify DCAP signature chain
-                let verified = quote
-                    .verify_signature()
-                    .await
-                    .map_err(|e| format!("TDX signature verification failed: {e}"))?;
+                let verified =
+                    quote.verify_signature().await.map_err(|e| format!("TDX signature verification failed: {e}"))?;
 
                 // Verify address binding (REPORTDATA[0:32])
-                verified
-                    .verify_report_data(&expected_binding)
-                    .map_err(|e| format!("Address binding mismatch: {e}"))?;
+                verified.verify_report_data(&expected_binding).map_err(|e| format!("Address binding mismatch: {e}"))?;
 
                 // Verify instance_id (REPORTDATA[32:64])
                 let actual_instance_id = verified.instance_id();
@@ -188,8 +169,8 @@ impl PeerAdvertisement {
                 );
             }
             Tee::Snp => {
-                let report = SnpReport::from_json(evidence_json)
-                    .map_err(|e| format!("Failed to parse SEV-SNP report: {e}"))?;
+                let report =
+                    SnpReport::from_json(evidence_json).map_err(|e| format!("Failed to parse SEV-SNP report: {e}"))?;
 
                 // Verify VCEK/VLEK signature chain
                 let verified = report
@@ -198,9 +179,7 @@ impl PeerAdvertisement {
                     .map_err(|e| format!("SEV-SNP signature verification failed: {e}"))?;
 
                 // Verify address binding (REPORT_DATA[0:32])
-                verified
-                    .verify_report_data(&expected_binding)
-                    .map_err(|e| format!("Address binding mismatch: {e}"))?;
+                verified.verify_report_data(&expected_binding).map_err(|e| format!("Address binding mismatch: {e}"))?;
 
                 // For SEV-SNP, instance_id comes from REPORT_ID, not REPORT_DATA[32:64]
                 // Just verify the claimed instance_id matches what's in the report

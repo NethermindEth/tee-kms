@@ -11,7 +11,7 @@ import sys
 import socket
 import json
 
-SOCKET_PATH = "/tmp/guardian_control.sock"
+from ..utils.tab_manager import get_socket_path
 
 
 def switch_tab(tab_index: int) -> bool:
@@ -28,7 +28,7 @@ def switch_tab(tab_index: int) -> bool:
         # Connect to TabManager's Unix socket
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.settimeout(1.0)  # 1 second timeout
-        sock.connect(SOCKET_PATH)
+        sock.connect(get_socket_path())
 
         # Send switch_tab command
         message = {"action": "switch_tab", "tab_index": tab_index}

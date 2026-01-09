@@ -273,31 +273,3 @@ def remote_execute(
         if raise_on_nonzero and ssh_result.returncode != 0:
             raise RuntimeError(f"Command failed: {ssh_result.stderr or ssh_result.stdout}")
         return ssh_result
-
-
-def sync_to_vm(config: dict, target: str, host_type: str = "tdx"):
-    """Sync workspace to a VM."""
-    host_config = get_host_config(config, host_type)
-    git_root = subprocess.run(
-        ["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=True
-    ).stdout.strip()
-    ssh_opts = f"-i {host_config['ssh_key']} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
-
-    rsync_cmd = [
-        "rsync",
-        "-azv",
-        "--delete",
-        "-e",
-        f"ssh {ssh_opts}",
-        "--include=crates/***",
-        "--include=Cargo.toml",
-        "--include=Cargo.lock",
-        "--include=rust-toolchain.toml",
-        "--include=flake.nix",
-        "--include=flake.lock",
-        "--include=.envrc",
-        "--exclude=*",
-        f"{git_root}/",
-        f"root@{target}:/workspace/",
-    ]
-    subprocess.run(rsync_cmd, timeout=300)

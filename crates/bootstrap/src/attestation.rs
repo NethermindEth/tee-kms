@@ -16,7 +16,7 @@
 //!    │  { instance_id, challenge, expires_at }    │
 //!    │                                            │
 //!    │  POST /attestation/{ns}/verify             │
-//!    │  { instance_id, evidence: <challenge_quote>}│
+//!    │  { instance_id, evidence: <challenge>}     │
 //!    │ ──────────────────────────────────────────>│
 //!    │                                            │
 //!    │<────────────────────────────────────────── │
@@ -30,14 +30,14 @@
 
 use crate::trusted_peers::TrustedPeerRegistry;
 use peer_registry::{
-    ip_to_node_id, register_tee, verify_tee, MeasurementRegistryClient, PeerRegistry,
-    PeerRegistryEvent, RegistrationResponse, VerificationResponse,
+    ip_to_node_id, register_tee, verify_tee, MeasurementRegistryClient, PeerRegistry, PeerRegistryEvent,
+    RegistrationResponse, VerificationResponse,
 };
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 /// Interval for cleaning up expired pending challenges.
 const CLEANUP_INTERVAL_SECS: u64 = 30;
@@ -86,6 +86,9 @@ pub struct VerifyRequest {
     pub evidence: String,
 }
 
+/// Error type for attestation API (re-export for convenience).
+pub type AttestationError = peer_registry::VerificationError;
+
 /// Phase 1: Register TEE and issue challenge.
 ///
 /// Called by candidate TEE to initiate authentication.
@@ -94,9 +97,7 @@ pub async fn handle_register(
     namespace: &str,
     request: RegisterRequest,
 ) -> Result<RegistrationResponse, AttestationError> {
-    register_tee(&state.peer_registry, &state.measurement_client, namespace, &request.evidence)
-        .await
-        .map_err(AttestationError::Verification)
+    register_tee(&state.peer_registry, &state.measurement_client, namespace, &request.evidence).await
 }
 
 /// Phase 2: Verify challenge-bound attestation.
@@ -107,27 +108,8 @@ pub async fn handle_verify(
     namespace: &str,
     request: VerifyRequest,
 ) -> Result<VerificationResponse, AttestationError> {
-    verify_tee(&state.peer_registry, namespace, &request.evidence)
-        .await
-        .map_err(AttestationError::Verification)
+    verify_tee(&state.peer_registry, namespace, &request.evidence).await
 }
-
-/// Error type for attestation API.
-#[derive(Debug)]
-pub enum AttestationError {
-    /// Verification error from peer_registry.
-    Verification(peer_registry::VerificationError),
-}
-
-impl std::fmt::Display for AttestationError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Verification(e) => write!(f, "{}", e),
-        }
-    }
-}
-
-impl std::error::Error for AttestationError {}
 
 /// Background task that handles PeerRegistry events for a specific namespace.
 ///
@@ -168,9 +150,11 @@ impl AttestationEventHandler {
                     );
                 }
                 Err(broadcast::error::RecvError::Closed) => {
-                    error!(namespace = %self.namespace, "Event channel closed");
-                    // Sleep and continue - the sender might be recreated
-                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    panic!(
+                        "BUG: PeerRegistry event channel closed for namespace '{}' - \
+                         this controls cluster membership and must remain active",
+                        self.namespace
+                    );
                 }
             }
         }
@@ -179,29 +163,13 @@ impl AttestationEventHandler {
     async fn handle_event(&self, event: PeerRegistryEvent) {
         match event {
             PeerRegistryEvent::Verified { instance_id, record, .. } => {
-                // Extract network info from record (if available)
-                let (raft_addr, api_addr, node_id) = match (record.ip_address, record.api_port) {
-                    (Some(ip), Some(port)) => {
-                        // Use standard ports - can be made configurable
-                        let raft_port = common::config::CONSENSUS_API_PORT;
-                        // Use IP address to generate deterministic node_id
-                        let node_id = ip_to_node_id(&ip);
-                        (
-                            SocketAddr::new(IpAddr::V4(ip), raft_port),
-                            SocketAddr::new(IpAddr::V4(ip), port),
-                            node_id,
-                        )
-                    }
-                    _ => {
-                        // No network info available - skip for now
-                        // In production, this should be included in the registration
-                        debug!(
-                            instance_id = %instance_id,
-                            "TEE verified but no network info"
-                        );
-                        return;
-                    }
-                };
+                let ip = record.ip_address.expect("BUG: verified TEE record must have ip_address");
+                let api_port = record.api_port.expect("BUG: verified TEE record must have api_port");
+
+                let raft_port = common::config::CONSENSUS_API_PORT;
+                let node_id = ip_to_node_id(&ip);
+                let raft_addr = SocketAddr::new(IpAddr::V4(ip), raft_port);
+                let api_addr = SocketAddr::new(IpAddr::V4(ip), api_port);
 
                 TrustedPeerRegistry::get().mark_trusted(node_id, raft_addr, api_addr).await;
 
@@ -212,30 +180,22 @@ impl AttestationEventHandler {
                 );
             }
 
-            PeerRegistryEvent::Revoked { instance_id, reason, .. } => {
-                // For revocation, we need the IP address to compute node_id
-                // This is a limitation - in practice, we'd need to store a mapping
-                // For now, log the event but note we can't remove without IP info
-                warn!(
+            PeerRegistryEvent::Revoked { instance_id, reason, record, .. } => {
+                let ip = record.ip_address.expect("BUG: revoked TEE record must have ip_address");
+                let node_id = ip_to_node_id(&ip);
+
+                TrustedPeerRegistry::get().revoke_trust(node_id).await;
+
+                info!(
                     instance_id = %instance_id,
+                    node_id = node_id,
                     reason = %reason,
-                    "TEE trust revoked (note: need IP mapping to remove from TrustedPeerRegistry)"
+                    "TEE removed from TrustedPeerRegistry"
                 );
             }
 
-            PeerRegistryEvent::Registered { instance_id, .. } => {
-                debug!(
-                    instance_id = %instance_id,
-                    "TEE registered, awaiting verification"
-                );
-            }
-
-            PeerRegistryEvent::Rejected { instance_id, reason, .. } => {
-                debug!(
-                    instance_id = %instance_id,
-                    reason = %reason,
-                    "TEE rejected"
-                );
+            PeerRegistryEvent::Registered { .. } | PeerRegistryEvent::Rejected { .. } => {
+                // No action needed - these are informational events
             }
         }
     }

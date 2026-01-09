@@ -42,24 +42,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (quote_bytes, claims) = rt.block_on(async {
         // 1. Get raw evidence from attester
         let attester = TdxAttester::default();
-        let evidence = attester
-            .get_evidence(vec![0u8; 64])
-            .await
-            .map_err(|e| format!("Failed to get evidence: {e}"))?;
+        let evidence =
+            attester.get_evidence(vec![0u8; 64]).await.map_err(|e| format!("Failed to get evidence: {e}"))?;
 
         // Extract quote bytes
         let quote_b64 = evidence["quote"].as_str().ok_or("Missing quote field in evidence")?;
-        let quote_bytes = base64::prelude::BASE64_STANDARD
-            .decode(quote_b64)
-            .map_err(|e| format!("Failed to decode quote: {e}"))?;
+        let quote_bytes =
+            base64::prelude::BASE64_STANDARD.decode(quote_b64).map_err(|e| format!("Failed to decode quote: {e}"))?;
 
         // 2. Parse via verifier to get claims
         use kbs_types::Tee;
         use verifier::{InitDataHash, ReportData};
 
-        let tdx_verifier = verifier::to_verifier(&Tee::Tdx, None)
-            .await
-            .map_err(|e| format!("Failed to create verifier: {e}"))?;
+        let tdx_verifier =
+            verifier::to_verifier(&Tee::Tdx, None).await.map_err(|e| format!("Failed to create verifier: {e}"))?;
 
         let claims_result = tdx_verifier
             .evaluate(evidence, &ReportData::NotProvided, &InitDataHash::NotProvided)
@@ -93,11 +89,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let sig_offset = calculate_sig_offset(&quote_bytes);
     match parse_quote_signature(&quote_bytes, sig_offset) {
         Ok(sig) => {
-            println!(
-                "signature:      {}... ({} bytes)",
-                hex::encode(&sig.signature[..16]),
-                sig.signature.len()
-            );
+            println!("signature:      {}... ({} bytes)", hex::encode(&sig.signature[..16]), sig.signature.len());
             println!(
                 "attest_key:     {}... ({} bytes)",
                 hex::encode(&sig.attest_pub_key[..16]),

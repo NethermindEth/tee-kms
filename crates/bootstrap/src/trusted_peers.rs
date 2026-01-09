@@ -180,11 +180,6 @@ impl TrustedPeerRegistry {
         self.trusted_nodes.read().await.get(&node_id).map(|info| info.raft_addr)
     }
 
-    /// Get full peer info.
-    pub async fn get_peer_info(&self, node_id: NodeId) -> Option<PeerInfo> {
-        self.trusted_nodes.read().await.get(&node_id).cloned()
-    }
-
     /// Revoke trust from a node.
     ///
     /// Called when a peer's measurement is revoked or on security events.

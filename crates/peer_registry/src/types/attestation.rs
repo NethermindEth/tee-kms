@@ -1,6 +1,6 @@
 //! Parsed attestation types.
 
-use crate::InstanceId;
+use super::identity::InstanceId;
 use kbs_types::Tee;
 use std::fmt;
 

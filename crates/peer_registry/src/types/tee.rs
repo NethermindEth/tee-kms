@@ -23,7 +23,7 @@ use kbs_types::Tee;
 use std::net::Ipv4Addr;
 use std::time::Instant;
 
-use crate::identity::InstanceId;
+use super::identity::InstanceId;
 
 /// Attestation session state.
 #[derive(Debug, Clone)]
@@ -86,8 +86,9 @@ impl TeeState {
     #[must_use]
     pub fn measurement_hash(&self) -> Option<&str> {
         match self {
-            Self::Verified { measurement_hash, .. }
-            | Self::PendingChallenge { measurement_hash, .. } => Some(measurement_hash),
+            Self::Verified { measurement_hash, .. } | Self::PendingChallenge { measurement_hash, .. } => {
+                Some(measurement_hash)
+            }
             Self::Rejected { .. } => None,
         }
     }
@@ -215,6 +216,8 @@ pub enum PeerRegistryEvent {
         instance_id: InstanceId,
         /// Revocation reason
         reason: String,
+        /// Full attestation record (for cleanup)
+        record: TeeRecord,
     },
 }
 

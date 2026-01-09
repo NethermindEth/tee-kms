@@ -21,21 +21,16 @@ mod types;
 
 pub use error::{CertificateError, CertificateResult};
 pub use quote_certs::{
-    CertChain, CertDataType, CertInfo, QuoteSignature, QuoteSignatureError, TeeExtension,
-    TeePlatform,
+    CertChain, CertDataType, CertInfo, QuoteSignature, QuoteSignatureError, TeeExtension, TeePlatform,
 };
 pub use quote_certs_parse::{parse_certificate_der, parse_certificate_pem, parse_quote_signature};
 pub use tee_oids::{is_tee_oid, oid_name, tee_platform, TEE_OID_REGISTRY};
 pub use types::{
-    Certificate, CertificateRequest, CertificateStatus, IssuedCertificate, Namespace,
-    NamespaceConfig, RevocationReason,
+    Certificate, CertificateRequest, CertificateStatus, IssuedCertificate, Namespace, NamespaceConfig, RevocationReason,
 };
-
-/// Reserved namespace name for the Guardian cluster itself
-pub const GUARDIAN_NAMESPACE: &str = "guardian";
 
 /// Check if a namespace name is reserved
 #[must_use]
 pub fn is_reserved_namespace(name: &str) -> bool {
-    name == GUARDIAN_NAMESPACE
+    name == common::config::GUARDIAN_CERTIFICATE_NAMESPACE
 }

@@ -30,10 +30,6 @@ def get_status_file_path() -> str:
     return "/tmp/guardian-status.txt"
 
 
-# Legacy constant for backwards compatibility
-SOCKET_PATH = "/tmp/guardian-control.sock"
-
-
 def render_zellij_config() -> str:
     """
     Generate a minimal Zellij config KDL string for Guardian.
@@ -181,71 +177,6 @@ class TabManager:
         self.tabs.append(tab)
         if is_main:
             self.active_idx = 0
-
-    def render_initial_layout(self, first_tab_name: str) -> str:
-        """
-        Render the initial Zellij layout for the first tab.
-
-        This generates a layout KDL that includes status bar + command pane
-        for the first tab that will be spawned when Zellij starts.
-
-        Args:
-            first_tab_name: Name of the first tab (e.g. "unit-tests")
-
-        Returns:
-            KDL layout string ready to pipe to `zellij --layout /dev/stdin`
-
-        Example:
-            manager = TabManager()
-            manager.register_tab("Guardian", tab_index=1, command="python3",
-                               args=["-m", "guardian_cli.commands.run_unit_tests"], is_main=True)
-            layout = manager.render_initial_layout("unit-tests")
-        """
-        # Find the first tab marked as is_main
-        first_tab = None
-        for tab in self.tabs:
-            if tab["is_main"]:
-                first_tab = tab
-                break
-
-        if not first_tab:
-            raise ValueError("No main tab registered. Call register_tab with is_main=True first.")
-
-        if not first_tab["command"]:
-            raise ValueError("Main tab must have a command to run.")
-
-        # Format args for KDL (all args on one line, space-separated, each quoted)
-        args_list = " ".join(f'"{arg}"' for arg in first_tab["args"])
-        status_file = get_status_file_path()
-
-        layout = f'''layout {{
-    tab name="{first_tab_name}" focus=true split_direction="horizontal" {{
-        pane size=9 {{
-            command "bash"
-            args "-c" "while true; do tput cup 0 0; cat {status_file} 2>/dev/null; sleep 0.1; done"
-        }}
-        pane focus=true {{
-            command "{first_tab["command"]}"
-            args {args_list}
-        }}
-    }}
-}}'''
-        return layout
-
-    def spawn_multiple_tabs(self, tab_indices):
-        """
-        Spawn multiple Zellij tabs at once in the background.
-
-        Args:
-            tab_indices: List of tab indices to spawn (1-indexed)
-
-        Returns:
-            dict: {tab_index: success_bool}
-        """
-        results = {}
-        for idx in tab_indices:
-            results[idx] = self.spawn_tab(idx, focus=False)
-        return results
 
     def spawn_tab(self, tab_index, focus=True):
         """

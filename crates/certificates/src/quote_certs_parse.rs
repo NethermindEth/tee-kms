@@ -3,17 +3,11 @@
 //! Parses certificate chains from TDX quotes and standalone VCEK certificates.
 //! Uses lenient parsing - extracts as much as possible, logs failures.
 
-use crate::quote_certs::{
-    CertChain, CertDataType, CertInfo, QuoteSignature, QuoteSignatureError, TeeExtension,
-};
+use crate::quote_certs::{CertChain, CertDataType, CertInfo, QuoteSignature, QuoteSignatureError, TeeExtension};
 use crate::tee_oids::{is_tee_oid, oid_name, tee_platform, TEE_OID_REGISTRY};
 use x509_parser::extensions::ParsedExtension;
 use x509_parser::prelude::*;
 use x509_parser::public_key::PublicKey;
-
-// ============================================================================
-// Quote Signature Parsing
-// ============================================================================
 
 /// Parse the signature data section of a TDX quote.
 pub fn parse_quote_signature(
@@ -27,8 +21,7 @@ pub fn parse_quote_signature(
     let sig_data = &quote_bytes[sig_data_offset..];
 
     // Read signature data length
-    let sig_data_len =
-        u32::from_le_bytes([sig_data[0], sig_data[1], sig_data[2], sig_data[3]]) as usize;
+    let sig_data_len = u32::from_le_bytes([sig_data[0], sig_data[1], sig_data[2], sig_data[3]]) as usize;
 
     if sig_data.len() < 4 + sig_data_len {
         return Err(QuoteSignatureError::TooShort("Signature data truncated".into()));
@@ -47,12 +40,8 @@ pub fn parse_quote_signature(
     let cert_data_type_raw = u16::from_le_bytes([sig_content[128], sig_content[129]]);
     let cert_data_type = CertDataType::from_u16(cert_data_type_raw);
 
-    let cert_data_size = u32::from_le_bytes([
-        sig_content[130],
-        sig_content[131],
-        sig_content[132],
-        sig_content[133],
-    ]) as usize;
+    let cert_data_size =
+        u32::from_le_bytes([sig_content[130], sig_content[131], sig_content[132], sig_content[133]]) as usize;
 
     // Parse certificate chain if present
     let cert_chain = if sig_content.len() >= 134 + cert_data_size && cert_data_size > 0 {
@@ -94,8 +83,7 @@ fn parse_qe_report_cert_data(data: &[u8]) -> Result<CertChain, QuoteSignatureErr
     let nested_type = CertDataType::from_u16(nested_type_raw).unwrap_or(CertDataType::PckCertChain);
     pos += 2;
 
-    let nested_size =
-        u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+    let nested_size = u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
     pos += 4;
 
     if data.len() < pos + nested_size {
@@ -106,12 +94,9 @@ fn parse_qe_report_cert_data(data: &[u8]) -> Result<CertChain, QuoteSignatureErr
 }
 
 /// Parse PEM-encoded certificate chain
-fn parse_pem_chain(
-    data_type: CertDataType,
-    pem_data: &[u8],
-) -> Result<CertChain, QuoteSignatureError> {
-    let pem_str = std::str::from_utf8(pem_data)
-        .map_err(|_| QuoteSignatureError::CertificateError("Invalid UTF-8".into()))?;
+fn parse_pem_chain(data_type: CertDataType, pem_data: &[u8]) -> Result<CertChain, QuoteSignatureError> {
+    let pem_str =
+        std::str::from_utf8(pem_data).map_err(|_| QuoteSignatureError::CertificateError("Invalid UTF-8".into()))?;
 
     let mut certs = Vec::new();
     for pem_block in pem_str.split("-----END CERTIFICATE-----") {
@@ -139,27 +124,18 @@ fn pem_to_der(pem: &str) -> Option<Vec<u8>> {
     base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &b64).ok()
 }
 
-// ============================================================================
-// Public API
-// ============================================================================
-
-/// Parse a DER-encoded X.509 certificate
+/// Parse a DER-encoded X.509 certificate.
 pub fn parse_certificate_der(der_bytes: &[u8]) -> Result<CertInfo, QuoteSignatureError> {
     parse_x509_cert(der_bytes)
 }
 
 /// Parse a PEM-encoded X.509 certificate
 pub fn parse_certificate_pem(pem: &str) -> Result<CertInfo, QuoteSignatureError> {
-    let der = pem_to_der(pem)
-        .ok_or_else(|| QuoteSignatureError::CertificateError("Invalid PEM".into()))?;
+    let der = pem_to_der(pem).ok_or_else(|| QuoteSignatureError::CertificateError("Invalid PEM".into()))?;
     parse_x509_cert(&der)
 }
 
-// ============================================================================
-// X.509 Parsing (using x509-parser)
-// ============================================================================
-
-/// Parse an X.509 certificate from DER bytes
+/// Parse an X.509 certificate from DER bytes.
 fn parse_x509_cert(der_bytes: &[u8]) -> Result<CertInfo, QuoteSignatureError> {
     let (_, cert) = X509Certificate::from_der(der_bytes)
         .map_err(|e| QuoteSignatureError::CertificateError(format!("Parse error: {}", e)))?;
@@ -200,9 +176,7 @@ fn parse_x509_cert(der_bytes: &[u8]) -> Result<CertInfo, QuoteSignatureError> {
         .iter()
         .find(|e| e.oid == x509_parser::oid_registry::OID_X509_EXT_AUTHORITY_KEY_IDENTIFIER)
         .and_then(|ext| match ext.parsed_extension() {
-            ParsedExtension::AuthorityKeyIdentifier(aki) => {
-                aki.key_identifier.as_ref().map(|ki| hex::encode(ki.0))
-            }
+            ParsedExtension::AuthorityKeyIdentifier(aki) => aki.key_identifier.as_ref().map(|ki| hex::encode(ki.0)),
             _ => None,
         });
 
@@ -290,10 +264,6 @@ fn decode_extension_value(value: &[u8]) -> String {
     // Fallback: hex encode
     hex::encode(value)
 }
-
-// ============================================================================
-// Tests
-// ============================================================================
 
 #[cfg(test)]
 mod tests {

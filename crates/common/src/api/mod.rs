@@ -7,4 +7,4 @@ pub mod error;
 pub mod types;
 
 pub use error::{ApiError, ErrorResponse};
-pub use types::{HealthResponse, MIN_PEERS_FOR_BOOTSTRAP};
+pub use types::{HealthResponse, NodeStatus, MIN_PEERS_FOR_BOOTSTRAP};

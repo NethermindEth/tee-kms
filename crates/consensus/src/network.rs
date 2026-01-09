@@ -37,8 +37,8 @@ use bootstrap::TrustedPeerRegistry;
 use openraft::error::{InstallSnapshotError, NetworkError, Unreachable};
 use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
 use openraft::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
-    VoteRequest, VoteResponse,
+    AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse, VoteRequest,
+    VoteResponse,
 };
 use openraft::BasicNode;
 use serde::de::DeserializeOwned;
@@ -126,9 +126,10 @@ impl Router {
         // SECURITY: Block RPC to unattested peers using global singleton
         if !TrustedPeerRegistry::get().is_trusted(target).await {
             debug!("Blocking RPC to untrusted peer: {}", target);
-            return Err(openraft::error::RPCError::Unreachable(Unreachable::new(
-                &std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Peer not trusted"),
-            )));
+            return Err(openraft::error::RPCError::Unreachable(Unreachable::new(&std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Peer not trusted",
+            ))));
         }
 
         let url = format!("http://{}/{}", target_node.addr, uri);
@@ -152,12 +153,10 @@ impl Router {
                 body = %body,
                 "RPC request failed with non-2xx status"
             );
-            return Err(openraft::error::RPCError::Network(NetworkError::new(
-                &std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    format!("HTTP {}: {}", status, body),
-                ),
-            )));
+            return Err(openraft::error::RPCError::Network(NetworkError::new(&std::io::Error::new(
+                std::io::ErrorKind::Other,
+                format!("HTTP {}: {}", status, body),
+            ))));
         }
 
         // Deserialize response directly (not wrapped in Result)

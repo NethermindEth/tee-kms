@@ -40,12 +40,7 @@ pub struct NamespaceConfig {
 
 impl Default for NamespaceConfig {
     fn default() -> Self {
-        Self {
-            measurement_registry_url: None,
-            cert_validity_days: 365,
-            max_active_certs: 100,
-            description: None,
-        }
+        Self { measurement_registry_url: None, cert_validity_days: 365, max_active_certs: 100, description: None }
     }
 }
 

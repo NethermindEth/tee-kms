@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 // Re-export NodeId from peer_registry (single source of truth)
 pub use peer_registry::types::NodeId;
 
-use crate::guardian_state::{ClusterRequest, ClusterResponse};
+use crate::state_machine::{ClusterRequest, ClusterResponse};
 
 openraft::declare_raft_types!(
     pub TypeConfig:
@@ -24,8 +24,7 @@ pub mod typ {
     use openraft::BasicNode;
 
     pub type RaftError<E = openraft::error::Infallible> = openraft::error::RaftError<NodeId, E>;
-    pub type RPCError<E = openraft::error::Infallible> =
-        openraft::error::RPCError<NodeId, BasicNode, RaftError<E>>;
+    pub type RPCError<E = openraft::error::Infallible> = openraft::error::RPCError<NodeId, BasicNode, RaftError<E>>;
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,34 +51,8 @@ impl Default for ClusterConfig {
 /// Node state for health checks.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeState {
-    /// Node lifecycle state: BOOTSTRAPPING | INVALID | LEARNER | FOLLOWER | CANDIDATE | LEADER
-    pub status: String,
+    /// Node lifecycle state.
+    pub status: common::NodeStatus,
     /// Current RAFT term
     pub term: u64,
-}
-
-/// Attestation response from peer (matches guardian API format)
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AttestationResponse {
-    /// Base64-encoded TDX quote
-    pub quote: String,
-    /// RTMR measurements
-    pub rtmr_state: RtmrStateResponse,
-    /// Report data (hex-encoded)
-    pub report_data: String,
-    /// Unix timestamp
-    pub timestamp: u64,
-}
-
-/// RTMR state response from peer
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RtmrStateResponse {
-    /// RTMR register 0 (hex-encoded)
-    pub rtmr0: String,
-    /// RTMR register 1 (hex-encoded)
-    pub rtmr1: String,
-    /// RTMR register 2 (hex-encoded)
-    pub rtmr2: String,
-    /// RTMR register 3 (hex-encoded)
-    pub rtmr3: String,
 }

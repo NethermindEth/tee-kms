@@ -55,25 +55,23 @@
 pub mod attestation;
 pub mod gossip;
 pub mod guardian_node_api;
+pub mod metrics;
 pub mod trusted_peers;
 
 // Re-exports for convenience
 pub use attestation::{
-    cleanup_task, handle_register, handle_verify, AttestationApiState, AttestationError,
-    AttestationEventHandler, RegisterRequest, VerifyRequest,
+    cleanup_task, handle_register, handle_verify, AttestationApiState, AttestationError, AttestationEventHandler,
+    RegisterRequest, VerifyRequest,
 };
-pub use gossip::{
-    generate_gossip_evidence, GossipConfig, GossipedPeerCache, PeerAdvertisement, PeerGossipManager,
-};
+pub use gossip::{generate_gossip_evidence, GossipConfig, GossipedPeerCache, PeerAdvertisement, PeerGossipManager};
 pub use guardian_node_api::{
-    create_guardian_node_router, start_guardian_node_api, ApiError, GuardianNodeApiState,
-    QuoteResponse,
+    create_guardian_node_router, start_guardian_node_api, ApiError, GuardianNodeApiState, QuoteResponse,
 };
+pub use metrics::init_gossip_metrics;
 pub use trusted_peers::TrustedPeerRegistry;
 
 // Re-export commonly used types from peer_registry
 pub use peer_registry::types::{ip_to_node_id, node_id_to_ip, BootstrapNode, NodeId};
 pub use peer_registry::{
-    InstanceId, MeasurementRegistryClient, PeerRegistry, PeerRegistryEvent, Tee, TeeRecord,
-    TeeState, VerificationError,
+    InstanceId, MeasurementRegistryClient, PeerRegistry, PeerRegistryEvent, Tee, TeeRecord, TeeState, VerificationError,
 };

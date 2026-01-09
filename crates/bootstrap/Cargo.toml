@@ -12,7 +12,7 @@ test-utils = []
 [dependencies]
 # Internal dependencies
 peer_registry = { path = "../peer_registry" }
-common = { path = "../common" }
+common = { path = "../common", features = ["axum"] }
 
 # TEE attestation
 attester = { workspace = true }
@@ -30,6 +30,10 @@ anyhow = "1.0"
 
 # Logging
 tracing = { workspace = true }
+
+# Metrics
+prometheus = { workspace = true }
+lazy_static = { workspace = true }
 
 # Crypto
 sha2 = { workspace = true }

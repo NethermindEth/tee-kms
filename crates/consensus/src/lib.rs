@@ -24,12 +24,12 @@
 
 pub mod coordinator;
 pub mod error;
-pub mod guardian_state;
 pub mod metrics;
 pub mod network;
 pub mod persistent_storage;
 pub mod raft_api_server;
 pub mod raft_node;
+pub mod state_machine;
 pub mod storage;
 pub mod types;
 

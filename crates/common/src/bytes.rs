@@ -89,11 +89,7 @@ macro_rules! define_fixed_bytes {
                 let s = s.strip_prefix("0x").unwrap_or(&s);
                 let bytes = hex::decode(s).map_err(serde::de::Error::custom)?;
                 if bytes.len() != $size {
-                    return Err(serde::de::Error::custom(format!(
-                        "expected {} bytes, got {}",
-                        $size,
-                        bytes.len()
-                    )));
+                    return Err(serde::de::Error::custom(format!("expected {} bytes, got {}", $size, bytes.len())));
                 }
                 Ok(Self::from_slice(&bytes))
             }
@@ -101,16 +97,8 @@ macro_rules! define_fixed_bytes {
     };
 }
 
-define_fixed_bytes!(
-    Bytes48,
-    48,
-    "48-byte array (used for TDX measurements like RTMR, mr_td, mr_seam)."
-);
-define_fixed_bytes!(
-    Bytes32,
-    32,
-    "32-byte array (used for SHA256 hashes like measurement_id, platform_id)."
-);
+define_fixed_bytes!(Bytes48, 48, "48-byte array (used for TDX measurements like RTMR, mr_td, mr_seam).");
+define_fixed_bytes!(Bytes32, 32, "32-byte array (used for SHA256 hashes like measurement_id, platform_id).");
 define_fixed_bytes!(Bytes64, 64, "64-byte array (used for SHA512 hashes like mr_enclave).");
 
 #[cfg(test)]

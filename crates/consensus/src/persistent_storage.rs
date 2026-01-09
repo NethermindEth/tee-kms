@@ -40,13 +40,13 @@
 //! 3. Scan `logs/` directory for existing entries
 //! 4. Load state machine from `state_machine.bin` or latest snapshot
 
-use crate::guardian_state::{ClusterResponse, StateMachineData, StoredSnapshot};
+use crate::state_machine::{ClusterResponse, StateMachineData, StoredSnapshot};
 use crate::types::TypeConfig;
 use crate::NodeId;
 use openraft::storage::{LogFlushed, LogState, RaftLogStorage, RaftStateMachine, Snapshot};
 use openraft::{
-    Entry, EntryPayload, LogId, RaftLogId, RaftLogReader, RaftSnapshotBuilder, RaftTypeConfig,
-    SnapshotMeta, StorageError, StorageIOError, StoredMembership, Vote,
+    Entry, EntryPayload, LogId, RaftLogId, RaftLogReader, RaftSnapshotBuilder, RaftTypeConfig, SnapshotMeta,
+    StorageError, StorageIOError, StoredMembership, Vote,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -71,11 +71,7 @@ const STATE_MACHINE_FILE: &str = "state_machine.bin";
 const SNAPSHOT_META_FILE: &str = "meta.bin";
 const SNAPSHOT_DATA_FILE: &str = "data.bin";
 
-// ============================================================================
-// Persisted Data Structures
-// ============================================================================
-
-/// Persisted vote state
+/// Persisted vote state.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedVote {
     vote: Vote<NodeId>,
@@ -100,18 +96,13 @@ struct PersistedSnapshotMeta {
     meta: SnapshotMeta<NodeId, openraft::BasicNode>,
 }
 
-// ============================================================================
-// File I/O Utilities
-// ============================================================================
-
 /// Atomically write data to a file using temp + rename pattern.
 ///
 /// This ensures that readers either see the old file or the new file,
 /// never a partially written file.
 fn atomic_write(path: &Path, data: &[u8], fsync: bool) -> io::Result<()> {
-    let parent = path.parent().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "Path has no parent directory")
-    })?;
+    let parent =
+        path.parent().ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Path has no parent directory"))?;
 
     // Ensure parent directory exists
     fs::create_dir_all(parent)?;
@@ -156,10 +147,6 @@ fn parse_log_index(filename: &str) -> Option<u64> {
     let stem = filename.strip_suffix(".bin")?;
     u64::from_str_radix(stem, 16).ok()
 }
-
-// ============================================================================
-// Persistent Storage Implementation
-// ============================================================================
 
 /// File-backed persistent storage for RAFT consensus.
 ///
@@ -239,10 +226,7 @@ impl PersistentGuardianStore {
         if vote_path.exists() {
             let data = read_file(&vote_path)?;
             let persisted: PersistedVote = bincode::deserialize(&data).map_err(|e| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("Failed to deserialize vote: {}", e),
-                )
+                io::Error::new(io::ErrorKind::InvalidData, format!("Failed to deserialize vote: {}", e))
             })?;
             log_inner.vote = Some(persisted.vote);
             debug!("Loaded vote from disk");
@@ -253,10 +237,7 @@ impl PersistentGuardianStore {
         if committed_path.exists() {
             let data = read_file(&committed_path)?;
             let persisted: PersistedCommitted = bincode::deserialize(&data).map_err(|e| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("Failed to deserialize committed: {}", e),
-                )
+                io::Error::new(io::ErrorKind::InvalidData, format!("Failed to deserialize committed: {}", e))
             })?;
             log_inner.committed = persisted.log_id;
             debug!("Loaded committed log ID from disk");
@@ -274,13 +255,12 @@ impl PersistentGuardianStore {
 
                 if let Some(index) = parse_log_index(&filename_str) {
                     let data = read_file(&entry.path())?;
-                    let persisted: PersistedLogEntry =
-                        bincode::deserialize(&data).map_err(|e| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                format!("Failed to deserialize log entry {}: {}", index, e),
-                            )
-                        })?;
+                    let persisted: PersistedLogEntry = bincode::deserialize(&data).map_err(|e| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("Failed to deserialize log entry {}: {}", index, e),
+                        )
+                    })?;
 
                     if persisted.index != index {
                         return Err(io::Error::new(
@@ -317,10 +297,7 @@ impl PersistentGuardianStore {
         if sm_path.exists() {
             let data = read_file(&sm_path)?;
             let sm_data: StateMachineData = bincode::deserialize(&data).map_err(|e| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("Failed to deserialize state machine: {}", e),
-                )
+                io::Error::new(io::ErrorKind::InvalidData, format!("Failed to deserialize state machine: {}", e))
             })?;
             *self.state_machine.state_machine.write().await = sm_data;
             debug!("Loaded state machine from disk");
@@ -331,13 +308,9 @@ impl PersistentGuardianStore {
         let snapshot_data_path = self.root.join(SNAPSHOT_DIR).join(SNAPSHOT_DATA_FILE);
         if snapshot_meta_path.exists() && snapshot_data_path.exists() {
             let meta_data = read_file(&snapshot_meta_path)?;
-            let persisted_meta: PersistedSnapshotMeta =
-                bincode::deserialize(&meta_data).map_err(|e| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("Failed to deserialize snapshot meta: {}", e),
-                    )
-                })?;
+            let persisted_meta: PersistedSnapshotMeta = bincode::deserialize(&meta_data).map_err(|e| {
+                io::Error::new(io::ErrorKind::InvalidData, format!("Failed to deserialize snapshot meta: {}", e))
+            })?;
             let snapshot_data = read_file(&snapshot_data_path)?;
 
             *self.state_machine.current_snapshot.write().await =
@@ -361,16 +334,16 @@ impl PersistentGuardianStore {
     /// Persist vote to disk (with fsync)
     async fn persist_vote(&self, vote: &Vote<NodeId>) -> io::Result<()> {
         let persisted = PersistedVote { vote: vote.clone() };
-        let data = bincode::serialize(&persisted)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        let data =
+            bincode::serialize(&persisted).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
         atomic_write(&self.root.join(VOTE_FILE), &data, true)
     }
 
     /// Persist committed log ID to disk (with fsync)
     async fn persist_committed(&self, committed: Option<LogId<NodeId>>) -> io::Result<()> {
         let persisted = PersistedCommitted { log_id: committed };
-        let data = bincode::serialize(&persisted)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        let data =
+            bincode::serialize(&persisted).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
         atomic_write(&self.root.join(COMMITTED_FILE), &data, true)
     }
 
@@ -378,8 +351,8 @@ impl PersistentGuardianStore {
     async fn persist_log_entry(&self, entry: &Entry<TypeConfig>) -> io::Result<()> {
         let index = entry.get_log_id().index;
         let persisted = PersistedLogEntry { index, entry: entry.clone() };
-        let data = bincode::serialize(&persisted)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        let data =
+            bincode::serialize(&persisted).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
         atomic_write(&self.log_entry_path(index), &data, false)
     }
 
@@ -420,11 +393,6 @@ impl PersistentGuardianStore {
         self.fsync_log_entries().await
     }
 }
-
-// ============================================================================
-// RaftLogReader Implementation
-// ============================================================================
-
 impl RaftLogReader<TypeConfig> for PersistentGuardianStore {
     async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + Debug + Send>(
         &mut self,
@@ -434,10 +402,6 @@ impl RaftLogReader<TypeConfig> for PersistentGuardianStore {
         Ok(log_inner.log.range(range).map(|(_, val)| val.clone()).collect())
     }
 }
-
-// ============================================================================
-// RaftLogStorage Implementation
-// ============================================================================
 
 impl RaftLogStorage<TypeConfig> for PersistentGuardianStore {
     type LogReader = Self;
@@ -451,10 +415,7 @@ impl RaftLogStorage<TypeConfig> for PersistentGuardianStore {
         Ok(LogState { last_purged_log_id: last_purged, last_log_id: last })
     }
 
-    async fn save_committed(
-        &mut self,
-        committed: Option<LogId<NodeId>>,
-    ) -> Result<(), StorageError<NodeId>> {
+    async fn save_committed(&mut self, committed: Option<LogId<NodeId>>) -> Result<(), StorageError<NodeId>> {
         // Persist to disk first
         self.persist_committed(committed.clone()).await.map_err(|e| StorageIOError::write(&e))?;
 
@@ -480,11 +441,7 @@ impl RaftLogStorage<TypeConfig> for PersistentGuardianStore {
         Ok(self.log.lock().await.vote.clone())
     }
 
-    async fn append<I>(
-        &mut self,
-        entries: I,
-        callback: LogFlushed<TypeConfig>,
-    ) -> Result<(), StorageError<NodeId>>
+    async fn append<I>(&mut self, entries: I, callback: LogFlushed<TypeConfig>) -> Result<(), StorageError<NodeId>>
     where
         I: IntoIterator<Item = Entry<TypeConfig>>,
     {
@@ -547,15 +504,10 @@ impl RaftLogStorage<TypeConfig> for PersistentGuardianStore {
     }
 }
 
-// ============================================================================
-// RaftSnapshotBuilder Implementation
-// ============================================================================
-
 impl RaftSnapshotBuilder<TypeConfig> for Arc<StateMachineStore> {
     async fn build_snapshot(&mut self) -> Result<Snapshot<TypeConfig>, StorageError<NodeId>> {
         let state_machine = self.state_machine.read().await;
-        let data = serde_json::to_vec(&state_machine.data)
-            .map_err(|e| StorageIOError::read_state_machine(&e))?;
+        let data = serde_json::to_vec(&state_machine.data).map_err(|e| StorageIOError::read_state_machine(&e))?;
 
         let last_applied_log = state_machine.last_applied_log;
         let last_membership = state_machine.last_membership.clone();
@@ -574,12 +526,11 @@ impl RaftSnapshotBuilder<TypeConfig> for Arc<StateMachineStore> {
 
         // Persist snapshot to disk
         let snapshot_dir = self.root.join(SNAPSHOT_DIR);
-        let meta_data = bincode::serialize(&PersistedSnapshotMeta { meta: meta.clone() })
-            .map_err(|e| StorageIOError::write(&e))?;
+        let meta_data =
+            bincode::serialize(&PersistedSnapshotMeta { meta: meta.clone() }).map_err(|e| StorageIOError::write(&e))?;
         atomic_write(&snapshot_dir.join(SNAPSHOT_META_FILE), &meta_data, true)
             .map_err(|e| StorageIOError::write(&e))?;
-        atomic_write(&snapshot_dir.join(SNAPSHOT_DATA_FILE), &data, true)
-            .map_err(|e| StorageIOError::write(&e))?;
+        atomic_write(&snapshot_dir.join(SNAPSHOT_DATA_FILE), &data, true).map_err(|e| StorageIOError::write(&e))?;
 
         *self.current_snapshot.write().await = Some(snapshot);
 
@@ -587,19 +538,12 @@ impl RaftSnapshotBuilder<TypeConfig> for Arc<StateMachineStore> {
     }
 }
 
-// ============================================================================
-// RaftStateMachine Implementation
-// ============================================================================
-
 impl RaftStateMachine<TypeConfig> for Arc<StateMachineStore> {
     type SnapshotBuilder = Self;
 
     async fn applied_state(
         &mut self,
-    ) -> Result<
-        (Option<LogId<NodeId>>, StoredMembership<NodeId, openraft::BasicNode>),
-        StorageError<NodeId>,
-    > {
+    ) -> Result<(Option<LogId<NodeId>>, StoredMembership<NodeId, openraft::BasicNode>), StorageError<NodeId>> {
         let state_machine = self.state_machine.read().await;
         Ok((state_machine.last_applied_log, state_machine.last_membership.clone()))
     }
@@ -630,8 +574,7 @@ impl RaftStateMachine<TypeConfig> for Arc<StateMachineStore> {
         let data = bincode::serialize(&*sm).map_err(|e| StorageIOError::write(&e))?;
         drop(sm);
 
-        atomic_write(&self.root.join(STATE_MACHINE_FILE), &data, true)
-            .map_err(|e| StorageIOError::write(&e))?;
+        atomic_write(&self.root.join(STATE_MACHINE_FILE), &data, true).map_err(|e| StorageIOError::write(&e))?;
 
         Ok(res)
     }
@@ -648,8 +591,8 @@ impl RaftStateMachine<TypeConfig> for Arc<StateMachineStore> {
         snapshot: Box<<TypeConfig as RaftTypeConfig>::SnapshotData>,
     ) -> Result<(), StorageError<NodeId>> {
         let data = snapshot.into_inner();
-        let updated_data: BTreeMap<String, String> = serde_json::from_slice(&data)
-            .map_err(|e| StorageIOError::read_snapshot(Some(meta.signature()), &e))?;
+        let updated_data: BTreeMap<String, String> =
+            serde_json::from_slice(&data).map_err(|e| StorageIOError::read_snapshot(Some(meta.signature()), &e))?;
 
         let updated_state_machine = StateMachineData {
             last_applied_log: meta.last_log_id,
@@ -663,35 +606,28 @@ impl RaftStateMachine<TypeConfig> for Arc<StateMachineStore> {
 
         // Persist to disk
         let snapshot_dir = self.root.join(SNAPSHOT_DIR);
-        let meta_data = bincode::serialize(&PersistedSnapshotMeta { meta: meta.clone() })
-            .map_err(|e| StorageIOError::write(&e))?;
+        let meta_data =
+            bincode::serialize(&PersistedSnapshotMeta { meta: meta.clone() }).map_err(|e| StorageIOError::write(&e))?;
         atomic_write(&snapshot_dir.join(SNAPSHOT_META_FILE), &meta_data, true)
             .map_err(|e| StorageIOError::write(&e))?;
-        atomic_write(&snapshot_dir.join(SNAPSHOT_DATA_FILE), &data, true)
-            .map_err(|e| StorageIOError::write(&e))?;
+        atomic_write(&snapshot_dir.join(SNAPSHOT_DATA_FILE), &data, true).map_err(|e| StorageIOError::write(&e))?;
 
         // Persist state machine
         let sm = self.state_machine.read().await;
         let sm_data = bincode::serialize(&*sm).map_err(|e| StorageIOError::write(&e))?;
         drop(sm);
-        atomic_write(&self.root.join(STATE_MACHINE_FILE), &sm_data, true)
-            .map_err(|e| StorageIOError::write(&e))?;
+        atomic_write(&self.root.join(STATE_MACHINE_FILE), &sm_data, true).map_err(|e| StorageIOError::write(&e))?;
 
         *self.current_snapshot.write().await = Some(new_snapshot);
 
         Ok(())
     }
 
-    async fn get_current_snapshot(
-        &mut self,
-    ) -> Result<Option<Snapshot<TypeConfig>>, StorageError<NodeId>> {
+    async fn get_current_snapshot(&mut self) -> Result<Option<Snapshot<TypeConfig>>, StorageError<NodeId>> {
         match &*self.current_snapshot.read().await {
             Some(snapshot) => {
                 let data = snapshot.data.clone();
-                Ok(Some(Snapshot {
-                    meta: snapshot.meta.clone(),
-                    snapshot: Box::new(Cursor::new(data)),
-                }))
+                Ok(Some(Snapshot { meta: snapshot.meta.clone(), snapshot: Box::new(Cursor::new(data)) }))
             }
             None => Ok(None),
         }
@@ -707,10 +643,7 @@ impl RaftStateMachine<TypeConfig> for PersistentGuardianStore {
 
     async fn applied_state(
         &mut self,
-    ) -> Result<
-        (Option<LogId<NodeId>>, StoredMembership<NodeId, openraft::BasicNode>),
-        StorageError<NodeId>,
-    > {
+    ) -> Result<(Option<LogId<NodeId>>, StoredMembership<NodeId, openraft::BasicNode>), StorageError<NodeId>> {
         Arc::clone(&self.state_machine).applied_state().await
     }
 
@@ -736,9 +669,7 @@ impl RaftStateMachine<TypeConfig> for PersistentGuardianStore {
         Arc::clone(&self.state_machine).install_snapshot(meta, snapshot).await
     }
 
-    async fn get_current_snapshot(
-        &mut self,
-    ) -> Result<Option<Snapshot<TypeConfig>>, StorageError<NodeId>> {
+    async fn get_current_snapshot(&mut self) -> Result<Option<Snapshot<TypeConfig>>, StorageError<NodeId>> {
         Arc::clone(&self.state_machine).get_current_snapshot().await
     }
 
@@ -746,10 +677,6 @@ impl RaftStateMachine<TypeConfig> for PersistentGuardianStore {
         Arc::clone(&self.state_machine)
     }
 }
-
-// ============================================================================
-// Tests
-// ============================================================================
 
 #[cfg(test)]
 mod tests {
@@ -759,10 +686,7 @@ mod tests {
 
     /// Create a blank log entry for testing
     fn blank_entry(term: u64, index: u64) -> Entry<TypeConfig> {
-        Entry {
-            log_id: LogId::new(CommittedLeaderId::new(term, 1), index),
-            payload: EntryPayload::Blank,
-        }
+        Entry { log_id: LogId::new(CommittedLeaderId::new(term, 1), index), payload: EntryPayload::Blank }
     }
 
     /// Create a membership log entry for testing

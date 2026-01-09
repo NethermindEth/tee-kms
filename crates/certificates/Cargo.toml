@@ -5,6 +5,9 @@ edition.workspace = true
 description = "Certificate Authority for TEE-KMS namespace identity management"
 
 [dependencies]
+# Internal crates
+common = { path = "../common" }
+
 # Serialization
 serde = { workspace = true }
 

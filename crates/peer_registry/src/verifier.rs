@@ -17,35 +17,27 @@
 //! ```
 
 use crate::backend::{detect_tee_type, SnpReport, TdxQuote};
-use crate::error::VerificationError;
 use crate::measurement::MeasurementRegistryClient;
 use crate::registry::PeerRegistry;
-use crate::tee::TeeState;
-use crate::types::{RegistrationResponse, VerificationResponse};
-use crate::InstanceId;
+use crate::types::{InstanceId, RegistrationResponse, TeeState, VerificationError, VerificationResponse};
 use base64::Engine;
 use chrono::Utc;
+use common::Bytes32;
 use kbs_types::Tee;
 use tracing::{debug, info, warn};
 
-// ============================================================================
-// Evidence Decoding
-// ============================================================================
-
 /// Decode base64-encoded evidence and auto-detect TEE type.
 fn decode_evidence(evidence: &str) -> Result<(Tee, serde_json::Value), VerificationError> {
-    let json_bytes = base64::prelude::BASE64_STANDARD.decode(evidence).map_err(|e| {
-        VerificationError::InvalidQuoteFormat(format!("Invalid base64 evidence: {e}"))
-    })?;
+    let json_bytes = base64::prelude::BASE64_STANDARD
+        .decode(evidence)
+        .map_err(|e| VerificationError::InvalidQuoteFormat(format!("Invalid base64 evidence: {e}")))?;
 
-    let evidence_json: serde_json::Value = serde_json::from_slice(&json_bytes).map_err(|e| {
-        VerificationError::InvalidQuoteFormat(format!("Invalid JSON evidence: {e}"))
-    })?;
+    let evidence_json: serde_json::Value = serde_json::from_slice(&json_bytes)
+        .map_err(|e| VerificationError::InvalidQuoteFormat(format!("Invalid JSON evidence: {e}")))?;
 
     let tee = detect_tee_type(&evidence_json).ok_or_else(|| {
         VerificationError::InvalidQuoteFormat(
-            "Cannot detect TEE type: evidence must contain 'quote' (TDX) or 'attestation_report' (SEV-SNP)"
-                .into(),
+            "Cannot detect TEE type: evidence must contain 'quote' (TDX) or 'attestation_report' (SEV-SNP)".into(),
         )
     })?;
 
@@ -55,10 +47,7 @@ fn decode_evidence(evidence: &str) -> Result<(Tee, serde_json::Value), Verificat
 
 /// Extract instance_id from evidence without signature verification.
 /// Used for Phase 2 challenge lookup.
-fn extract_instance_id(
-    tee: Tee,
-    evidence: &serde_json::Value,
-) -> Result<InstanceId, VerificationError> {
+fn extract_instance_id(tee: Tee, evidence: &serde_json::Value) -> Result<InstanceId, VerificationError> {
     match tee {
         Tee::Tdx => {
             let quote = TdxQuote::from_json(evidence.clone())?;
@@ -71,10 +60,6 @@ fn extract_instance_id(
         _ => Err(VerificationError::InvalidQuoteFormat(format!("Unsupported TEE type: {tee:?}"))),
     }
 }
-
-// ============================================================================
-// Two-Phase Protocol Implementation
-// ============================================================================
 
 /// Phase 1: Register TEE and issue challenge.
 ///
@@ -119,9 +104,7 @@ pub async fn register_tee(
             (verified.instance_id(), verified.measurement_hash())
         }
         _ => {
-            return Err(VerificationError::InvalidQuoteFormat(format!(
-                "Unsupported TEE type: {tee:?}"
-            )));
+            return Err(VerificationError::InvalidQuoteFormat(format!("Unsupported TEE type: {tee:?}")));
         }
     };
 
@@ -192,10 +175,7 @@ pub async fn verify_tee(
     let instance_id = extract_instance_id(tee, &evidence_json)?;
 
     // Look up pending challenge
-    let pending = registry
-        .get_pending_record(&instance_id)
-        .await
-        .ok_or(VerificationError::NoPendingChallenge)?;
+    let pending = registry.get_pending_record(&instance_id).await.ok_or(VerificationError::NoPendingChallenge)?;
 
     if pending.namespace != namespace {
         return Err(VerificationError::NonceVerificationFailed(format!(
@@ -207,6 +187,7 @@ pub async fn verify_tee(
     let expected_challenge = pending
         .get_valid_challenge()
         .ok_or_else(|| VerificationError::NonceVerificationFailed("Challenge expired".into()))?;
+    let challenge_bytes = Bytes32::from(*expected_challenge);
 
     // Verify attestation with challenge binding based on TEE type
     let (verified_instance_id, measurement_hash, tcb_status) = match tee {
@@ -215,39 +196,27 @@ pub async fn verify_tee(
             let verified = quote.verify_signature().await?;
 
             // Verify REPORTDATA[0:32] contains our challenge
-            verified.verify_report_data(expected_challenge)?;
+            verified.verify_report_data(&challenge_bytes)?;
 
-            (
-                verified.instance_id(),
-                verified.measurement_hash(),
-                verified.tcb_status().map(String::from),
-            )
+            (verified.instance_id(), verified.measurement_hash(), verified.tcb_status().map(String::from))
         }
         Tee::Snp => {
             let report = SnpReport::from_json(evidence_json)?;
             let verified = report.verify_signature().await?;
 
             // Verify REPORT_DATA[0:32] contains our challenge
-            verified.verify_report_data(expected_challenge)?;
+            verified.verify_report_data(&challenge_bytes)?;
 
-            (
-                verified.instance_id(),
-                verified.measurement_hash(),
-                verified.tcb_status().map(String::from),
-            )
+            (verified.instance_id(), verified.measurement_hash(), verified.tcb_status().map(String::from))
         }
         _ => {
-            return Err(VerificationError::InvalidQuoteFormat(format!(
-                "Unsupported TEE type: {tee:?}"
-            )));
+            return Err(VerificationError::InvalidQuoteFormat(format!("Unsupported TEE type: {tee:?}")));
         }
     };
 
     // Verify instance_id matches (defense in depth)
     if verified_instance_id != instance_id {
-        return Err(VerificationError::NonceVerificationFailed(
-            "Instance ID mismatch between phases".into(),
-        ));
+        return Err(VerificationError::NonceVerificationFailed("Instance ID mismatch between phases".into()));
     }
 
     // Complete verification
@@ -258,9 +227,10 @@ pub async fn verify_tee(
         verified_at: Utc::now(),
     };
 
-    registry.complete_verification(instance_id, state).await.ok_or_else(|| {
-        VerificationError::AttestationFailed("Failed to complete verification".into())
-    })?;
+    registry
+        .complete_verification(instance_id, state)
+        .await
+        .ok_or_else(|| VerificationError::AttestationFailed("Failed to complete verification".into()))?;
 
     info!(
         instance_id = %instance_id,
@@ -269,32 +239,7 @@ pub async fn verify_tee(
         "Phase 2: TEE verified"
     );
 
-    Ok(VerificationResponse {
-        verified: true,
-        measurement_hash: Some(measurement_hash),
-        tcb_status,
-    })
+    Ok(VerificationResponse { verified: true, measurement_hash: Some(measurement_hash), tcb_status })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_detect_tee_type_tdx() {
-        let evidence = serde_json::json!({ "quote": "base64data" });
-        assert_eq!(detect_tee_type(&evidence), Some(Tee::Tdx));
-    }
-
-    #[test]
-    fn test_detect_tee_type_snp() {
-        let evidence = serde_json::json!({ "attestation_report": {} });
-        assert_eq!(detect_tee_type(&evidence), Some(Tee::Snp));
-    }
-
-    #[test]
-    fn test_detect_tee_type_unknown() {
-        let evidence = serde_json::json!({ "unknown": "data" });
-        assert_eq!(detect_tee_type(&evidence), None);
-    }
-}
+// Note: detect_tee_type tests are in backend/mod.rs where the function is defined

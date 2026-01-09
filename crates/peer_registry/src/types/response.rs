@@ -30,8 +30,7 @@ mod tests {
 
     #[test]
     fn test_registration_response_serialization() {
-        let response =
-            RegistrationResponse { challenge: "deadbeef".to_string(), expires_at: 1234567890 };
+        let response = RegistrationResponse { challenge: "deadbeef".to_string(), expires_at: 1234567890 };
 
         let json = serde_json::to_string(&response).unwrap();
         let parsed: RegistrationResponse = serde_json::from_str(&json).unwrap();
@@ -55,8 +54,7 @@ mod tests {
 
     #[test]
     fn test_verification_response_skips_none() {
-        let response =
-            VerificationResponse { verified: false, measurement_hash: None, tcb_status: None };
+        let response = VerificationResponse { verified: false, measurement_hash: None, tcb_status: None };
 
         let json = serde_json::to_string(&response).unwrap();
         assert!(!json.contains("measurement_hash"));

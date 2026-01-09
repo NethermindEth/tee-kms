@@ -1,19 +1,20 @@
 //! Guardian Configuration - Compile-time constants
 
 /// Measurement registry endpoint URL
-/// Uses bare hostname resolved by dnsmasq forwarding to Docker DNS proxy
 pub const MEASUREMENT_REGISTRY_URL: &str = "http://measurement-registry:9000";
 /// Measurement registry request timeout in seconds
 pub const MEASUREMENT_REGISTRY_TIMEOUT_SECS: u64 = 30;
+/// Interval for scanning measurement registry for revocations (seconds)
+pub const MEASUREMENT_REVOCATION_SCAN_INTERVAL_SECS: u64 = 300; // 5 minutes
 
-/// Attestation service bind address
-pub const ATTESTATION_SERVICE_BIND_ADDR: &str = "0.0.0.0";
-/// Attestation service port
-pub const ATTESTATION_SERVICE_PORT: u16 = 8443;
-/// Attestation service maximum request size in bytes
-pub const ATTESTATION_SERVICE_MAX_REQUEST_SIZE: usize = 1024 * 1024; // 1MB
-/// Attestation service request timeout in seconds
-pub const ATTESTATION_SERVICE_REQUEST_TIMEOUT_SECS: u64 = 30;
+/// Guardian API bind address
+pub const GUARDIAN_API_BIND_ADDR: &str = "0.0.0.0";
+/// Guardian API port
+pub const GUARDIAN_API_PORT: u16 = 8443;
+/// Guardian API maximum request size in bytes
+pub const GUARDIAN_API_MAX_REQUEST_SIZE: usize = 1024 * 1024; // 1MB
+/// Guardian API request timeout in seconds
+pub const GUARDIAN_API_REQUEST_TIMEOUT_SECS: u64 = 30;
 
 /// Consensus service API bind address
 pub const CONSENSUS_API_BIND_ADDR: &str = "0.0.0.0";
@@ -51,26 +52,14 @@ pub const LOG_FILE_PATH: &str = "/var/log/guardian.log";
 /// Maximum log file size in megabytes before truncation
 pub const MAX_LOG_FILE_SIZE_MB: u64 = 12;
 
-/// TDX guest device path
-pub const TDX_GUEST_DEVICE: &str = "/dev/tdx_guest";
-/// TDX TSM report path
-pub const TDX_TSM_REPORT_PATH: &str = "/sys/kernel/config/tsm/report";
-
 // ========== Gossip Protocol Configuration ==========
 
-/// Enable gossip-based peer discovery
-pub const GOSSIP_ENABLED: bool = true;
 /// Interval for pulling peer lists from random trusted peers (seconds)
 pub const GOSSIP_PULL_INTERVAL_SECS: u64 = 300; // 5 minutes
 /// Maximum peers to return in peer list response
 pub const GOSSIP_MAX_PEERS_PER_MESSAGE: usize = 50;
 /// Maximum age of advertisements to accept (hours)
 pub const GOSSIP_MAX_ADVERTISEMENT_AGE_HOURS: u64 = 24;
-
-// ========== Node Keypair Configuration ==========
-
-/// Path to node keypair file for signing gossip advertisements
-pub const NODE_KEYPAIR_PATH: &str = "/var/lib/guardian/node.key";
 
 // ========== Peer Cache Configuration ==========
 
@@ -85,6 +74,11 @@ pub const PEER_CACHE_PERSIST_INTERVAL_SECS: u64 = 3600; // 1 hour
 /// Path to RAFT persistent storage directory
 pub const RAFT_STORAGE_PATH: &str = "/var/lib/guardian/raft";
 
+// ========== Instance Identity Configuration ==========
+
+/// Path to instance_id file (TDX instances must generate at boot).
+pub const INSTANCE_ID_PATH: &str = "/run/guardian/instance_id";
+
 // ========== Observability API Configuration ==========
 
 /// Port for observability API (separate from main API for isolation)
@@ -96,7 +90,7 @@ pub const OBSERVABILITY_API_WORKERS: usize = 2;
 /// Request timeout for observability API (seconds)
 pub const OBSERVABILITY_API_TIMEOUT_SECS: u64 = 5;
 
-// ========== Measurement Registry Scanning ==========
+// ========== Certificate Configuration ==========
 
-/// Interval for scanning measurement registry for revocations (seconds)
-pub const MEASUREMENT_REVOCATION_SCAN_INTERVAL_SECS: u64 = 300; // 5 minutes
+/// Reserved namespace name for the Guardian cluster itself
+pub const GUARDIAN_CERTIFICATE_NAMESPACE: &str = "guardian";

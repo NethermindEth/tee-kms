@@ -26,8 +26,7 @@
 //! let nodes = client.get_nodes("guardian").await?;
 //! ```
 
-use crate::error::MeasurementRegistryError;
-use crate::types::{BootstrapNode, NodeDiscoveryResponse};
+use crate::types::{BootstrapNode, MeasurementRegistryError, NodeDiscoveryResponse};
 use std::time::Duration;
 use tracing::debug;
 
@@ -139,10 +138,7 @@ impl MeasurementRegistryClient {
     /// # Returns
     ///
     /// A vector of measurement entries (structure depends on registry implementation).
-    pub async fn get_measurements(
-        &self,
-        namespace: &str,
-    ) -> Result<Vec<serde_json::Value>, MeasurementRegistryError> {
+    pub async fn get_measurements(&self, namespace: &str) -> Result<Vec<serde_json::Value>, MeasurementRegistryError> {
         let url = format!("{}/measurements/{}", self.base_url, namespace);
 
         let response = self.request_with_retry(&url).await?;
@@ -165,10 +161,7 @@ impl MeasurementRegistryClient {
     /// # Returns
     ///
     /// A vector of bootstrap nodes. Returns empty vector if namespace has no nodes.
-    pub async fn get_nodes(
-        &self,
-        namespace: &str,
-    ) -> Result<Vec<BootstrapNode>, MeasurementRegistryError> {
+    pub async fn get_nodes(&self, namespace: &str) -> Result<Vec<BootstrapNode>, MeasurementRegistryError> {
         let url = format!("{}/nodes?namespace={}", self.base_url, namespace);
 
         debug!(url = %url, "Querying bootstrap nodes");
@@ -176,10 +169,8 @@ impl MeasurementRegistryClient {
         let response = self.request_with_retry(&url).await?;
 
         if response.status().is_success() {
-            let discovery_response: NodeDiscoveryResponse = response
-                .json()
-                .await
-                .map_err(|e| MeasurementRegistryError::ParseError(e.to_string()))?;
+            let discovery_response: NodeDiscoveryResponse =
+                response.json().await.map_err(|e| MeasurementRegistryError::ParseError(e.to_string()))?;
 
             Ok(discovery_response.nodes)
         } else if response.status() == reqwest::StatusCode::NOT_FOUND {
@@ -199,10 +190,7 @@ impl MeasurementRegistryClient {
     }
 
     /// Perform a GET request with automatic retry for transient failures.
-    async fn request_with_retry(
-        &self,
-        url: &str,
-    ) -> Result<reqwest::Response, MeasurementRegistryError> {
+    async fn request_with_retry(&self, url: &str) -> Result<reqwest::Response, MeasurementRegistryError> {
         let mut last_error = None;
 
         for attempt in 0..=self.max_retries {
@@ -267,11 +255,8 @@ mod tests {
 
     #[test]
     fn test_with_config() {
-        let client = MeasurementRegistryClient::with_config(
-            "http://localhost:9000".to_string(),
-            Duration::from_secs(10),
-            5,
-        );
+        let client =
+            MeasurementRegistryClient::with_config("http://localhost:9000".to_string(), Duration::from_secs(10), 5);
         assert_eq!(client.max_retries, 5);
     }
 }

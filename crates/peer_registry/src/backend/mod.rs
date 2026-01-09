@@ -52,14 +52,12 @@ mod sev_snp;
 mod tdx;
 
 pub use sev_snp::{SnpReport, VerifiedSnpReport};
-pub use tdx::{TdxQuote, VerifiedTdxQuote};
+pub use tdx::{TdAttributes, TdxQuote, VerifiedTdxQuote};
 
+use crate::types::VerificationError;
+use base64::Engine;
 use kbs_types::Tee;
 use std::path::Path;
-
-// ============================================================================
-// Platform Detection
-// ============================================================================
 
 /// Check if a TEE platform is available on this system.
 ///
@@ -69,10 +67,7 @@ use std::path::Path;
 #[must_use]
 pub fn is_tee_available(tee: Tee) -> bool {
     match tee {
-        Tee::Tdx => {
-            Path::new("/sys/kernel/config/tsm/report").exists()
-                || Path::new("/dev/tdx_guest").exists()
-        }
+        Tee::Tdx => Path::new("/sys/kernel/config/tsm/report").exists() || Path::new("/dev/tdx_guest").exists(),
         Tee::Snp => Path::new("/dev/sev-guest").exists(),
         _ => false,
     }
@@ -106,6 +101,97 @@ pub fn detect_tee_type(evidence: &serde_json::Value) -> Option<Tee> {
     } else {
         None
     }
+}
+
+/// Generate TEE attestation evidence with the given REPORTDATA.
+///
+/// Returns the evidence as a JSON Value (not base64-encoded).
+///
+/// # Errors
+///
+/// Returns an error if:
+/// - The TEE type is not supported
+/// - Attestation generation fails
+pub async fn generate_evidence(tee: Tee, report_data: &[u8; 64]) -> Result<serde_json::Value, VerificationError> {
+    match tee {
+        Tee::Tdx => {
+            use attester::{tdx::TdxAttester, Attester};
+            let attester = TdxAttester::default();
+            attester
+                .get_evidence(report_data.to_vec())
+                .await
+                .map_err(|e| VerificationError::AttestationFailed(format!("TDX attestation failed: {e}")))
+        }
+        Tee::Snp => {
+            use attester::{snp::SnpAttester, Attester};
+            let attester = SnpAttester::default();
+            attester
+                .get_evidence(report_data.to_vec())
+                .await
+                .map_err(|e| VerificationError::AttestationFailed(format!("SNP attestation failed: {e}")))
+        }
+        _ => Err(VerificationError::InvalidQuoteFormat(format!("Unsupported TEE type: {tee:?}"))),
+    }
+}
+
+/// Extract measurement hash from base64-encoded evidence JSON.
+///
+/// Works for both TDX quotes and SNP reports. Auto-detects the TEE type
+/// from the evidence structure.
+///
+/// # Errors
+///
+/// Returns an error if:
+/// - The base64 decoding fails
+/// - The JSON parsing fails
+/// - The TEE type cannot be detected
+/// - The quote/report parsing fails
+pub fn measurement_hash_from_evidence(evidence_b64: &str) -> Result<String, VerificationError> {
+    let evidence_bytes = base64::engine::general_purpose::STANDARD
+        .decode(evidence_b64)
+        .map_err(|e| VerificationError::InvalidQuoteFormat(format!("Invalid evidence base64: {e}")))?;
+
+    let evidence_json: serde_json::Value = serde_json::from_slice(&evidence_bytes)
+        .map_err(|e| VerificationError::InvalidQuoteFormat(format!("Invalid evidence JSON: {e}")))?;
+
+    measurement_hash_from_json(&evidence_json)
+}
+
+/// Extract measurement hash from evidence JSON Value.
+///
+/// Works for both TDX quotes and SNP reports.
+///
+/// # Errors
+///
+/// Returns an error if the TEE type cannot be detected or parsing fails.
+pub fn measurement_hash_from_json(evidence: &serde_json::Value) -> Result<String, VerificationError> {
+    let tee = detect_tee_type(evidence)
+        .ok_or_else(|| VerificationError::InvalidQuoteFormat("Cannot detect TEE type".into()))?;
+
+    match tee {
+        Tee::Tdx => {
+            let quote = TdxQuote::from_json(evidence.clone())?;
+            Ok(quote.measurement_hash())
+        }
+        Tee::Snp => {
+            let report = SnpReport::from_json(evidence.clone())?;
+            Ok(report.measurement_hash())
+        }
+        _ => Err(VerificationError::InvalidQuoteFormat(format!("Unsupported TEE: {tee:?}"))),
+    }
+}
+
+/// Generate fresh attestation and return its measurement hash.
+///
+/// Uses zero-filled REPORTDATA since only measurements are needed.
+/// This is useful for startup verification of the node's own measurements.
+///
+/// # Errors
+///
+/// Returns an error if attestation generation or parsing fails.
+pub async fn get_measurement_hash(tee: Tee) -> Result<String, VerificationError> {
+    let evidence = generate_evidence(tee, &[0u8; 64]).await?;
+    measurement_hash_from_json(&evidence)
 }
 
 #[cfg(test)]

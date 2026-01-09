@@ -11,9 +11,13 @@ path = "src/main.rs"
 name = "tdx-info"
 path = "src/bin/tdx_info.rs"
 
+[[bin]]
+name = "snp-info"
+path = "src/bin/snp_info.rs"
+
 [dependencies]
 # Internal crates
-common = { path = "../common" }
+common = { path = "../common", features = ["axum"] }
 consensus = { path = "../consensus" }
 bootstrap = { path = "../bootstrap" }
 peer_registry = { path = "../peer_registry" }
