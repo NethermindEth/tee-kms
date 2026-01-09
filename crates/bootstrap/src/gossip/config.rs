@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Nethermind
+
 //! Gossip protocol configuration.
 
 use common::{GOSSIP_MAX_ADVERTISEMENT_AGE_HOURS, GOSSIP_MAX_PEERS_PER_MESSAGE, GOSSIP_PULL_INTERVAL_SECS};

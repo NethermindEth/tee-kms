@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Nethermind
+
 //! Peer registry for TEE-based distributed systems.
 //!
 //! This crate provides platform-agnostic components for managing TEE attestation

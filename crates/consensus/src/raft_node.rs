@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Nethermind
+
 //! RAFT consensus node with trust-gated networking.
 //!
 //! # Security Model

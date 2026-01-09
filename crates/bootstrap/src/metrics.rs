@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Nethermind
+
 //! Gossip protocol metrics for bootstrap service.
 //!
 //! These metrics track peer discovery and gossip protocol operations.

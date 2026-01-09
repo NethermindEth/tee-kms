@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Nethermind
+
 //! Peer gossip manager.
 //!
 //! Implements hybrid push-pull gossip with TEE-backed authentication.

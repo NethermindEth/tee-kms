@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Nethermind
+
 //! API types and state for Guardian service.
 //!
 //! This module provides shared types used by the Guardian API:

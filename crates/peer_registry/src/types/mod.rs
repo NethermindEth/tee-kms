@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Nethermind
+
 //! Type definitions for TEE attestation verification.
 //!
 //! This module contains all data structures used in attestation:

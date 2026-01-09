@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Nethermind
+
 //! TEE instance identity types.
 //!
 //! Unique instance identifiers extracted from attestation evidence:

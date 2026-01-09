@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Nethermind
+
 //! TEE attestation verification backends.
 //!
 //! This module provides platform-specific attestation parsing and verification:

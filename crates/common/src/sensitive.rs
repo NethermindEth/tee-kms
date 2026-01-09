@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Nethermind
+
 //! Sensitive data wrapper that prevents accidental logging
 //!
 //! This module provides type-level protection against accidentally exposing

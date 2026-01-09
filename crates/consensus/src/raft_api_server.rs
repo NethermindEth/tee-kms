@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Nethermind
+
 //! RAFT HTTP API server for OpenRaft RPC.
 //!
 //! This module provides the HTTP endpoints required by OpenRaft's network layer:

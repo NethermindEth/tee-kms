@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Nethermind
+
 //! Intel TDX attestation verification.
 //!
 //! Provides types and verification for Intel Trust Domain Extensions (TDX)

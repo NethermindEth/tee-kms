@@ -58,6 +58,7 @@ cargo = "warn"
 # Disable doc tests by default across workspace
 [workspace.package]
 edition = "2021"
+license = "AGPL-3.0-or-later"
 
 [profile.release]
 debug = false

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Nethermind
+
 //! TEE attestation API and event handling.
 //!
 //! This module provides the attestation endpoints for the two-phase authentication

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Nethermind
+
 //! PeerRegistry - Central TEE state management with event broadcasting.
 //!
 //! The [`PeerRegistry`] tracks TEE attestation state and broadcasts events

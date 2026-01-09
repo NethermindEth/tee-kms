@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Nethermind
+
 //! Structured logging with file-based and OpenObserve push layers
 
 use crate::unix_timestamp_micros;

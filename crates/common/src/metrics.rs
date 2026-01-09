@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Nethermind
+
 //! Base metrics infrastructure for Guardian services
 //!
 //! Provides common Prometheus metrics and registry setup.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Nethermind
+
 //! Guardian bootstrap and peer trust management.
 //!
 //! This crate provides the trust and attestation infrastructure for the guardian service:

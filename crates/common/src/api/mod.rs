@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Nethermind
+
 //! Shared API types and error handling.
 //!
 //! This module contains types used across the Guardian HTTP API and internal

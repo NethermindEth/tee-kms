@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Nethermind
+
 //! TEE-specific OID definitions for Intel SGX/TDX and AMD SEV-SNP certificates.
 //!
 //! Uses `x509-parser`'s `oid-registry` for OID lookup and extends it with TEE-specific OIDs.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Nethermind
+
 //! TEE evidence generation for gossip advertisements.
 
 use super::types::PeerAdvertisement;

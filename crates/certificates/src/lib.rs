@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Nethermind
+
 //! Certificate Authority for TEE-KMS
 //!
 //! This crate provides certificate management for external namespaces (non-guardian).

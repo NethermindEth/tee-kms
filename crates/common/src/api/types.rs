@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Nethermind
+
 //! Shared API types for Guardian service.
 //!
 //! These types are used across crates for health checks, cluster coordination,

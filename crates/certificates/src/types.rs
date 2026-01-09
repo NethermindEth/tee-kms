@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Nethermind
+
 //! Certificate types
 //!
 //! Type definitions for certificates, namespaces, and related structures.

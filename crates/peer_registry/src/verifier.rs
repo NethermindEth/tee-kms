@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Nethermind
+
 //! Platform-agnostic TEE attestation verification.
 //!
 //! This module provides the two-phase attestation protocol using the

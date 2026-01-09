@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Nethermind
+
 //! RAFT persistent storage.
 //!
 //! File-backed storage for crash-safe RAFT consensus.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 Nethermind
+
 //! Guardian Node API - Attestation, peer discovery, and gossip endpoints.
 //!
 //! # Endpoints
