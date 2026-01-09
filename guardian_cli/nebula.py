@@ -9,15 +9,11 @@ from pathlib import Path
 
 import click
 
+from .utils import HOSTS, load_config, get_identity, find_cert_api_host, remote_execute
+
 NEBULA_DIR = Path.home() / ".guardian" / "nebula"
 PIDFILE = NEBULA_DIR / "nebula.pid"
 STATE_FILE = NEBULA_DIR / "state.json"
-
-# Lighthouse IPs for each host type
-LIGHTHOUSE_IPS = {
-    "tdx": "10.42.1.1",
-    "sev": "10.42.2.1",
-}
 
 
 def _is_running() -> int | None:
@@ -26,27 +22,24 @@ def _is_running() -> int | None:
         return None
     try:
         pid = int(PIDFILE.read_text().strip())
-        os.kill(pid, 0)  # Check if process exists
+        os.kill(pid, 0)
         return pid
     except (ValueError, ProcessLookupError, PermissionError):
         PIDFILE.unlink(missing_ok=True)
         return None
 
 
-def _load_state() -> dict | None:
-    """Load nebula state (ip, identity, expires)."""
-    if not STATE_FILE.exists():
-        return None
+def _check_reachable(ip: str, port: int = 22, timeout: float = 2) -> bool:
+    """Check if a host is reachable."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
     try:
-        return json.loads(STATE_FILE.read_text())
+        sock.connect((ip, port))
+        return True
     except Exception:
-        return None
-
-
-def _save_state(state: dict) -> None:
-    """Save nebula state."""
-    NEBULA_DIR.mkdir(parents=True, exist_ok=True)
-    STATE_FILE.write_text(json.dumps(state))
+        return False
+    finally:
+        sock.close()
 
 
 @click.group()
@@ -57,12 +50,7 @@ def nebula():
 
 @nebula.command()
 def join():
-    """Join Nebula network.
-
-    Allocates a certificate from the cert API host using your identity.
-    """
-    from .utils import load_config, get_identity, find_cert_api_host, SSH_OPTIONS
-
+    """Join Nebula network."""
     if _is_running():
         raise click.ClickException("Already connected. Run: guardian nebula leave")
 
@@ -76,18 +64,17 @@ def join():
 
     click.echo(f"Allocating certificate for '{identity}'...")
 
-    # SSH to cert API host and run allocation command
-    result = subprocess.run(
-        [
-            "ssh",
-            *SSH_OPTIONS,
-            f"{cert_api_host['username']}@{cert_api_host['address']}",
+    try:
+        result = remote_execute(
+            config,
             f"nebula-user-cert allocate '{identity}'",
-        ],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
+            streaming=False,
+            host_type=cert_api_host_type,
+            raise_on_nonzero=False,
+        )
+    except Exception as e:
+        raise click.ClickException(f"Failed to allocate cert: {e}")
+
     if result.returncode != 0:
         raise click.ClickException(f"Failed to allocate cert: {result.stderr}")
 
@@ -106,17 +93,14 @@ def join():
     (NEBULA_DIR / "host.key").write_bytes(base64.b64decode(cert["key"]))
     (NEBULA_DIR / "host.key").chmod(0o600)
 
-    # Get lighthouse info from response
-    lighthouse_ip = cert.get("lighthouse_ip", LIGHTHOUSE_IPS.get(cert_api_host_type, "10.42.1.1"))
+    # Build lighthouse config
+    lighthouse_ip = cert.get("lighthouse_ip", HOSTS.get(cert_api_host_type, {}).get("nebula_ip", "10.42.1.1"))
     lighthouse_addr = cert.get("lighthouse", f"{cert_api_host['address']}:4242")
-
-    # Build static_host_map with all configured hosts as lighthouses
     static_host_map = {lighthouse_ip: [lighthouse_addr]}
     lighthouse_hosts = [lighthouse_ip]
 
-    # Add other configured hosts as lighthouses too
     for host_type, host_config in config.get("hosts", {}).items():
-        nebula_ip = host_config.get("nebula_address", LIGHTHOUSE_IPS.get(host_type))
+        nebula_ip = host_config.get("nebula_address", HOSTS.get(host_type, {}).get("nebula_ip"))
         if nebula_ip and nebula_ip != lighthouse_ip:
             static_host_map[nebula_ip] = [f"{host_config['address']}:4242"]
             lighthouse_hosts.append(nebula_ip)
@@ -140,14 +124,8 @@ def join():
     }
     (NEBULA_DIR / "config.json").write_text(json.dumps(nebula_config, indent=2))
 
-    # Save state for status command
-    _save_state(
-        {
-            "ip": cert["ip"],
-            "identity": identity,
-            "expires": cert.get("expires"),
-        }
-    )
+    # Save state
+    STATE_FILE.write_text(json.dumps({"ip": cert["ip"], "identity": identity, "expires": cert.get("expires")}))
 
     # Start nebula daemon
     cmd = ["nebula", "-config", str(NEBULA_DIR / "config.json")]
@@ -156,7 +134,6 @@ def join():
 
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     PIDFILE.write_text(str(proc.pid))
-
     click.echo(f"[OK] Connected ({cert['ip']})")
 
 
@@ -177,53 +154,18 @@ def leave():
 @nebula.command()
 def status():
     """Check Nebula connection status."""
-    from .utils import load_config
-
-    pid = _is_running()
-    if not pid:
+    if not _is_running():
         raise click.ClickException("Not connected. Run: guardian nebula join")
 
-    state = _load_state()
+    state = json.loads(STATE_FILE.read_text()) if STATE_FILE.exists() else {}
     config = load_config()
 
-    ip = state.get("ip", "?") if state else "?"
-    identity = state.get("identity", "?") if state else "?"
-    expires = state.get("expires") if state else None
+    click.echo(f"Connected as {state.get('ip', '?')} ({state.get('identity', '?')})")
 
-    click.echo(f"Connected as {ip} ({identity})")
-
-    if expires:
-        # Parse ISO timestamp and show remaining time
-        try:
-            from datetime import datetime
-
-            exp_dt = datetime.fromisoformat(expires.replace("Z", "+00:00"))
-            now = datetime.now(exp_dt.tzinfo)
-            remaining = exp_dt - now
-            hours = int(remaining.total_seconds() // 3600)
-            minutes = int((remaining.total_seconds() % 3600) // 60)
-            if remaining.total_seconds() > 0:
-                click.echo(f"Expires: {hours}h {minutes}m")
-            else:
-                click.echo("Expires: EXPIRED (run: guardian nebula join)")
-        except Exception:
-            click.echo(f"Expires: {expires}")
-
-    # Check reachability of configured hosts
+    # Check host reachability
     click.echo("\nHosts:")
-    hosts = config.get("hosts", {})
-
-    for host_type, host_config in hosts.items():
-        nebula_ip = host_config.get("nebula_address", LIGHTHOUSE_IPS.get(host_type))
-        if not nebula_ip:
-            continue
-
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(2)
-        try:
-            sock.connect((nebula_ip, 22))
-            click.echo(f"  {host_type} ({nebula_ip}): reachable")
-        except Exception:
-            click.echo(f"  {host_type} ({nebula_ip}): unreachable")
-        finally:
-            sock.close()
+    for host_type, host_config in config.get("hosts", {}).items():
+        nebula_ip = host_config.get("nebula_address", HOSTS.get(host_type, {}).get("nebula_ip"))
+        if nebula_ip:
+            status = "reachable" if _check_reachable(nebula_ip) else "unreachable"
+            click.echo(f"  {host_type} ({nebula_ip}): {status}")

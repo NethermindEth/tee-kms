@@ -62,7 +62,6 @@
           export PATH="$PWD/.venv/bin:$PATH"
           echo "-- TEE Guardian Dev Environment ---"
           echo "  guardian nebula join        - Connect to Nebula overlay network"
-          echo "  guardian ssh                - SSH to development VM"
           echo "  guardian test unit          - Run Rust tests in TDX guest VM"
           echo "  guardian test integration   - Run service integration tests"
           echo ""
@@ -98,10 +97,8 @@
             sgx-ra-service
             sgx-pck-id-retrieval-tool;
 
-          # IGVM library (C API for IGVM file format)
+          # QEMU
           inherit (pkgs) libigvm;
-
-          # QEMU with full confidential computing support
           inherit (pkgs) qemu-coco;
 
           # AMD SEV-SNP packages
@@ -111,7 +108,6 @@
           inherit (pkgs) trustauthority-cli;
 
           # Kexec installer tarballs for nixos-anywhere
-          # Usage: nixos-anywhere --kexec $(nix build .#kexec-open-metal-tdx-dev --print-out-paths)/tarball/*.tar.gz ...
           kexec-open-metal-tdx-dev = self.nixosConfigurations.open-metal-tdx-dev-kexec.config.system.build.kexecTarball;
         };
 

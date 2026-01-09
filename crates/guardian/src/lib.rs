@@ -9,6 +9,6 @@ pub mod api_server;
 pub mod observability_api;
 
 // Re-export for convenience
-pub use api_server::{start_api_server, ApiState};
+pub use api_server::ApiState;
 pub use common::HealthResponse;
 pub use observability_api::{start_observability_api, ObservabilityState};
